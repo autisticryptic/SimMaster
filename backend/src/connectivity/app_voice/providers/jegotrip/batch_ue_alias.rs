@@ -10,6 +10,11 @@ impl ScheduledBatch {
 }
 impl BatchScheduler {
     pub(in super::super) fn expire_ue_alias(&mut self) {
+        if let Some(read) = &self.alias_read {
+            // A later poll builds a new outer batch, not a new authorization.
+            // Retire only this interest; never discard independent mixed work.
+            if read.pending() && !read.account_current() { read.cancel(); }
+        }
         if self.alias_read.as_ref().is_some_and(|read| !read.pending()) {
             let read = self.alias_read.take().expect("checked alias interest");
             self.retire_client_read(read.sequence());

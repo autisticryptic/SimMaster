@@ -33,6 +33,7 @@ impl AliasRows {
         if rows.windows(2).any(|ab| compare(&ab[0], &ab[1]).is_eq()) { return Err(CodecError::DuplicateKey); }
         Ok(Self { rows, _charge: charge })
     }
+    pub(super) fn count(&self) -> usize { self.rows.len() }
     pub(super) fn contains(&self, kind: &[u8], value: &[u8]) -> bool {
         self.rows.iter().any(|row| row.kind.as_slice() == kind && row.value.as_slice() == value)
     }

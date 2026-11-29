@@ -53,6 +53,8 @@ mod reconciliation;
 mod user_entry;
 #[path="runtime_client_user_entry.rs"]
 mod client_user_entry;
+#[path="runtime_session_alias.rs"]
+mod session_alias;
 use std::{fmt, sync::{Arc, Mutex, MutexGuard}, time::{Duration, Instant}};
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use zeroize::{Zeroize, Zeroizing};
@@ -237,6 +239,7 @@ pub struct RuntimeProfile {
     group_management:Option<super::group_management::NativeGroupManagementConfig>,
     group_creation:Option<super::group_create::NativeGroupCreateConfig>,
     group_owner_only:bool,
+    session_alias_read:bool,
     relation_events:Option<super::group_events::NativeRelationEventsConfig>,
     io_timeout: Duration, rpc_timeout: Duration, bootstrap:Option<BootstrapProfile>, common:Option<CommonProfile>, common_bootstrap:Option<CommonBootstrapProfile>, call_incoming:Option<CallBinding>,call_control:Option<Vec<Property>>,native_call_control:bool,byte_length:usize,
 }
@@ -475,7 +478,7 @@ impl RuntimeProfile {
             poll_routing, logout_routing, incoming, offline_reception: false, client_ex: false, reference_decode_key: input.reference_decode_key,
             native_receivers: None,
             handshake_timeout: input.handshake_timeout, partial_timeout: input.partial_timeout,
-            account_alive:None,im_sync:None,im_receipts:None,im_user_read:None,im_read_status:None,im_send:None,relation_updates:None,group_management:None,group_creation:None,group_owner_only:false,relation_events:None,io_timeout: input.io_timeout, rpc_timeout: input.rpc_timeout, bootstrap, common, common_bootstrap, call_incoming:None,call_control:None,native_call_control:false,byte_length:total,
+            account_alive:None,im_sync:None,im_receipts:None,im_user_read:None,im_read_status:None,im_send:None,relation_updates:None,group_management:None,group_creation:None,group_owner_only:false,session_alias_read:false,relation_events:None,io_timeout: input.io_timeout, rpc_timeout: input.rpc_timeout, bootstrap, common, common_bootstrap, call_incoming:None,call_control:None,native_call_control:false,byte_length:total,
         })
     }
 }
@@ -634,6 +637,7 @@ impl Drop for Retirement { fn drop(&mut self) { if self.armed { self.attempt.ret
 struct BackendState { slot: Option<Arc<Attempt>>, owners: Vec<AttemptOwner>, incarnations: Vec<u32> }
 
 pub struct NativeHostingBackend {
+    alias_account: std::sync::OnceLock<Arc<std::sync::OnceLock<super::account_runtime::AliasAccount>>>,
     profile: Arc<RuntimeProfile>, connector: Arc<dyn RuntimeConnector>, events: mpsc::Sender<BackendEvent>, state: Mutex<BackendState>,
 }
 impl fmt::Debug for NativeHostingBackend {
@@ -644,7 +648,7 @@ impl NativeHostingBackend {
     /// availability. No global provider/descriptor is altered by this factory.
     pub fn new(profile: RuntimeProfile, connector: Arc<dyn RuntimeConnector>) -> (Arc<Self>, mpsc::Receiver<BackendEvent>) {
         let (events, receiver) = mpsc::channel(EVENT_CAPACITY);
-        (Arc::new(Self { profile: Arc::new(profile), connector, events,
+        (Arc::new(Self { alias_account: std::sync::OnceLock::new(), profile: Arc::new(profile), connector, events,
             state: Mutex::new(BackendState { slot: None, owners: Vec::new(), incarnations: Vec::new() }) }), receiver)
     }
     /// The trusted account wrapper owns this backend exclusively. Cancellation
@@ -948,7 +952,11 @@ impl NativeHostingBackend {
                     domain_id:fields.domain_id,application_id:fields.application_id,device_info_cc:fields.device_info_cc,client_properties:&client},
                 None=>captured.login(&self.profile,&client)};
             self.arm_original_client_ex(&attempt, &commands).await?;
-            let submitted=commands.login(&attempt.owner,&attempt.scope,login(),&routing).await.map_err(|_|BackendFailure::Disconnected)?;
+            let submitted = if self.profile.session_alias_read {
+                Box::pin(self.login_with_account_alias(&attempt, &commands, plan.as_ref(), login(), &routing)).await?
+            } else {
+                commands.login(&attempt.owner,&attempt.scope,login(),&routing).await.map_err(|_|BackendFailure::Disconnected)?
+            };
             if !submitted.submitted_on(&attempt.owner,&attempt.scope){return Err(BackendFailure::Disconnected);}Ok(())
         };
         let deadline=match &self.profile.common_bootstrap{Some(bootstrap)=>begin.checked_add(bootstrap.handoff_timeout).ok_or(BackendFailure::Unavailable)?.min(end),None=>end};

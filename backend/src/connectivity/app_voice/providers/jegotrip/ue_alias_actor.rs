@@ -43,11 +43,15 @@ impl<I> Actor<I> where I:AsyncRead+AsyncWrite+Unpin+Send+'static{
         let fail=|work:AliasReadWork,reason|{let _=work.reply.send(Err(reason));reason};
         if self.common.is_none()||self.backend.client_read_state().alias.is_some()||!work.action.matches(&self.owner,&self.scope)||work.reply.is_closed(){return Err(fail(work,RuntimeError::Cancelled));}
         let Some(end)=native_deadline else{return Err(fail(work,RuntimeError::InvalidConfiguration));};let end=end.min(work.action.deadline());
-        let wait=match self.backend.begin_ue_alias_read(&self.owner,&self.scope,end){Ok(wait)=>wait,Err(e)=>return Err(fail(work,match e{super::super::arc_protocol::ProtocolError::Rpc(CodecError::TooLarge)|super::super::arc_protocol::ProtocolError::Batch(super::super::batch_scheduler::BatchError::Backpressure)=>RuntimeError::Backpressure,_=>RuntimeError::Scope}))};
+        let wait=match self.backend.begin_actor_alias_read(&work.action,end){Ok(wait)=>wait,Err(_) if Instant::now()>=end=>return Err(fail(work,RuntimeError::Timeout)),Err(e)=>return Err(fail(work,match e{super::super::arc_protocol::ProtocolError::Rpc(CodecError::TooLarge)|super::super::arc_protocol::ProtocolError::Batch(super::super::batch_scheduler::BatchError::Backpressure)=>RuntimeError::Backpressure,_=>RuntimeError::Scope}))};
         if !wait.attach_actor_interest(work.action.cancellation_gate(),work.action.parent_gate()){drop(wait);return Err(fail(work,RuntimeError::Cancelled));}
         #[cfg(test)]if let Some(test)=work.action.test(){test.after_admission(wait.sequence(),&self.scope).await;}
         if Instant::now()>=end{drop(wait);return Err(fail(work,RuntimeError::Timeout));}
         if !work.action.live()||work.reply.is_closed(){drop(wait);return Err(fail(work,RuntimeError::Cancelled));}
+        if let Err(e) = self.backend.check_alias_action(&work.action) {
+            drop(wait); return Err(fail(work, if Instant::now() >= end { RuntimeError::Timeout } else { error(e) }));
+        }
+        if Instant::now() >= end { drop(wait); return Err(fail(work, RuntimeError::Timeout)); }
         let packets=match self.backend.prepare_swap(elapsed,&borrowed(&work.routing)){
             Ok(p)=>p,Err(e)=>{drop(wait);return Err(fail(work,match e{super::super::arc_protocol::ProtocolError::Batch(super::super::batch_scheduler::BatchError::Backpressure)=>RuntimeError::Backpressure,_=>RuntimeError::Protocol}));}
         };

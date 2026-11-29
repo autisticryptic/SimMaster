@@ -29,6 +29,8 @@ mod reconnect;
 mod recovery;
 #[path = "account_client_ex_tests.rs"]
 mod client_ex;
+#[path = "session_alias_account_tests.rs"]
+mod session_alias_read;
 
 async fn phase(manager: &AccountManager, line: &str, wanted: &str) -> AccountView {
     tokio::time::timeout(Duration::from_secs(4), async {

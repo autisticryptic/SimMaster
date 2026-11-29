@@ -6,18 +6,27 @@ use std::{fmt,sync::{Arc,atomic::{AtomicBool,Ordering}},time::Instant};
 
 pub(super) struct AliasAction {
     owner: AttemptOwner, scope: RpcConnectionScope, gate: Arc<ImReceiptGate>, interest: Arc<ImReceiptGate>,
-    deadline: Instant, claimed: AtomicBool,
+    deadline: Instant, claimed: AtomicBool, account: Option<super::account_runtime::AliasAccount>,
     #[cfg(test)] test: std::sync::Mutex<Option<Arc<super::router_runtime::tests::client_read_io::ClientReadIoTest>>>,
     _charge: Arc<NativeRpcReservation>,
 }
 impl AliasAction {
     pub(super) fn capture(owner:&AttemptOwner,scope:&RpcConnectionScope,gate:Arc<ImReceiptGate>,deadline:Instant)->Result<Arc<Self>,CodecError>{
+        Self::capture_bound(owner, scope, gate, deadline, None)
+    }
+    pub(super) fn from_account(owner: &AttemptOwner, scope: &RpcConnectionScope, gate: Arc<ImReceiptGate>, deadline: Instant,
+        account: super::account_runtime::AliasAccount) -> Result<Arc<Self>, CodecError> {
+        Self::capture_bound(owner, scope, gate, deadline, Some(account))
+    }
+    fn capture_bound(owner: &AttemptOwner, scope: &RpcConnectionScope, gate: Arc<ImReceiptGate>, deadline: Instant,
+        account: Option<super::account_runtime::AliasAccount>) -> Result<Arc<Self>, CodecError> {
         let now=Instant::now();
         if !scope.is_open()||scope.session_revoked()||!gate.live()||now>=deadline||deadline.saturating_duration_since(now)>std::time::Duration::from_secs(30){return Err(CodecError::InvalidField);}
         let charge=scope.reserve_native_rpc(std::mem::size_of::<Self>()+owner.line_id().len()+256)?;
-        Ok(Arc::new(Self{owner:owner.clone(),scope:scope.clone(),gate,interest:ImReceiptGate::fresh(),deadline,claimed:AtomicBool::new(false),
+        Ok(Arc::new(Self{owner:owner.clone(),scope:scope.clone(),gate,interest:ImReceiptGate::fresh(),deadline,claimed:AtomicBool::new(false),account,
             #[cfg(test)]test:std::sync::Mutex::new(None),_charge:charge}))
     }
+    pub(super) fn account(&self) -> Option<&super::account_runtime::AliasAccount> { self.account.as_ref() }
     pub(super) fn owner(&self)->&AttemptOwner{&self.owner}
     pub(super) fn scope(&self)->RpcConnectionScope{self.scope.clone()}
     pub(super) fn deadline(&self)->Instant{self.deadline}
@@ -42,6 +51,10 @@ impl AliasObservation{
     }
     pub(super) fn pair(&self,owner:&AttemptOwner,scope:&RpcConnectionScope,kind:&[u8],value:&[u8])->Option<bool>{
         if !self.action.matches(owner,scope){return None;}self.wait.observed_pair(owner,scope,kind,value)
+    }
+    pub(super) fn count_for(&self, action: &Arc<AliasAction>) -> Option<usize> {
+        if !Arc::ptr_eq(action, &self.action) || !action.live() { return None; }
+        self.wait.observed_count(action.owner(), &action.scope())
     }
     pub(super) fn current(&self)->bool{self.action.live()&&self.wait.outcome()==Some(Ok(()))}
     pub(super) fn expired(&self)->bool{Instant::now()>=self.action.deadline()||matches!(self.wait.sampled_outcome(),super::batch_scheduler::AliasOutcome::Expired)}
