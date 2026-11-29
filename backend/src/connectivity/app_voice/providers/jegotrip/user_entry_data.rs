@@ -3,6 +3,8 @@
 //! bool + map<string,pair<string,string>> + whole Common footer.
 use super::rpc_stream::{compare_keys,read_footer,CodecError,Reader,RpcBytes,RpcFooter,Writer,MAX_FIELD_BYTES};
 use std::{cmp::Ordering,fmt};
+#[path="user_entry_batch_data.rs"]
+pub(super) mod batch;
 pub(super) const AID_TO_UID_METHOD:&str="aidToUid.UserEntry.User";
 pub(super) const MAX_RECIPIENT_BYTES:usize=512;
 pub(super) const MAX_AIDS:usize=128;

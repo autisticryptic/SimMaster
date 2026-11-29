@@ -1,4 +1,6 @@
 //! Actions-only source-derived resolver DATA checks, no SDK or network execute.
+#[path="user_entry_batch_data_tests.rs"]
+mod batch_data;
 use super::*;
 use crate::connectivity::app_voice::providers::jegotrip::user_entry_data as d;
 #[test]
