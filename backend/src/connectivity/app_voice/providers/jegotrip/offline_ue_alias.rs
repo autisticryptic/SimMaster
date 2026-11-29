@@ -15,9 +15,12 @@ impl OfflineBackend {
         let entry = plan.entry_for(&owner, &scope, router).map_err(|_| CodecError::InvalidField)?;
         if self.ue_origin.is_some() || !self.protocol.initial_common_object_is(entry.identity()) { return Err(CodecError::InvalidField.into()); }
         let source = AliasOrigin::from_plan(&owner, &scope, router, plan, &inputs, gate)?;
-        let packet = self.prepare_login(inputs, routing)?;
+        let packet = self.prepare_login_bound_to_alias(&source, inputs, routing)?;
         self.ue_origin = Some(source);
         Ok(packet)
+    }
+    fn prepare_login_bound_to_alias(&mut self, source: &Arc<AliasOrigin>, inputs: ArcLoginInputs<'_>, routing: &[RpcProperty<'_>]) -> Result<OwnedCallPackets,ProtocolError> {
+        self.protocol.prepare_alias_bound_login(source,inputs,routing)
     }
     pub(in super::super) fn bind_alias_transport(&mut self,router:&RouterPolicy)->Result<(),ProtocolError>{
         if self.phase()!=ArcPhase::Initial||self.client_actor.alias_router.is_some(){return Err(CodecError::InvalidField.into());}
@@ -29,7 +32,7 @@ impl OfflineBackend {
         if self.ue_origin.is_some()||self.client_actor.alias_router.as_ref().is_none_or(|r|!binding.transport_matches(r))||!binding.current(&owner,&scope,&inputs)||!self.protocol.initial_common_object_is(binding.entry()){return Err(CodecError::InvalidField.into());}
         let packets = if let Some((origin, timeout)) = binding.preempt_source() {
             self.protocol.prepare_preempt_login(origin, timeout, inputs, routing)?
-        } else { self.prepare_login(inputs,routing)? };
+        } else { self.protocol.prepare_alias_bound_login(binding.origin(),inputs,routing)? };
         self.ue_origin=Some(binding.into_origin());Ok(packets)
     }
     pub(in super::super) fn check_alias_action(&self, action: &super::super::ue_alias_action::AliasAction) -> Result<(), CodecError> {

@@ -297,6 +297,10 @@ impl ArcProtocol {
         self.packets(id, bytes.expose_to_transport())
     }
 
+    pub(super) fn prepare_alias_bound_login(&mut self, source: &std::sync::Arc<super::batch_scheduler::AliasOrigin>, inputs: ArcLoginInputs<'_>, routing: &[RpcProperty<'_>]) -> Result<OwnedCallPackets,ProtocolError> {
+        let (id,bytes)=self.rpc.prepare_alias_bound_login(source,inputs,routing)?;
+        self.packets(id,bytes.expose_to_transport())
+    }
     pub fn prepare_login(&mut self, inputs: ArcLoginInputs<'_>, routing: &[RpcProperty<'_>])
         -> Result<OwnedCallPackets, ProtocolError> {
         let (id, bytes) = self.rpc.prepare_login(inputs, routing)?;

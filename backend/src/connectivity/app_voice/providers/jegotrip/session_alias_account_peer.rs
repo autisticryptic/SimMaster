@@ -9,7 +9,7 @@ use tokio::{net::TcpListener, sync::{mpsc, oneshot}};
 use tokio_rustls::rustls::ServerConfig;
 
 #[derive(Clone, Copy)]
-pub(crate) enum Rows { Two, Empty, Rejected }
+pub(crate) enum Rows { Two, Empty, Rejected, BasisSame, BasisChanged, BasisEmpty }
 pub(crate) struct Step { pub rows: Rows, pub seen: oneshot::Sender<()>, pub release: oneshot::Receiver<()> }
 pub(crate) fn profile(root: &str, port: u16, enabled: bool) -> serde_json::Value {
     let mut v = support::account_json(root, port);
@@ -23,13 +23,16 @@ fn reply(id: i32, args: &[u8]) -> Vec<u8> {
 }
 fn result(mode: Rows) -> Vec<u8> {
     let mut w = Writer::new(); w.boolean(!matches!(mode, Rows::Rejected)).unwrap();
-    w.u32(if matches!(mode, Rows::Two) { 2 } else { 0 }).unwrap();
-    if matches!(mode, Rows::Two) {
+    w.u32(if matches!(mode, Rows::Two | Rows::BasisSame | Rows::BasisChanged | Rows::BasisEmpty) { 2 } else { 0 }).unwrap();
+    if matches!(mode, Rows::Two | Rows::BasisSame | Rows::BasisChanged | Rows::BasisEmpty) {
         for bit in [false, true] { w.bytes(b"username").unwrap(); w.bytes(b"private-example").unwrap(); w.boolean(bit).unwrap(); }
     }
     w.bytes(b"").unwrap(); w.finish().expose_to_transport().to_vec()
 }
-pub(crate) async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, mut steps: mpsc::Receiver<Step>) -> usize {
+pub(crate) async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, steps: mpsc::Receiver<Step>) -> usize {
+    serve_basis(listener,tls,steps,None).await
+}
+pub(crate) async fn serve_basis(listener: TcpListener, tls: Arc<ServerConfig>, mut steps: mpsc::Receiver<Step>, login_domain: Option<&'static [u8]>) -> usize {
     let raw = listener.into_std().unwrap();
     let mut boot = CommonPeer::open(TcpListener::from_std(raw.try_clone().unwrap()).unwrap(), tls.clone()).await;
     let first = boot.next().await.unwrap(); let call = decode_request(&first[1..]).unwrap();
@@ -40,10 +43,14 @@ pub(crate) async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, mut ste
         let login = peer.next().await.unwrap(); let call = decode_request(&login[1..]).unwrap();
         assert_eq!(call.call_id, 1); assert_eq!(call.method, b"loginSession.AccountEntry.Account");
         assert_eq!(call.metadata.iter().find(|p| p.key == b"id").unwrap().value, b"DestEntry");
-        peer.send(&[reply(call.call_id, &support::login_result())]).await;
+        let login_result=if let Some(value)=login_domain {
+            let mut w=Writer::new();w.boolean(true).unwrap();w.bytes(support::UID).unwrap();w.bytes(b"fixture-auth").unwrap();w.properties(&[RpcProperty{key:b"mainAccount",value:b"not-the-owner-first"},RpcProperty{key:b"DomainName",value}]).unwrap();w.bytes(b"").unwrap();w.finish().expose_to_transport().to_vec()
+        }else{support::login_result()};
+        peer.send(&[reply(call.call_id, &login_result)]).await;
         let mut last = call.call_id; let mut reads = 0;
         let mut hosts = [None, None];
         let mut saved = BTreeMap::<i32, (Vec<u8>, Vec<u8>, Vec<u8>)>::new();
+        let mut basis = BTreeMap::<i32, &'static [u8]>::new();
         loop {
             let frame = peer.next().await.unwrap(); assert_eq!(frame[0], 0);
             let call = decode_request(&frame[1..]).unwrap(); assert!(call.call_id > last); last = call.call_id;
@@ -80,13 +87,16 @@ pub(crate) async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, mut ste
                     let stream = if alias {
                         assert!(hosts[0].is_some() && hosts[1].is_none());
                         let step = steps.try_recv().expect("no unsolicited or retried alias read");
-                        reads += 1; step.seen.send(()).unwrap(); step.release.await.unwrap(); result(step.rows)
+                        reads += 1; step.seen.send(()).unwrap(); step.release.await.unwrap();
+                        match step.rows { Rows::BasisSame=>{basis.insert(seq,b"account-domain.invalid");},Rows::BasisChanged=>{basis.insert(seq,b"changed.invalid");},Rows::BasisEmpty=>{basis.insert(seq,b"");},_=>{} }
+                        result(step.rows)
                     } else { vec![0, 1, 0, 0, 0, 0] };
                     saved.insert(seq, (req.method.to_vec(), req.arguments.to_vec(), stream));
                 }
                 w.i32(seq).unwrap(); w.u32(0).unwrap(); w.bytes(&saved[&seq].2).unwrap();
             }
-            w.properties(&[]).unwrap(); w.bytes(b"").unwrap(); peer.send(&[reply(last, w.finish().expose_to_transport())]).await;
+            let fields=batch.requests.keys().find_map(|seq|basis.get(seq)).map(|v|vec![RpcProperty{key:b"DomainName",value:*v}]).unwrap_or_default();
+            w.properties(&fields).unwrap(); w.bytes(b"").unwrap(); peer.send(&[reply(last, w.finish().expose_to_transport())]).await;
         }
         reads
     };

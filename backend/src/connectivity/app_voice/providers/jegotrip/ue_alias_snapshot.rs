@@ -19,6 +19,9 @@ struct State {
 pub(in super::super) struct AliasOrigin {
     owner: AttemptOwner, scope: RpcConnectionScope, gate: Arc<ImReceiptGate>,
     account: Option<super::super::account_runtime::AliasAccount>,
+    // Exact bytes from the matched provision, never a public effective-realm
+    // assertion. A later different DomainName only invalidates this context.
+    domain_basis: zeroize::Zeroizing<Vec<u8>>,
     state: Mutex<State>, _charge: Arc<NativeRpcReservation>,
 }
 impl AliasOrigin {
@@ -38,8 +41,9 @@ impl AliasOrigin {
             || inputs.client_properties.iter().any(|p| matches!(p.key, b"DomainName" | b"Arc.Realm")) {
             return Err(CodecError::InvalidField);
         }
-        let charge = scope.reserve_native_rpc(size_of::<Self>() + owner.line_id().len() + 128)?;
-        let source = Arc::new(Self { owner: owner.clone(), scope: scope.clone(), gate, account, state: Mutex::default(), _charge: charge });
+        let charge = scope.reserve_native_rpc(size_of::<Self>() + owner.line_id().len() + fields.domain_name.len() + 128)?;
+        let source = Arc::new(Self { owner: owner.clone(), scope: scope.clone(), gate, account,
+            domain_basis: zeroize::Zeroizing::new(fields.domain_name.to_vec()), state: Mutex::default(), _charge: charge });
         source.require_account()?;
         Ok(source)
     }
@@ -55,10 +59,18 @@ impl AliasOrigin {
         let same_account = match (&self.account, action.account()) {
             (Some(original), Some(prepared)) => original.same(prepared), (None, None) => true, _ => false,
         };
-        if !same_account || !Arc::ptr_eq(&self.gate, &action.parent_gate()) || !action.matches(&self.owner, &self.scope) {
+        if !same_account || !self.matches(&self.owner, &self.scope) || !Arc::ptr_eq(&self.gate, &action.parent_gate()) || !action.matches(&self.owner, &self.scope) {
             return Err(CodecError::InvalidField);
         }
         self.require_account()
+    }
+    pub(in super::super) fn domain_basis_is(&self, bytes: &[u8]) -> bool { self.domain_basis.as_slice() == bytes }
+    /// __adjustOutParams installs login fields and patches successful swap
+    /// fields. Absent DomainName keeps the original fallback; empty, opaque or
+    /// different bytes cannot renew it. Retirement is sticky even for A-B-A.
+    /// Arc.Realm in this map is NOT the separate MTC UE property setter.
+    pub(in super::super) fn observe_domain_basis(&self, fields: &[RpcProperty<'_>]) {
+        if fields.iter().any(|p| p.key == b"DomainName" && !self.domain_basis_is(p.value)) { self.retire(); }
     }
     pub(in super::super) fn owner(&self) -> &AttemptOwner { &self.owner }
     pub(in super::super) fn scope(&self) -> &RpcConnectionScope { &self.scope }

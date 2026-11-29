@@ -33,6 +33,7 @@ impl AliasLogin{
         self.preempt = Some(timeout); Ok(self)
     }
     pub(super) fn preempt_source(&self) -> Option<(Arc<AliasOrigin>, std::time::Duration)> { self.preempt.map(|t|(self.origin.clone(), t)) }
+    pub(super) fn origin(&self)->&Arc<AliasOrigin>{&self.origin}
     pub(super) fn entry(&self)->&[u8]{&self.entry}
     pub(super) fn current(&self,owner:&AttemptOwner,scope:&RpcConnectionScope,inputs:&ArcLoginInputs<'_>)->bool{
         self.origin.matches(owner,scope)&&self.origin.account_current()&&self.digest==fingerprint(inputs)&&self._charge.belongs_to(scope)

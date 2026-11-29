@@ -15,7 +15,7 @@ impl ArcProtocol {
     pub(in super::super) fn prepare_preempt_login(&mut self,origin:Arc<AliasOrigin>,timeout:Duration,inputs:ArcLoginInputs<'_>,routing:&[RpcProperty<'_>])->Result<OwnedCallPackets,ProtocolError> {
         if !self.rpc.can_arm_native_receivers() || self.native_receivers.is_none() || self.preempt.pending.is_some() || self.preempt.binding.is_some()
             || timeout.is_zero() || timeout>Duration::from_secs(30) || !origin.matches(self.rpc.owner(),&self.rpc.connection_scope()) { return Err(CodecError::InvalidField.into()); }
-        let packet=self.prepare_login(inputs,routing)?;
+        let packet=self.prepare_alias_bound_login(&origin,inputs,routing)?;
         self.preempt.pending=Some((origin,timeout));Ok(packet)
     }
     pub(super) fn activate_preempt(&mut self)->Result<(),ProtocolError> {
