@@ -16,12 +16,13 @@ use super::{
 use std::{collections::BTreeMap, sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex}};
 
 #[derive(Clone)]
-pub struct RpcConnectionScope(Arc<AtomicBool>, Arc<Mutex<()>>, Arc<tokio::sync::Notify>, Arc<AtomicBool>, Arc<super::native_rpc_budget::NativeRpcBudget>);
+pub struct RpcConnectionScope(Arc<AtomicBool>, Arc<Mutex<()>>, Arc<tokio::sync::Notify>, Arc<AtomicBool>, Arc<super::native_rpc_budget::NativeRpcBudget>, Arc<super::ue_realm::RealmSlot>);
 
 impl RpcConnectionScope {
     pub(super) fn fresh() -> Self {
-        Self(Arc::new(AtomicBool::new(true)), Arc::new(Mutex::new(())), Arc::new(tokio::sync::Notify::new()), Arc::new(AtomicBool::new(false)),super::native_rpc_budget::NativeRpcBudget::original())
+        Self(Arc::new(AtomicBool::new(true)), Arc::new(Mutex::new(())), Arc::new(tokio::sync::Notify::new()), Arc::new(AtomicBool::new(false)),super::native_rpc_budget::NativeRpcBudget::original(),super::ue_realm::RealmSlot::original())
     }
+    pub(super) fn realm_slot(&self)->Arc<super::ue_realm::RealmSlot>{self.5.clone()}
     pub(super) fn has_rpc_budget(&self,budget:&Arc<super::native_rpc_budget::NativeRpcBudget>)->bool{Arc::ptr_eq(&self.4,budget)}
     pub(super) fn reserve_native_rpc(&self,bytes:usize)->Result<Arc<super::native_rpc_budget::NativeRpcReservation>,CodecError>{self.4.reserve(self,bytes)}
     #[cfg(test)]pub(super) fn native_rpc_resources(&self)->(usize,usize){self.4.snapshot()}
@@ -39,8 +40,11 @@ impl RpcConnectionScope {
         // Synchronize with data/media polls without closing the physical writer
         // needed for the original terminal control reply. Accepted bytes cannot
         // be recalled; all later data polls must observe the sticky flag.
-        let _gate = self.1.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.3.store(true, Ordering::Release); self.2.notify_waiters();
+        {
+            let _gate = self.1.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.3.store(true, Ordering::Release); self.2.notify_waiters();
+        }
+        self.5.retire();
     }
     pub(super) async fn session_ended(&self) {
         loop {
@@ -55,8 +59,11 @@ impl RpcConnectionScope {
     pub(super) fn close(&self) {
         // Serializes terminal close with one NONBLOCKING IO poll. Already
         // accepted/kernel-buffered bytes cannot be recalled by this gate.
-        let _gate = self.1.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.0.store(false, Ordering::Release); self.2.notify_waiters();
+        {
+            let _gate = self.1.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.0.store(false, Ordering::Release); self.2.notify_waiters();
+        }
+        self.5.retire();
     }
     /// No await, blocking IO, callbacks or reentrant close are permitted inside
     /// this closure. The actor releases the gate on Pending and rechecks before

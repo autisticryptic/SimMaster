@@ -5,6 +5,8 @@ mod ue_alias;
 mod alias_deadline;
 #[path="ue_preempt_io_tests.rs"]
 mod preempt;
+#[path="ue_realm_context_io_tests.rs"]
+mod realm_context;
 #[path = "startup_diagnostics_tests.rs"]
 mod startup_diagnostics;
 #[path="im_read_actor_tests.rs"]
