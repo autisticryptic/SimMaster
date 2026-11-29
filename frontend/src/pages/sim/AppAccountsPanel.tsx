@@ -15,6 +15,7 @@ import AppRelationEventsPane from './AppRelationEventsPane'
 import AppOrgRelationEventsPane from './AppOrgRelationEventsPane'
 import AppRelationRosterPane from './AppRelationRosterPane'
 import AppBuddyRelationCheckPane from './AppBuddyRelationCheckPane'
+import AppSessionAliasPane from './AppSessionAliasPane'
 import AppRelationWritePane from './AppRelationWritePane'
 import AppGroupManagementPane from './AppGroupManagementPane'
 import AppGroupCreatePane from './AppGroupCreatePane'
@@ -108,6 +109,7 @@ export default function AppAccountsPanel({ onLogin, refreshKey = 0 }: { onLogin:
                 <AppRelationHistoryPane lineId={account.line_id} revision={account.revision} />
                 <AppRelationEventsPane lineId={account.line_id} revision={account.revision} />
                 <AppOrgRelationEventsPane lineId={account.line_id} revision={account.revision} />
+                <AppSessionAliasPane lineId={account.line_id} revision={account.revision} installed={account.session_alias_read_installed === true} hosted={account.phase === 'hosted' && !error && busy !== account.line_id} />
                 <AppBuddyRelationCheckPane lineId={account.line_id} revision={account.revision} hosted={account.phase === 'hosted'} installed={account.buddy_relation_check_supported === true} />
                 <AppRelationRosterPane lineId={account.line_id} revision={account.revision} hosted={account.phase === 'hosted'} installed={account.relation_roster_supported === true} />
                 <AppGroupCreatePane lineId={account.line_id} revision={account.revision} hosted={account.phase === 'hosted'} installed={account.group_creation_supported === true} readInstalled={account.group_creation_properties_supported === true} ownerOnlyInstalled={account.group_owner_only_supported === true} />

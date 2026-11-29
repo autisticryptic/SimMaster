@@ -25,6 +25,8 @@ mod group_management;
 mod group_creation;
 #[path="app_voice_group_owner_only.rs"]
 mod group_owner_only;
+#[path="app_voice_session_alias.rs"]
+mod session_alias;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateAccountRequest { provider_id: String, config: AccountConfig }
@@ -127,6 +129,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/non-3gpp/accounts/{line_id}/im-user-reads/{receipt_id}/reconcile",post(reconcile_im_user_read))
         .route("/api/non-3gpp/accounts/{line_id}/user-entry/lookup",post(lookup_user_entry))
         .route("/api/non-3gpp/accounts/{line_id}/native-directory/read",post(read_native_directory))
+        .route("/api/non-3gpp/accounts/{line_id}/session-aliases/read", session_alias::route())
         .route("/api/non-3gpp/accounts/{line_id}/buddy-relation/check",post(check_buddy_relation))
         .route("/api/non-3gpp/accounts/{line_id}/relation-writes",get(relation_updates::relation_history).post(relation_updates::update_relations))
         .route("/api/non-3gpp/accounts/{line_id}/group-management",post(group_management::write_group))
@@ -203,6 +206,12 @@ fn error_status(code: &str) -> StatusCode {
             | "app_account_user_entry_timeout" | "app_account_user_entry_reply_invalid" => StatusCode::SERVICE_UNAVAILABLE,
         "app_account_user_entry_ambiguous" | "app_account_user_entry_realm_mismatch" => StatusCode::CONFLICT,
         "app_account_buddy_check_consent_required" | "app_account_buddy_check_not_installed" => StatusCode::FORBIDDEN,
+        "app_account_session_alias_auth_required" => StatusCode::UNAUTHORIZED,
+        "app_account_session_alias_consent_required" | "app_account_session_alias_not_installed" => StatusCode::FORBIDDEN,
+        "app_account_session_alias_request_invalid" => StatusCode::BAD_REQUEST,
+        "app_account_session_alias_request_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
+        "app_account_session_alias_capacity" => StatusCode::TOO_MANY_REQUESTS,
+        "app_account_session_alias_scope_invalid" | "app_account_session_alias_timeout" | "app_account_session_alias_reply_invalid" => StatusCode::SERVICE_UNAVAILABLE,
         "app_account_buddy_check_request_invalid" => StatusCode::BAD_REQUEST,
         "app_account_group_create_invalid" => StatusCode::BAD_REQUEST,
         "app_account_group_create_not_installed" | "app_account_group_owner_only_not_installed" => StatusCode::FORBIDDEN,

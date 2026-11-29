@@ -69,6 +69,8 @@ pub(crate) mod relation_journal;
 #[cfg(test)]
 pub(crate) mod group_owner_only_test_support;
 #[cfg(test)]
+pub(crate) mod session_alias_account_peer;
+#[cfg(test)]
 pub(crate) mod relation_http_test_peer;
 mod rpc_relation_update;
 pub(crate) mod im_status;

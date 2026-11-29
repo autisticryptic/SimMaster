@@ -9,8 +9,15 @@ use tokio::{net::TcpListener, sync::{mpsc, oneshot}};
 use tokio_rustls::rustls::ServerConfig;
 
 #[derive(Clone, Copy)]
-pub(super) enum Rows { Two, Empty, Rejected }
-pub(super) struct Step { pub rows: Rows, pub seen: oneshot::Sender<()>, pub release: oneshot::Receiver<()> }
+pub(crate) enum Rows { Two, Empty, Rejected }
+pub(crate) struct Step { pub rows: Rows, pub seen: oneshot::Sender<()>, pub release: oneshot::Receiver<()> }
+pub(crate) fn profile(root: &str, port: u16, enabled: bool) -> serde_json::Value {
+    let mut v = support::account_json(root, port);
+    let p = v["profile"].as_object_mut().unwrap();
+    for key in ["group_creation", "group_owner_only"] { p.remove(key); }
+    if enabled { p.insert("session_alias_read".into(), serde_json::json!({"current_session":true})); }
+    v
+}
 fn reply(id: i32, args: &[u8]) -> Vec<u8> {
     let mut p = vec![1]; p.extend_from_slice(encode_reply(id, 0, args).unwrap().expose_to_transport()); p
 }
@@ -22,7 +29,7 @@ fn result(mode: Rows) -> Vec<u8> {
     }
     w.bytes(b"").unwrap(); w.finish().expose_to_transport().to_vec()
 }
-pub(super) async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, mut steps: mpsc::Receiver<Step>) -> usize {
+pub(crate) async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, mut steps: mpsc::Receiver<Step>) -> usize {
     let raw = listener.into_std().unwrap();
     let mut boot = CommonPeer::open(TcpListener::from_std(raw.try_clone().unwrap()).unwrap(), tls.clone()).await;
     let first = boot.next().await.unwrap(); let call = decode_request(&first[1..]).unwrap();

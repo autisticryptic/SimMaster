@@ -1,22 +1,12 @@
 //! Real AccountManager, SQLite and original bootstrap/destination loopback peers; Actions only.
 use super::*;
 use crate::connectivity::app_voice::providers::jegotrip as n;
-use n::{account_runtime::session_alias::PreparedSessionAliasRead, group_owner_only_test_support as support,
+use n::{account_runtime::session_alias::PreparedSessionAliasRead, session_alias_account_peer as local_peer,
     router_runtime::tests::client_read_io::ClientReadTestPoint};
 use std::future::Future;
 use tokio::net::TcpListener;
 use tokio_rustls::rustls::version::TLS13;
-#[path = "session_alias_account_peer.rs"]
-mod local_peer;
-use local_peer::{Rows, Step};
-
-fn profile(root: &str, port: u16, enabled: bool) -> serde_json::Value {
-    let mut v = support::account_json(root, port);
-    let p = v["profile"].as_object_mut().unwrap();
-    for key in ["group_creation", "group_owner_only"] { p.remove(key); }
-    if enabled { p.insert("session_alias_read".into(), serde_json::json!({"current_session":true})); }
-    v
-}
+use local_peer::{profile, Rows, Step};
 async fn bounded<F: Future>(f: F) -> F::Output { tokio::time::timeout(Duration::from_secs(12), f).await.expect("original alias account fixture bound") }
 struct Fixture {
     temp: TempDatabase, manager: AccountManager, line: String, scope: RpcConnectionScope,
