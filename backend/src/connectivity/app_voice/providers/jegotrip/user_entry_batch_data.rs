@@ -47,6 +47,9 @@ impl BatchAidData {
     }
     fn live(&self) -> bool { self.scope.is_open() && !self.scope.session_revoked() && self._charge.belongs_to(&self.scope) }
     pub(in super::super) fn arguments(&self) -> Option<&RpcBytes> { self.live().then_some(&self.arguments) }
+    // Immutable bytes retained by an already-owned mixed frame, not admission
+    // to a new call. Consumers must separately check their live request brand.
+    pub(in super::super) fn retained_arguments(&self)->&[u8]{self.arguments.expose_to_transport()}
     fn index(&self, aid: Aid<'_>) -> Result<usize, usize> { self.aids.binary_search_by(|a|compare(&a.borrowed(),&aid)) }
     /// Decode exactly one full response and cover every requested (kind,value)
     /// once. UID is the map key. Duplicate UID, pair ambiguity, foreign/omitted

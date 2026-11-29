@@ -40,7 +40,7 @@ impl NativeHostingBackend {
         self.alias_account.set(binding.clone()).map_err(|_| SCOPE)?;
         Ok(binding)
     }
-    fn bound_account(&self) -> Option<&AliasAccount> { self.alias_account.get()?.get() }
+    pub(super) fn bound_account(&self) -> Option<&AliasAccount> { self.alias_account.get()?.get() }
     pub(super) async fn login_with_account_alias(&self, attempt: &Attempt, commands: &RuntimeCommands,
         plan: Option<&ProvisionedCommonLogin>, inputs: ArcLoginInputs<'_>, routing: &[RpcProperty<'_>]) -> Result<RuntimeReceipt, BackendFailure> {
         let account = self.bound_account().ok_or(BackendFailure::Unavailable)?;

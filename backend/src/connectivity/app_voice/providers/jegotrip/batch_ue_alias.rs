@@ -32,7 +32,7 @@ impl BatchScheduler {
         let read = AliasRead::start(origin, sequence, deadline)?;
         let size = RequestData::measure(&read.nested())?;
         if bytes.checked_add(size).is_none_or(|total| total > MAX_RETAINED_BYTES) { return Err(BatchError::Backpressure); }
-        let data = RequestData { method: vec![], arguments: vec![], metadata: vec![], bytes: size, client: None, alias: Some(read.clone()) };
+        let data = RequestData { method: vec![], arguments: vec![], metadata: vec![], bytes: size, client: None, alias: Some(read.clone()),multi:None };
         self.last_client_sequence = sequence;
         self.pending_client.insert(sequence); self.client_reads.insert(sequence);
         self.working.requests.insert(sequence, Arc::new(data)); self.alias_read = Some(read.clone());

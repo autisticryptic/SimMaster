@@ -56,6 +56,11 @@ impl RealmContext {
     pub(super) fn eligible(&self)->bool{self.scope.is_open()&&!self.scope.session_revoked()&&self.gate.live()&&!self.retired.load(Ordering::Acquire)&&self._charge.belongs_to(&self.scope)}
     pub(super) fn current(&self)->bool{self.committed.load(Ordering::Acquire)&&self.eligible()}
     pub(super) fn same_value(&self,value:&[u8])->bool{self.realm.as_slice()==value}
+    pub(super) fn permits_target(&self,owner:&AttemptOwner,scope:&RpcConnectionScope,gate:&Arc<ImReceiptGate>,router:&RouterPolicy,target:&super::user_entry_client_target::NewClientTarget)->bool{
+        self.current()&&self.matches(owner,scope,gate)&&self._router.matches(router)&&target.matches(owner,scope,router)
+            &&target.original_source_is(&self._source)&&target.original_bootstrap_id()==self._bootstrap_id
+            &&target.realm_for(owner,scope,router).is_some_and(|v|self.same_value(v))
+    }
     fn invalidate(&self){self.retired.store(true,Ordering::Release);self.changed.notify_waiters();}
     pub(super) fn retire(&self){
         self.invalidate();

@@ -2,6 +2,13 @@
 //! No outer or nested request ID is assigned here; canonical routing is unchanged.
 use super::*;
 impl ArcRpcSession{
+    pub(in super::super) fn capture_multi_aid_auth(&self,query:&Arc<super::super::ue_batch_query::BatchQuery>)->Result<(Box<UserEntryAuth>,Arc<super::super::native_rpc_budget::NativeRpcReservation>),super::super::user_entry_rpc::UserEntryError>{
+        use super::super::user_entry_rpc::UserEntryError as E;
+        query.require_current()?;if !query.matches(&self.owner,&self.connection){return Err(E::Scope);}
+        let bytes=self.user_entry_auth_retained_bytes().map_err(|_|E::Scope)?.checked_add(std::mem::size_of::<super::super::ue_batch_read::BatchRead>()+4096).ok_or(E::Capacity)?;
+        let charge=self.connection.reserve_native_rpc(bytes).map_err(|_|E::Capacity)?;let auth=self.user_entry_auth().map_err(|_|E::Scope)?;
+        Ok((auth,charge))
+    }
     pub(in super::super) fn capture_client_user_entry_auth(&self,query:&Arc<super::super::user_entry_client::ClientUserEntryQuery>)->Result<(Box<UserEntryAuth>,Arc<super::super::native_rpc_budget::NativeRpcReservation>),super::super::user_entry_rpc::UserEntryError>{
         use super::super::user_entry_rpc::UserEntryError as E;
         if !query.matches(&self.owner,&self.connection){return Err(E::Scope);}

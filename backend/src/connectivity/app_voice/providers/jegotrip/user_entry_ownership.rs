@@ -22,6 +22,9 @@ impl UserEntryBook{
     }
     /// Optional matched target DATA, never an auxiliary lease or SDK grant.
     pub(super) fn client_target(&self)->Result<Option<Arc<super::user_entry_client_target::NewClientTarget>>,super::runtime_provision::ProvisionError>{lock(&self.client_target).clone()}
+    pub(super) fn matches_client_target(&self,owner:&AttemptOwner,parent:&RpcConnectionScope,target:&Arc<super::user_entry_client_target::NewClientTarget>)->bool{
+        self.permits_client_read(owner,parent)&&lock(&self.client_target).as_ref().is_ok_and(|t|t.as_ref().is_some_and(|t|Arc::ptr_eq(t,target)))
+    }
     /// The actual book's retirement mutex is a synchronous READ-admission
     /// fence. Notify/waiter Drop alone cannot fence the next unregister frame.
     pub(super) fn permits_client_read(&self,owner:&AttemptOwner,parent:&RpcConnectionScope)->bool{&self.owner==owner&&self.parent.matches(parent)&&self.live()}
