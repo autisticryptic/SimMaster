@@ -82,7 +82,7 @@ fn ue_realm_basis_unmatched_id_foreign_scope_or_owner_cannot_change_original(){
 #[test]
 fn ue_realm_basis_invalid_tail_or_epoch_closes_without_installing_rows(){
     for tail in [false,true]{let mut f=Case::new();let wait=f.begin();let call=f.swap();let mut raw=patch(&call,&changed(),Some((wait.sequence(),&single())),&[]);
-        let r=n::rpc_envelope::decode_reply(&raw[1..]).unwrap();let mut bytes=r.result_stream.to_vec();if tail{bytes.push(255);}else{bytes[1..5].fill(0);}raw=packet(call.call_id,0,&bytes);
+        let r=n::rpc_envelope::decode_reply(&raw[1..]).unwrap();let mut bytes=r.result_stream.to_vec();assert_eq!(&bytes[..2],&[0,1]);assert_eq!(&bytes[2..6],&81u32.to_be_bytes());if tail{bytes.push(255);}else{bytes[2..6].fill(0);}raw=packet(call.call_id,0,&bytes);
         let result=f.b.on_plaintext_packet(&f.owner,&f.scope,&raw,10);
         if tail{assert!(result.unwrap().iter().any(|e|matches!(e,OfflineEvent::Callback(c) if matches!(c.callback,n::controller::Callback::Failure(_)))));}else{assert!(result.is_err());}
         assert!(!f.scope.is_open());assert_eq!(f.fresh(&wait),None);
