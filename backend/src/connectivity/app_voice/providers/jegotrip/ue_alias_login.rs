@@ -15,14 +15,22 @@ fn fingerprint(inputs:&ArcLoginInputs<'_>)->[u8;32]{
 pub(super) struct AliasLogin{entry:Zeroizing<Vec<u8>>,digest:[u8;32],origin:Arc<AliasOrigin>,router:super::router_connector::RouterPolicyIdentity,_charge:Arc<NativeRpcReservation>}
 impl AliasLogin{
     pub(super) fn capture(owner:&AttemptOwner,scope:&RpcConnectionScope,plan:&ProvisionedCommonLogin,router:&RouterPolicy,gate:Arc<ImReceiptGate>,inputs:&ArcLoginInputs<'_>)->Result<Self,CodecError>{
+        Self::capture_bound(owner, scope, plan, router, gate, inputs, None)
+    }
+    pub(super) fn from_account(owner: &AttemptOwner, scope: &RpcConnectionScope, plan: &ProvisionedCommonLogin, router: &RouterPolicy,
+        gate: Arc<ImReceiptGate>, inputs: &ArcLoginInputs<'_>, account: super::account_runtime::AliasAccount) -> Result<Self, CodecError> {
+        Self::capture_bound(owner, scope, plan, router, gate, inputs, Some(account))
+    }
+    fn capture_bound(owner: &AttemptOwner, scope: &RpcConnectionScope, plan: &ProvisionedCommonLogin, router: &RouterPolicy,
+        gate: Arc<ImReceiptGate>, inputs: &ArcLoginInputs<'_>, account: Option<super::account_runtime::AliasAccount>) -> Result<Self, CodecError> {
         let entry=plan.entry_for(owner,scope,router).map_err(|_|CodecError::InvalidField)?;
         let charge=scope.reserve_native_rpc(entry.identity().len()+std::mem::size_of::<Self>()+128)?;
-        let origin=AliasOrigin::from_plan(owner,scope,router,plan,inputs,gate)?;
+        let origin=AliasOrigin::from_bound_plan(owner,scope,router,plan,inputs,gate,account)?;
         Ok(Self{entry:Zeroizing::new(entry.identity().to_vec()),digest:fingerprint(inputs),origin,router:router.original_identity(),_charge:charge})
     }
     pub(super) fn entry(&self)->&[u8]{&self.entry}
     pub(super) fn current(&self,owner:&AttemptOwner,scope:&RpcConnectionScope,inputs:&ArcLoginInputs<'_>)->bool{
-        self.origin.matches(owner,scope)&&self.digest==fingerprint(inputs)&&self._charge.belongs_to(scope)
+        self.origin.matches(owner,scope)&&self.origin.account_current()&&self.digest==fingerprint(inputs)&&self._charge.belongs_to(scope)
     }
     pub(super) fn transport_matches(&self,router:&super::router_connector::RouterPolicyIdentity)->bool{self.router.same(router)}
     pub(super) fn into_origin(self)->Arc<AliasOrigin>{self.origin}

@@ -18,6 +18,7 @@ struct State {
 }
 pub(in super::super) struct AliasOrigin {
     owner: AttemptOwner, scope: RpcConnectionScope, gate: Arc<ImReceiptGate>,
+    account: Option<super::super::account_runtime::AliasAccount>,
     state: Mutex<State>, _charge: Arc<NativeRpcReservation>,
 }
 impl AliasOrigin {
@@ -25,6 +26,11 @@ impl AliasOrigin {
     /// Never reconstruct this brand after login from equal-looking strings.
     pub(in super::super) fn from_plan(owner: &AttemptOwner, scope: &RpcConnectionScope, router: &RouterPolicy,
         plan: &ProvisionedCommonLogin, inputs: &ArcLoginInputs<'_>, gate: Arc<ImReceiptGate>) -> Result<Arc<Self>, CodecError> {
+        Self::from_bound_plan(owner, scope, router, plan, inputs, gate, None)
+    }
+    pub(in super::super) fn from_bound_plan(owner: &AttemptOwner, scope: &RpcConnectionScope, router: &RouterPolicy,
+        plan: &ProvisionedCommonLogin, inputs: &ArcLoginInputs<'_>, gate: Arc<ImReceiptGate>,
+        account: Option<super::super::account_runtime::AliasAccount>) -> Result<Arc<Self>, CodecError> {
         let fields = plan.fields_for(owner, scope, router).map_err(|_| CodecError::InvalidField)?;
         if plan.bootstrap_call_id() <= 0 || !gate.live() || scope.session_revoked()
             || inputs.domain_name != fields.domain_name || inputs.domain_id != fields.domain_id
@@ -33,7 +39,26 @@ impl AliasOrigin {
             return Err(CodecError::InvalidField);
         }
         let charge = scope.reserve_native_rpc(size_of::<Self>() + owner.line_id().len() + 128)?;
-        Ok(Arc::new(Self { owner: owner.clone(), scope: scope.clone(), gate, state: Mutex::default(), _charge: charge }))
+        let source = Arc::new(Self { owner: owner.clone(), scope: scope.clone(), gate, account, state: Mutex::default(), _charge: charge });
+        source.require_account()?;
+        Ok(source)
+    }
+    fn require_account(&self) -> Result<(), CodecError> {
+        if let Some(account) = &self.account {
+            account.require_current(&self.owner, &self.scope, &self.gate).map_err(|e|
+                if e == "app_account_session_alias_capacity" { CodecError::TooLarge } else { CodecError::InvalidField })?;
+        }
+        Ok(())
+    }
+    pub(in super::super) fn account_current(&self) -> bool { self.require_account().is_ok() }
+    pub(in super::super) fn require_action(&self, action: &super::super::ue_alias_action::AliasAction) -> Result<(), CodecError> {
+        let same_account = match (&self.account, action.account()) {
+            (Some(original), Some(prepared)) => original.same(prepared), (None, None) => true, _ => false,
+        };
+        if !same_account || !Arc::ptr_eq(&self.gate, &action.parent_gate()) || !action.matches(&self.owner, &self.scope) {
+            return Err(CodecError::InvalidField);
+        }
+        self.require_account()
     }
     fn state(&self) -> MutexGuard<'_, State> { self.state.lock().unwrap_or_else(|p| p.into_inner()) }
     fn live(&self) -> bool { self.scope.is_open() && !self.scope.session_revoked() && self.gate.live() }
@@ -45,7 +70,7 @@ impl AliasOrigin {
     }
     pub(in super::super) fn reported_pair(&self, kind: &[u8], value: &[u8]) -> Option<bool> {
         let s = self.state();
-        if !self.live() || s.retired || kind.is_empty() || value.is_empty() { return None; }
+        if self.account.is_some() || !self.live() || s.retired || kind.is_empty() || value.is_empty() { return None; }
         s.snapshot.as_ref().map(|rows| rows.contains(kind, value))
     }
     // A private negative-only mutation. The caller must authenticate the
@@ -81,6 +106,7 @@ impl AliasRead {
         std::ptr::eq(s.waiting.as_ptr(), self) && !s.retired && self.origin.live() && self.actor_current() && Instant::now() < self.deadline
     }
     fn actor_current(&self)->bool{self.actor_interest.lock().unwrap_or_else(|p|p.into_inner()).as_ref().is_none_or(|(interest,parent)|interest.live()&&parent.live())}
+    pub(in super::super) fn account_current(&self) -> bool { self.origin.account_current() }
     pub(in super::super) fn pending(&self) -> bool { self.is_waiting(&self.origin.state()) }
     pub(in super::super) fn cancel(&self) {
         let mut s = self.origin.state(); if std::ptr::eq(s.waiting.as_ptr(), self) { s.waiting = Weak::new(); }
@@ -104,6 +130,9 @@ impl StagedAliases {
     pub(in super::super) fn discard(self) { self.read.cancel(); }
     pub(super) fn finish(self, origin: &Arc<AliasOrigin>) {
         if !Arc::ptr_eq(&self.read.origin, origin) { return; }
+        // Do not publish even a well-formed stale reply into the last-good cache.
+        // In particular no DB lock may be nested inside origin.state().
+        if !origin.account_current() { self.read.cancel(); return; }
         let mut s = origin.state();
         if !self.read.is_waiting(&s) { return; }
         s.waiting = Weak::new();
@@ -141,11 +170,19 @@ impl AliasWait {
     /// Read-only DATA from exactly this successful, still-current full reply.
     /// Failure, supersession or even a selective mutation cannot borrow it.
     pub(in super::super) fn observed_pair(&self, owner: &AttemptOwner, scope: &RpcConnectionScope, kind: &[u8], value: &[u8]) -> Option<bool> {
-        let read = &self.0; let origin = &read.origin; let s = origin.state();
+        if kind.is_empty() || value.is_empty() { return None; }
+        self.observed(owner, scope, |rows| rows.contains(kind, value))
+    }
+    pub(in super::super) fn observed_count(&self, owner: &AttemptOwner, scope: &RpcConnectionScope) -> Option<usize> {
+        self.observed(owner, scope, AliasRows::count)
+    }
+    fn observed<T>(&self, owner: &AttemptOwner, scope: &RpcConnectionScope, select: impl FnOnce(&AliasRows) -> T) -> Option<T> {
+        let read = &self.0; let origin = &read.origin;
+        if !origin.account_current() { return None; }
+        let s = origin.state();
         if &origin.owner != owner || !origin.scope.matches(scope) || !origin.live() || s.retired
-            || !read.actor_current() || Instant::now() >= read.deadline || !std::ptr::eq(s.observed.as_ptr(), Arc::as_ptr(read))
-            || kind.is_empty() || value.is_empty() { return None; }
-        s.snapshot.as_ref().map(|rows| rows.contains(kind, value))
+            || !read.actor_current() || Instant::now() >= read.deadline || !std::ptr::eq(s.observed.as_ptr(), Arc::as_ptr(read)) { return None; }
+        s.snapshot.as_ref().map(select)
     }
 }
 impl Drop for AliasWait { fn drop(&mut self) { self.0.cancel(); } }

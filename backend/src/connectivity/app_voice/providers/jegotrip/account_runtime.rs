@@ -27,6 +27,9 @@ use tokio::sync::{mpsc, Mutex as AsyncMutex};
 mod reconciliation;
 #[path="account_user_entry.rs"]
 mod user_entry;
+#[path="account_session_alias.rs"]
+mod session_alias;
+pub(super) use session_alias::AliasAccount;
 #[path="account_user_read_recipient.rs"]
 mod user_read_recipient;
 #[path="account_read_status.rs"]
@@ -711,6 +714,9 @@ impl AccountManager {
         let reconnect_attempt = previous.map_or(1, |(_, attempt)| attempt);
         let call_settings = config.runtime_calls()?;
         let (backend, events) = self.factory.build(&config)?;
+        let alias_opt_in = config.profile.session_alias_read.is_some_and(|p| p.current_session);
+        if alias_opt_in != backend.session_alias_installed() { return Err("app_account_configuration_invalid"); }
+        let alias_binding = if alias_opt_in { Some(backend.reserve_alias_binding()?) } else { None };
         let mut controller = HostingController::new(line_id.to_owned(), Some(backend.clone()));
         controller.import(config.credentials, now).map_err(controller_error)?;
         let holder = lock(&self.claim).as_ref().map(|claim| claim.instance.clone());
@@ -734,6 +740,10 @@ impl AccountManager {
             accepting: AtomicBool::new(true), stopping: AtomicBool::new(false), error: Mutex::new(None), task: AsyncMutex::new(None) });
         // Retain the owning backend BEFORE any await that can create IO. A
         // cancelled HTTP future leaves this same run available for stop/retry.
+        if let Some(binding) = alias_binding {
+            // Only this start owns the initializer of the previously empty cell.
+            assert!(binding.set(AliasAccount::original(&run)).is_ok());
+        }
         *lock(&slot.run) = Some(run.clone());
         let mut retirement = Retirement::new(run.clone());
         let weak = Arc::downgrade(&run);

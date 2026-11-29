@@ -1,5 +1,5 @@
-//! Internal protocol layer only. Ordinary account start, HTTP and group creation
-//! do not install this source, send this READ, or consume membership for a WRITE.
+//! Account-enabled reads still require the original login, explicit per-read
+//! interest and current lease. No membership data is a group WRITE grant.
 use super::*;
 use super::super::{batch_scheduler::{AliasOrigin, AliasWait}, im_inbox::ImReceiptGate,
     router_connector::RouterPolicy, runtime_provision::ProvisionedCommonLogin};
@@ -27,7 +27,22 @@ impl OfflineBackend {
         if self.ue_origin.is_some()||self.client_actor.alias_router.as_ref().is_none_or(|r|!binding.transport_matches(r))||!binding.current(&owner,&scope,&inputs)||!self.protocol.initial_common_object_is(binding.entry()){return Err(CodecError::InvalidField.into());}
         let packets=self.prepare_login(inputs,routing)?;self.ue_origin=Some(binding.into_origin());Ok(packets)
     }
+    pub(in super::super) fn check_alias_action(&self, action: &super::super::ue_alias_action::AliasAction) -> Result<(), CodecError> {
+        let origin = self.ue_origin.as_ref().ok_or(CodecError::InvalidField)?;
+        if self.phase() != ArcPhase::Authenticated { return Err(CodecError::InvalidField); }
+        origin.require_action(action)
+    }
+    pub(in super::super) fn begin_actor_alias_read(&mut self, action: &super::super::ue_alias_action::AliasAction, deadline: Instant) -> Result<AliasWait, ProtocolError> {
+        self.check_alias_action(action)?;
+        self.queue_alias_read(action.owner(), &action.scope(), deadline)
+    }
+    // Protocol fixtures exercise the tracker directly. No unbranded route to
+    // the managed read is present in the shipping binary.
+    #[cfg(test)]
     pub(in super::super) fn begin_ue_alias_read(&mut self, owner: &AttemptOwner, scope: &RpcConnectionScope, deadline: Instant) -> Result<AliasWait, ProtocolError> {
+        self.queue_alias_read(owner, scope, deadline)
+    }
+    fn queue_alias_read(&mut self, owner: &AttemptOwner, scope: &RpcConnectionScope, deadline: Instant) -> Result<AliasWait, ProtocolError> {
         let source = self.ue_origin.as_ref().ok_or(CodecError::InvalidField)?;
         if self.phase() != ArcPhase::Authenticated || !source.matches(owner, scope) { return Err(CodecError::InvalidField.into()); }
         Ok(self.tracker.queue_ue_alias(self.scheduler.as_mut().ok_or(CodecError::InvalidField)?, source, deadline)?)
