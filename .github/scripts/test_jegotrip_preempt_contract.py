@@ -11,7 +11,7 @@ class Preempt(unittest.TestCase):
   for x in ['!config.current_session','!self.session_alias_read','self.native_receivers.is_none()']:self.assertIn(x,p)
  def test_bound_login_is_the_only_activation_and_matched_auth_is_required(self):
   p=s('arc_ue_preempt');self.assertIn('!self.rpc.can_arm_native_receivers()',p);self.assertIn('self.native_receivers.is_none()',p)
-  self.assertLess(p.index('let packet=self.prepare_login('),p.index('self.preempt.pending=Some'))
+  self.assertLess(p.index('let packet=self.prepare_alias_bound_login('),p.index('self.preempt.pending=Some'))
   self.assertIn('self.rpc.relation_identity()?',p);self.assertIn('self.activate_preempt()?;',s('arc_protocol'))
   self.assertIn('binding.preempt_source()',s('offline_ue_alias'));self.assertIn('self.preempt.clear();',s('arc_protocol'))
  def test_metadata_kind_pair_and_full_body_are_independent(self):

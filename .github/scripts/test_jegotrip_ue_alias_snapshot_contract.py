@@ -10,7 +10,7 @@ class AliasProtocol(unittest.TestCase):
             self.assertNotIn('begin_ue_alias_read',src(module));self.assertNotIn('reported_ue_pair',src(module))
         self.assertNotIn('pub mod ue_alias',src('mod'));self.assertNotIn('Serialize',src('ue_alias_snapshot'))
     def test_frozen_login_and_real_nested_tracker_sequence(self):
-        s=src('offline_ue_alias');self.assertLess(s.index('initial_common_object_is'),s.index('self.prepare_login('));self.assertLess(s.index('self.prepare_login('),s.index('self.ue_origin = Some'))
+        s=src('offline_ue_alias');self.assertLess(s.index('initial_common_object_is'),s.index('self.prepare_login_bound_to_alias('));self.assertLess(s.index('self.prepare_login_bound_to_alias('),s.index('self.ue_origin = Some'))
         self.assertIn('inputs.domain_name != fields.domain_name',src('ue_alias_snapshot'));self.assertIn('b"DomainName" | b"Arc.Realm"',src('ue_alias_snapshot'))
         t=src('rpc_pending').split('fn queue_ue_alias',1)[1].split('fn prepare_client_user_entry',1)[0];self.assertLess(t.index('scheduler.queue_ue_alias('),t.index('self.next_id = sequence.checked_add(1)'))
     def test_group_commit_not_a_direct_or_epoch_ack(self):

@@ -55,6 +55,8 @@ mod relation_identity;
 pub(super) use relation_identity::RelationIdentity;
 #[path="rpc_relation_update_session.rs"]
 mod relation_session;
+#[path="rpc_alias_realm.rs"]
+mod alias_realm;
 struct ArcAuthentication { user_id: Vec<u8>, selected_session_id: Vec<u8>, token: Vec<u8> }
 impl Drop for ArcAuthentication {
     fn drop(&mut self) { self.user_id.zeroize(); self.selected_session_id.zeroize(); self.token.zeroize(); }
@@ -84,6 +86,7 @@ pub struct ArcRpcSession {
     next_id: Option<i32>,
     pending: BTreeMap<i32, PendingRpc>,
     authentication: Option<ArcAuthentication>,
+    alias_source: Option<std::sync::Weak<super::batch_scheduler::AliasOrigin>>,
     hosting_tracker_taken: bool,
     batch_scheduler_taken: bool,
     packet_transport_taken: bool,
@@ -114,6 +117,7 @@ pub struct OwnedBatchReply<'a> {
     call_id: i32,
     reply: BatchReply<'a>,
     scheduler: Option<Arc<()>>,
+    alias_source: Option<std::sync::Weak<super::batch_scheduler::AliasOrigin>>,
 }
 
 impl<'a> OwnedBatchReply<'a> {
@@ -121,6 +125,11 @@ impl<'a> OwnedBatchReply<'a> {
     pub fn call_id(&self) -> i32 { self.call_id }
     pub fn reply(&self) -> &BatchReply<'a> { &self.reply }
     pub(super) fn is_scheduled(&self) -> bool { self.scheduler.is_some() }
+    pub(super) fn observe_alias_basis(&self) {
+        if let Some(source) = self.alias_source.as_ref().and_then(std::sync::Weak::upgrade) {
+            source.observe_domain_basis(&self.reply.properties);
+        }
+    }
     pub(super) fn matches_scheduler(&self, scheduler: &Arc<()>) -> bool {
         self.scheduler.as_ref().is_some_and(|original| Arc::ptr_eq(original, scheduler))
     }
@@ -203,7 +212,7 @@ impl ArcRpcSession {
         let connection=RpcConnectionScope::fresh();let call_book=CallBook::new(owner.clone(),connection.clone());
         let alive=super::alive_session::AliveLink::original(owner.clone(),connection.clone());
         Self { owner, connection, phase: ArcPhase::Initial,
-            next_id: Some(1), pending: BTreeMap::new(), authentication: None, hosting_tracker_taken: false,
+            next_id: Some(1), pending: BTreeMap::new(), authentication: None, alias_source: None, hosting_tracker_taken: false,
             batch_scheduler_taken: false, packet_transport_taken: false,common_transport_claimed:false,common_identity:None,main_account:None,login_uri:None,login_application:None,login_domain:None,call_book,alive,im_replies:Vec::new(),received_replies:Vec::new(),user_read_replies:Vec::new(),send_replies:Vec::new(),relation_requests:BTreeMap::new(),relation_replies:Vec::new() }
     }
 
@@ -493,6 +502,7 @@ impl ArcRpcSession {
         self.next_id = id.checked_add(1); self.pending.clear();self.call_book.close();self.alive.close();
         self.pending.insert(id, PendingRpc { kind: PendingKind::Logout, selected_session_id: None, scheduler: None,call:None,im:None,received:None,user_read:None,send:None });
         self.im_replies.clear();self.received_replies.clear();self.user_read_replies.clear();self.send_replies.clear();
+        self.retire_alias_source();
         self.phase = ArcPhase::LogoutPending; Ok((id, bytes))
     }
 
@@ -566,6 +576,7 @@ impl ArcRpcSession {
     }
 
     pub fn close(&mut self) {
+        self.retire_alias_source();
         self.phase = ArcPhase::Closed;
         self.connection.close();
         self.authentication = None;
@@ -664,6 +675,7 @@ impl ArcRpcSession {
                     self.authentication = Some(ArcAuthentication { user_id: result.user_id.to_vec(),
                         selected_session_id, token: result.session_token.to_vec() });
                     self.phase = ArcPhase::Authenticated;
+                    self.observe_alias_properties(&result.properties);
                     ArcReply::Login(OwnedRpcCallback { owner: self.owner.clone(), callback: Callback::SdkLogin { success: true } })
                 }
                 _ => self.failure(),
@@ -676,10 +688,14 @@ impl ArcRpcSession {
                 _ => self.failure(),
             },
             PendingKind::Swap => match decode_swap_calls_reply(reply.result_code, reply.result_stream) {
-                Ok(result) if result.success => ArcReply::Swap(OwnedBatchReply {
-                    owner: self.owner.clone(), connection: self.connection.clone(), call_id: reply.call_id, reply: result,
-                    scheduler: pending.scheduler.take(),
-                }),
+                Ok(result) if result.success => {
+                    // Preserve the original weak source until its scheduler
+                    // validates epoch/ACK before observing this response's patch.
+                    ArcReply::Swap(OwnedBatchReply {
+                        owner: self.owner.clone(), connection: self.connection.clone(), call_id: reply.call_id, reply: result,
+                        scheduler: pending.scheduler.take(), alias_source: self.alias_source.clone(),
+                    })
+                },
                 _ => self.failure(),
             },
         };

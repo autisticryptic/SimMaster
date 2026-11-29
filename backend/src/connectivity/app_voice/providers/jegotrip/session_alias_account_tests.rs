@@ -1,6 +1,8 @@
 //! Real AccountManager, SQLite and original bootstrap/destination loopback peers; Actions only.
 #[path="ue_preempt_account_tests.rs"]
 mod preempt;
+#[path="ue_realm_basis_account_tests.rs"]
+mod realm_basis;
 use super::*;
 use crate::connectivity::app_voice::providers::jegotrip as n;
 use n::{account_runtime::session_alias::PreparedSessionAliasRead, session_alias_account_peer as local_peer,

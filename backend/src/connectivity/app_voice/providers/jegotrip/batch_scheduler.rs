@@ -555,6 +555,9 @@ impl BatchScheduler {
             }
         }
         self.ensure_retention(now_ms)?;
+        // Only the matched, fully validated outer reply supplies these config
+        // patch fields. Retire an old alias basis before staging sibling rows.
+        batch.observe_alias_basis();
         self.peer_incarnation = Some(words.incarnation);
         merge_bitmap(&mut self.peer_next, &mut self.peer_batches, words.next_batch, words.batches);
         self.dedup = dedup;
