@@ -3,9 +3,15 @@ use super::*;
 use super::super::{batch_scheduler::AliasOrigin, ue_preempt::PreemptBinding};
 use std::{sync::Arc,time::Duration};
 #[derive(Default)]
-pub(super) struct PreemptState { pending: Option<(Arc<AliasOrigin>,Duration)>, binding: Option<Arc<PreemptBinding>> }
+pub(super) struct PreemptState { pending: Option<(Arc<AliasOrigin>,Duration)>, binding: Option<Arc<PreemptBinding>>,
+    #[cfg(test)] reply_gate: Option<Arc<super::super::router_runtime::tests::auxiliary_io::AuxiliaryIoTest>>,
+}
 impl PreemptState { pub(super) fn clear(&mut self) { self.pending=None;self.binding=None; } }
 impl ArcProtocol {
+    #[cfg(test)]
+    pub(in super::super) fn test_preempt_reply_gate(&mut self,gate:Arc<super::super::router_runtime::tests::auxiliary_io::AuxiliaryIoTest>){
+        assert!(self.preempt.reply_gate.replace(gate).is_none());
+    }
     pub(in super::super) fn prepare_preempt_login(&mut self,origin:Arc<AliasOrigin>,timeout:Duration,inputs:ArcLoginInputs<'_>,routing:&[RpcProperty<'_>])->Result<OwnedCallPackets,ProtocolError> {
         if !self.rpc.can_arm_native_receivers() || self.native_receivers.is_none() || self.preempt.pending.is_some() || self.preempt.binding.is_some()
             || timeout.is_zero() || timeout>Duration::from_secs(30) || !origin.matches(self.rpc.owner(),&self.rpc.connection_scope()) { return Err(CodecError::InvalidField.into()); }
@@ -29,6 +35,9 @@ impl ArcProtocol {
         let mut packets=encode_call_packets(CallKind::Reply,reply.expose_to_transport(),TLS_FRAGMENT_THRESHOLD)?;
         for packet in &mut packets{packet.retain_group_event_packet(guard.clone());}
         self.direct_last_id=request.call_id;self.record_direct(request.call_id,magic.to_vec());
+        // Fixture gate arms only after the actual semantic preempt reply exists,
+        // never on an earlier transport ACK needed to receive the notification.
+        #[cfg(test)] if let Some(gate)=self.preempt.reply_gate.take(){gate.arm();}
         Ok(Some(OwnedCallPackets::uncharged(request.call_id,packets)))
     }
 }
