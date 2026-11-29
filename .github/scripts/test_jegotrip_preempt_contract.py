@@ -34,4 +34,8 @@ class Preempt(unittest.TestCase):
   for f in (R/'backend/src/api').glob('*.rs'):self.assertNotIn('preempt_ue_pair(',f.read_text(encoding='utf-8'))
   for name in ['ue_preempt_protocol_tests','ue_preempt_account_tests','ue_preempt_io_tests']:self.assertNotIn('#[ignore',s(name))
   self.assertIn('ue_preempt_io_tests.rs',s('arc_native_actor_tests'));self.assertIn('ue_preempt_protocol_tests.rs',s('ue_alias_protocol_tests'));self.assertIn('ue_preempt_account_tests.rs',s('session_alias_account_tests'))
+ def test_physical_prefix_is_armed_only_after_semantic_reply_not_prior_channel_ack(self):
+  proto=s('arc_ue_preempt').split('fn direct_preempt',1)[1];self.assertLess(proto.index('encode_call_packets(CallKind::Reply'),proto.index('gate.arm()'))
+  test=s('ue_preempt_io_tests');self.assertIn('test_preempt_reply_gate(prefix.clone())',test);self.assertNotIn('prefix.arm()',test);self.assertIn('gate.retire();prefix.wake_original()',test);self.assertIn('assert_eq!(cleanup.reason,RuntimeError::Closed',test)
+  gate=s('user_entry_io_test_gate').split('fn wake_original',1)[1].split('fn scope',1)[0];self.assertIn('w.wake()',gate);self.assertNotIn('poll_write',gate)
 if __name__=='__main__':unittest.main()

@@ -6,6 +6,8 @@ use super::super::{batch_scheduler::{AliasOrigin, AliasWait}, im_inbox::ImReceip
 use std::{sync::Arc, time::Instant};
 
 impl OfflineBackend {
+    #[cfg(test)]
+    pub(in super::super) fn test_preempt_reply_gate(&mut self,gate:Arc<super::super::router_runtime::tests::auxiliary_io::AuxiliaryIoTest>){self.protocol.test_preempt_reply_gate(gate);}
     pub(in super::super) fn prepare_login_with_ue_alias_source(&mut self, plan: &ProvisionedCommonLogin, router: &RouterPolicy,
         gate: Arc<ImReceiptGate>, inputs: ArcLoginInputs<'_>, routing: &[RpcProperty<'_>]) -> Result<OwnedCallPackets, ProtocolError> {
         let owner = self.tracker.batch_owner()?;
