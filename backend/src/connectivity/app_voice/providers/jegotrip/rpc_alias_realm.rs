@@ -7,7 +7,9 @@ impl ArcRpcSession {
         -> Result<(i32,RpcBytes),CodecError> {
         if !self.can_arm_native_receivers() || self.alias_source.is_some() || !source.matches(&self.owner,&self.connection)
             || !source.domain_basis_is(inputs.domain_name) || !source.account_current() { return Err(CodecError::InvalidField); }
+        let install=source.begin_realm_install()?;
         let packet=self.prepare_login(inputs,routing)?;
+        if let Err(error)=install.commit(){self.close();return Err(error);}
         // The source is already held by the original OfflineBackend. Retaining
         // a weak link here adds neither a second context nor an IO owner.
         self.alias_source=Some(Arc::downgrade(source));

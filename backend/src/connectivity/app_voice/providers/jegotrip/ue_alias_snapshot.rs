@@ -22,6 +22,7 @@ pub(in super::super) struct AliasOrigin {
     // Exact bytes from the matched provision, never a public effective-realm
     // assertion. A later different DomainName only invalidates this context.
     domain_basis: zeroize::Zeroizing<Vec<u8>>,
+    realm: Arc<super::super::ue_realm::RealmContext>,
     state: Mutex<State>, _charge: Arc<NativeRpcReservation>,
 }
 impl AliasOrigin {
@@ -42,7 +43,8 @@ impl AliasOrigin {
             return Err(CodecError::InvalidField);
         }
         let charge = scope.reserve_native_rpc(size_of::<Self>() + owner.line_id().len() + fields.domain_name.len() + 128)?;
-        let source = Arc::new(Self { owner: owner.clone(), scope: scope.clone(), gate, account,
+        let realm = super::super::ue_realm::RealmContext::prepare(owner,scope,router,plan,gate.clone())?;
+        let source = Arc::new(Self { owner: owner.clone(), scope: scope.clone(), gate, account, realm,
             domain_basis: zeroize::Zeroizing::new(fields.domain_name.to_vec()), state: Mutex::default(), _charge: charge });
         source.require_account()?;
         Ok(source)
@@ -59,12 +61,13 @@ impl AliasOrigin {
         let same_account = match (&self.account, action.account()) {
             (Some(original), Some(prepared)) => original.same(prepared), (None, None) => true, _ => false,
         };
-        if !same_account || !self.matches(&self.owner, &self.scope) || !Arc::ptr_eq(&self.gate, &action.parent_gate()) || !action.matches(&self.owner, &self.scope) {
+        if !same_account || !self.matches(&self.owner, &self.scope) || !action.realm_is(&self.realm) || !Arc::ptr_eq(&self.gate, &action.parent_gate()) || !action.matches(&self.owner, &self.scope) {
             return Err(CodecError::InvalidField);
         }
         self.require_account()
     }
-    pub(in super::super) fn domain_basis_is(&self, bytes: &[u8]) -> bool { self.domain_basis.as_slice() == bytes }
+    pub(in super::super) fn domain_basis_is(&self, bytes: &[u8]) -> bool { self.domain_basis.as_slice() == bytes && self.realm.same_value(bytes) }
+    pub(in super::super) fn begin_realm_install(&self)->Result<super::super::ue_realm::RealmInstall,CodecError>{self.realm.begin()}
     /// __adjustOutParams installs login fields and patches successful swap
     /// fields. Absent DomainName keeps the original fallback; empty, opaque or
     /// different bytes cannot renew it. Retirement is sticky even for A-B-A.
@@ -75,11 +78,14 @@ impl AliasOrigin {
     pub(in super::super) fn owner(&self) -> &AttemptOwner { &self.owner }
     pub(in super::super) fn scope(&self) -> &RpcConnectionScope { &self.scope }
     fn state(&self) -> MutexGuard<'_, State> { self.state.lock().unwrap_or_else(|p| p.into_inner()) }
-    fn live(&self) -> bool { self.scope.is_open() && !self.scope.session_revoked() && self.gate.live() }
+    fn live(&self) -> bool { self.scope.is_open() && !self.scope.session_revoked() && self.gate.live() && self.realm.current() }
     pub(in super::super) fn matches(&self, owner: &AttemptOwner, scope: &RpcConnectionScope) -> bool {
-        &self.owner == owner && self.scope.matches(scope) && self.live() && !self.state().retired
+        // Before original login encoding a candidate may only be bound; reads
+        // additionally require the actual committed context through live().
+        &self.owner == owner && self.scope.matches(scope) && self.realm.eligible() && !self.state().retired
     }
     pub(in super::super) fn retire(&self) {
+        self.realm.retire();
         let mut state = self.state(); *state = State { retired: true, ..State::default() };
     }
     pub(in super::super) fn reported_pair(&self, kind: &[u8], value: &[u8]) -> Option<bool> {

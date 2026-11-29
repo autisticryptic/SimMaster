@@ -5,6 +5,8 @@ mod deadline;
 mod preempt;
 #[path="ue_realm_basis_protocol_tests.rs"]
 mod realm_basis;
+#[path="ue_realm_context_tests.rs"]
+mod realm_context;
 use super::*;
 use n::{arc_protocol::OwnedCallPackets, batch_scheduler::AliasWait, rpc_stream::{CodecError, RpcProperty},
     runtime_provision::ProvisionedCommonLogin};

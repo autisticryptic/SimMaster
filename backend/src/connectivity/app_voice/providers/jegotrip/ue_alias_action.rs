@@ -7,6 +7,7 @@ use std::{fmt,sync::{Arc,atomic::{AtomicBool,Ordering}},time::Instant};
 pub(super) struct AliasAction {
     owner: AttemptOwner, scope: RpcConnectionScope, gate: Arc<ImReceiptGate>, interest: Arc<ImReceiptGate>,
     deadline: Instant, claimed: AtomicBool, account: Option<super::account_runtime::AliasAccount>,
+    realm: Option<Arc<super::ue_realm::RealmContext>>,
     #[cfg(test)] test: std::sync::Mutex<Option<Arc<super::router_runtime::tests::client_read_io::ClientReadIoTest>>>,
     _charge: Arc<NativeRpcReservation>,
 }
@@ -23,20 +24,24 @@ impl AliasAction {
         let now=Instant::now();
         if !scope.is_open()||scope.session_revoked()||!gate.live()||now>=deadline||deadline.saturating_duration_since(now)>std::time::Duration::from_secs(30){return Err(CodecError::InvalidField);}
         let charge=scope.reserve_native_rpc(std::mem::size_of::<Self>()+owner.line_id().len()+256)?;
-        Ok(Arc::new(Self{owner:owner.clone(),scope:scope.clone(),gate,interest:ImReceiptGate::fresh(),deadline,claimed:AtomicBool::new(false),account,
+        // Freeze the actual committed context before controller/actor await.
+        // Absence is not permission: the original actor requires identity below.
+        let realm=scope.realm_slot().current(owner,scope,&gate);
+        Ok(Arc::new(Self{owner:owner.clone(),scope:scope.clone(),gate,interest:ImReceiptGate::fresh(),deadline,claimed:AtomicBool::new(false),account,realm,
             #[cfg(test)]test:std::sync::Mutex::new(None),_charge:charge}))
     }
     pub(super) fn account(&self) -> Option<&super::account_runtime::AliasAccount> { self.account.as_ref() }
     pub(super) fn owner(&self)->&AttemptOwner{&self.owner}
     pub(super) fn scope(&self)->RpcConnectionScope{self.scope.clone()}
     pub(super) fn deadline(&self)->Instant{self.deadline}
-    pub(super) fn live(&self)->bool{self.scope.is_open()&&!self.scope.session_revoked()&&self.gate.live()&&self.interest.live()&&Instant::now()<self.deadline}
+    pub(super) fn live(&self)->bool{self.scope.is_open()&&!self.scope.session_revoked()&&self.gate.live()&&self.interest.live()&&self.realm.as_ref().is_none_or(|r|r.current())&&Instant::now()<self.deadline}
+    pub(super) fn realm_is(&self,realm:&Arc<super::ue_realm::RealmContext>)->bool{self.realm.as_ref().is_some_and(|r|Arc::ptr_eq(r,realm)&&r.current())}
     pub(super) fn matches(&self,owner:&AttemptOwner,scope:&RpcConnectionScope)->bool{&self.owner==owner&&self.scope.matches(scope)&&self.live()}
     pub(super) fn claim(&self)->bool{self.live()&&self.claimed.compare_exchange(false,true,Ordering::SeqCst,Ordering::SeqCst).is_ok()}
     pub(super) fn cancel(&self){self.interest.retire();}
     pub(super) fn cancellation_gate(&self)->Arc<ImReceiptGate>{self.interest.clone()}
     pub(super) fn parent_gate(&self)->Arc<ImReceiptGate>{self.gate.clone()}
-    pub(super) async fn retired(&self){tokio::select!{biased;_=self.scope.session_ended()=>{},_=self.gate.retired()=>{},_=self.interest.retired()=>{}}}
+    pub(super) async fn retired(&self){tokio::select!{biased;_=self.scope.session_ended()=>{},_=self.gate.retired()=>{},_=self.interest.retired()=>{},_=async{match &self.realm{Some(r)=>r.invalidated().await,None=>std::future::pending::<()>().await}}=>{}}}
     #[cfg(test)] pub(super) fn set_test(&self,test:Arc<super::router_runtime::tests::client_read_io::ClientReadIoTest>){assert!(self.test.lock().unwrap().replace(test).is_none());}
     #[cfg(test)] pub(super) fn test(&self)->Option<Arc<super::router_runtime::tests::client_read_io::ClientReadIoTest>>{self.test.lock().unwrap().clone()}
 }
