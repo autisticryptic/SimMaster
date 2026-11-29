@@ -1,5 +1,5 @@
-//! Account adapter for the existing Common login and alias READ. No resolver,
-//! new connection, automatic read, inbound registration or WRITE is installed.
+//! Account adapter for the existing Common login and alias READ. An independent
+//! opt-in admits negative preempt notices; no resolver, automatic read or WRITE.
 use super::*;
 use super::super::{account_config::SessionAliasReadConfig, account_runtime::AliasAccount,
     im_inbox::ImReceiptGate, rpc_stream::CodecError, ue_alias_action::{AliasAction, AliasObservation}, ue_alias_login::AliasLogin};
@@ -10,6 +10,14 @@ const TIMEOUT: &str = "app_account_session_alias_timeout";
 const CAPACITY: &str = "app_account_session_alias_capacity";
 
 impl RuntimeProfile {
+    pub(in super::super) fn with_session_alias_preempt(mut self, config: Option<super::super::account_config::SessionAliasPreemptConfig>) -> Result<Self, ProfileError> {
+        let Some(config) = config else { return Ok(self); };
+        if !config.current_session || self.session_alias_preempt || !self.session_alias_read || self.native_receivers.is_none() {
+            return Err(ProfileError::InvalidConfiguration);
+        }
+        add_bytes(&mut self.byte_length, std::mem::size_of_val(&config))?;
+        self.session_alias_preempt = true; Ok(self)
+    }
     pub(in super::super) fn with_session_alias_read(mut self, config: Option<SessionAliasReadConfig>) -> Result<Self, ProfileError> {
         let Some(config) = config else { return Ok(self); };
         if !config.current_session || self.session_alias_read || self.common_bootstrap.is_none() || self.gateway_uri.is_some()
@@ -41,6 +49,7 @@ impl NativeHostingBackend {
         let gate = account.parent_gate().ok_or(BackendFailure::Unavailable)?;
         let binding = AliasLogin::from_account(&attempt.owner, &attempt.scope, plan, &common.router, gate, &inputs, account.clone())
             .map_err(|_| BackendFailure::Unavailable)?;
+        let binding = if self.profile.session_alias_preempt { binding.with_preempt(self.profile.rpc_timeout.min(Duration::from_secs(30))).map_err(|_| BackendFailure::Unavailable)? } else { binding };
         commands.login_with_alias_source(&attempt.owner, &attempt.scope, binding, inputs, routing).await.map_err(|_| BackendFailure::Disconnected)
     }
     fn alias_attempt_ready(attempt: &Attempt) -> bool {

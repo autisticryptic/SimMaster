@@ -2,8 +2,8 @@
 use super::*;
 use super::super::{group_event_delivery::{RelationEventBinding,GroupEventTicket},group_event_inbox::CommittedGroupEvent};
 #[derive(Default)]
-pub(super) struct GroupEventState{pub binding:Option<std::sync::Arc<RelationEventBinding>>,pub pending:BTreeMap<(u32,i32),([u8;32],std::time::Instant)>,pub completed:BTreeMap<(u32,i32),(GroupEventTicket,CommittedGroupEvent)>}
-impl GroupEventState{pub(super) fn clear(&mut self){self.binding=None;self.pending.clear();self.completed.clear();}}
+pub(super) struct GroupEventState{pub preempt:Option<std::sync::Arc<super::super::ue_preempt::PreemptBinding>>,pub preempt_completed:BTreeMap<(u32,i32),std::sync::Arc<super::super::ue_preempt::PreemptReceipt>>,pub binding:Option<std::sync::Arc<RelationEventBinding>>,pub pending:BTreeMap<(u32,i32),([u8;32],std::time::Instant)>,pub completed:BTreeMap<(u32,i32),(GroupEventTicket,CommittedGroupEvent)>}
+impl GroupEventState{pub(super) fn clear(&mut self){self.preempt=None;self.preempt_completed.clear();self.binding=None;self.pending.clear();self.completed.clear();}}
 impl OfflineBackend{
     pub(in super::super) fn arm_relation_events(&mut self,config:super::super::group_events::NativeRelationEventsConfig)->Result<(),ProtocolError>{self.protocol.arm_relation_events(config)}
     pub(in super::super) fn complete_group_event(&mut self,ticket:&GroupEventTicket,proof:Option<&CommittedGroupEvent>)->Result<Option<CallCompletion>,ProtocolError>{
