@@ -283,15 +283,13 @@ fn wants_login_redirect(headers: &HeaderMap) -> bool {
 }
 
 fn unauthorized_response(headers: &HeaderMap, message: impl Into<String>) -> Response {
-    if wants_login_redirect(headers) {
-        return (StatusCode::SEE_OTHER, [(header::LOCATION, "/login")]).into_response();
-    }
-
-    (
-        StatusCode::UNAUTHORIZED,
-        Json(ApiResponse::<Value>::error(message.into())),
-    )
-        .into_response()
+    let mut response = if wants_login_redirect(headers) {
+        (StatusCode::SEE_OTHER, [(header::LOCATION, "/login")]).into_response()
+    } else {
+        (StatusCode::UNAUTHORIZED, Json(ApiResponse::<Value>::error(message.into()))).into_response()
+    };
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 fn response_with_session<T: Serialize>(
@@ -305,6 +303,21 @@ fn response_with_session<T: Serialize>(
         response.headers_mut().insert(header::SET_COOKIE, value);
     }
     response
+}
+
+/// For sensitive operations which require an actual admin session even when
+/// ordinary console routes allow anonymous access. No raw cookie crosses the
+/// business await and the original session can be checked again after logout.
+pub(super) struct AdminSessionCheck(zeroize::Zeroizing<String>);
+impl AdminSessionCheck {
+    pub(super) fn capture(database: &Database, headers: &HeaderMap) -> Option<Self> {
+        let token = zeroize::Zeroizing::new(cookie_token(headers)?);
+        let check = Self(zeroize::Zeroizing::new(hash_session_token(&token)));
+        check.current(database).then_some(check)
+    }
+    pub(super) fn current(&self, database: &Database) -> bool {
+        database.auth_is_configured().unwrap_or(false) && database.auth_session_valid(&self.0).unwrap_or(false)
+    }
 }
 
 fn is_authenticated(database: &Database, headers: &HeaderMap) -> bool {

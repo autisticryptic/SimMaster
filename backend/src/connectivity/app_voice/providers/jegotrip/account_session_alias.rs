@@ -80,9 +80,21 @@ impl AccountManager {
         if Instant::now() >= p.action.deadline() { return Err(TIMEOUT); }
         Ok(())
     }
+    /// Synchronously reserve on the original run. The caller receives only a
+    /// single-use future for a count, not the prepared action or any rows.
+    pub(crate) fn session_alias_count<'m>(&'m self, line: &str, revision: u64, read_consent: bool,
+        authorized: impl Fn() -> bool + Send + Sync + 'm,
+    ) -> Result<impl std::future::Future<Output = Result<usize, &'static str>> + Send + 'm, &'static str> {
+        if !authorized() { return Err("app_account_session_alias_auth_required"); }
+        let p = self.prepare_session_alias_read(line, revision, read_consent)?;
+        Ok(self.finish_session_alias_checked(p, authorized))
+    }
     /// Number of reported triples (not distinct identities). A known empty
     /// result is zero; a stale, rejected or absent observation is an error.
     pub(crate) async fn finish_session_alias_read(&self, p: PreparedSessionAliasRead) -> Result<usize, &'static str> {
+        self.finish_session_alias_checked(p, || true).await
+    }
+    async fn finish_session_alias_checked(&self, p: PreparedSessionAliasRead, authorized: impl Fn() -> bool + Send + Sync) -> Result<usize, &'static str> {
         self.check_alias_preparation(&p)?;
         let deadline = p.action.deadline();
         let controller = tokio::select! { biased;
@@ -92,10 +104,17 @@ impl AccountManager {
         self.check_alias_preparation(&p)?;
         if controller.phase() != Phase::Hosted || controller.resource_owner().as_ref() != Some(p.action.owner()) { return Err(SCOPE); }
         drop(controller);
-        let observation = tokio::select! { biased;
+        // Controller contention must not admit an action on a retired web
+        // session. Only the account capability (not web credentials) enters IO.
+        if !authorized() { return Err("app_account_session_alias_auth_required"); }
+        let response = tokio::select! { biased;
             _ = p.action.retired() => return Err(SCOPE),
-            r = tokio::time::timeout_at(deadline.into(), Box::pin(p.run.backend.read_account_alias(p.action.clone()))) => r.map_err(|_| TIMEOUT)??,
+            r = tokio::time::timeout_at(deadline.into(), Box::pin(p.run.backend.read_account_alias(p.action.clone()))) => r.map_err(|_| TIMEOUT)?,
         };
+        // Check disclosure authorization before the final native deadline and
+        // same-observation checks: time spent checking cannot extend the READ.
+        if !authorized() { return Err("app_account_session_alias_auth_required"); }
+        let observation = response?;
         self.check_alias_preparation(&p)?;
         observation.count_for(&p.action).ok_or_else(|| if observation.expired() { TIMEOUT } else { SCOPE })
     }
