@@ -235,6 +235,7 @@ impl OfflineBackend {
         self.client_ex = self.protocol.captured_client_ex();
         self.im_binding = self.protocol.captured_im_binding();
         self.group_events.binding=self.protocol.captured_relation_event_binding();
+        self.group_events.preempt=self.protocol.captured_preempt();
         self.scheduler = Some(self.protocol.take_batch_scheduler(incarnation)?);
         Ok(())
     }
@@ -292,6 +293,9 @@ impl OfflineBackend {
             self.close(); return Err(CodecError::InvalidField.into());
         }
         let event_packets=super::group_event_packets::GroupEventPackets::capture_with_org(&self.connection_scope(),self.group_events.completed.values().map(|(ticket,proof)|(ticket,Some(proof))),self.im_completed.values().map(|(ticket,proof)|(ticket,proof)))?;
+        let event_packets=match super::group_event_packets::GroupEventPackets::with_preempt(&self.connection_scope(),event_packets,self.group_events.preempt_completed.values()) {
+            Ok(packets)=>packets,Err(error)=>{self.close();return Err(error.into());}
+        };
         let Some(scheduler) = self.scheduler.as_mut() else { return Err(CodecError::InvalidField.into()); };
         let batch = match scheduler.prepare(now_ms) {
             Ok(batch) => batch, Err(error) => { self.close(); return Err(error.into()); }
@@ -444,6 +448,20 @@ impl OfflineBackend {
                             processing_error = Some(super::transport_packets::TransportError::UnsupportedKind.into());
                             return;
                         }
+                        if let Some(binding)=&group_events.preempt {
+                            let key=(incoming.ticket().peer_incarnation(),incoming.ticket().sequence());
+                            let receipt=match binding.batch(&incoming){Ok(receipt)=>receipt,Err(error)=>{processing_error=Some(error.into());return;}};
+                            if let Some(receipt)=receipt {
+                                if group_events.preempt_completed.len()>=super::rpc_stream::MAX_MAP_ENTRIES || group_events.preempt_completed.contains_key(&key) { processing_error=Some(CodecError::TooLarge.into());return; }
+                                let result=match super::group_event_packets::result(true){Ok(result)=>result,Err(error)=>{processing_error=Some(error.into());return;}};
+                                match scheduler.complete_server_request(incoming.ticket(),0,result.expose_to_transport()) {
+                                    Ok(true)=>{group_events.preempt_completed.insert(key,receipt);},
+                                    Ok(false)=>{processing_error=Some(CodecError::InvalidField.into());return;},
+                                    Err(error)=>{processing_error=Some(error.into());return;},
+                                }
+                                continue;
+                            }
+                        }
                         if let Some(binding)=&group_events.binding{
                             let notice=match super::group_event_delivery::batch(binding,&incoming){Ok(n)=>n,Err(e)=>{processing_error=Some(e.into());return;}};
                             if let Some(notice)=notice{
@@ -490,7 +508,7 @@ impl OfflineBackend {
                         }
                     }
                     if let Some(retirement) = retirement {
-                        for sequence in retirement.acknowledged() { invite_completed.remove(&(retirement.peer_incarnation(), *sequence)); im_completed.remove(&(retirement.peer_incarnation(),*sequence)); status_completed.remove(&(retirement.peer_incarnation(),*sequence)); group_events.completed.remove(&(retirement.peer_incarnation(),*sequence)); }
+                        for sequence in retirement.acknowledged() { invite_completed.remove(&(retirement.peer_incarnation(), *sequence)); im_completed.remove(&(retirement.peer_incarnation(),*sequence)); status_completed.remove(&(retirement.peer_incarnation(),*sequence)); group_events.completed.remove(&(retirement.peer_incarnation(),*sequence)); group_events.preempt_completed.remove(&(retirement.peer_incarnation(),*sequence)); }
                         events.push(OfflineEvent::BatchRetirement(retirement));
                     }
                 }

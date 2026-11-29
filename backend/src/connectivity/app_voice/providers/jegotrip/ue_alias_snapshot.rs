@@ -60,6 +60,8 @@ impl AliasOrigin {
         }
         self.require_account()
     }
+    pub(in super::super) fn owner(&self) -> &AttemptOwner { &self.owner }
+    pub(in super::super) fn scope(&self) -> &RpcConnectionScope { &self.scope }
     fn state(&self) -> MutexGuard<'_, State> { self.state.lock().unwrap_or_else(|p| p.into_inner()) }
     fn live(&self) -> bool { self.scope.is_open() && !self.scope.session_revoked() && self.gate.live() }
     pub(in super::super) fn matches(&self, owner: &AttemptOwner, scope: &RpcConnectionScope) -> bool {

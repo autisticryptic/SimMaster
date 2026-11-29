@@ -3,6 +3,8 @@
 mod ue_alias;
 #[path="ue_alias_actor_deadline_tests.rs"]
 mod alias_deadline;
+#[path="ue_preempt_io_tests.rs"]
+mod preempt;
 #[path = "startup_diagnostics_tests.rs"]
 mod startup_diagnostics;
 #[path="im_read_actor_tests.rs"]

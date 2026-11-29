@@ -25,7 +25,10 @@ impl OfflineBackend {
         inputs: ArcLoginInputs<'_>, routing: &[RpcProperty<'_>]) -> Result<OwnedCallPackets, ProtocolError> {
         let owner=self.tracker.batch_owner()?;let scope=self.connection_scope();
         if self.ue_origin.is_some()||self.client_actor.alias_router.as_ref().is_none_or(|r|!binding.transport_matches(r))||!binding.current(&owner,&scope,&inputs)||!self.protocol.initial_common_object_is(binding.entry()){return Err(CodecError::InvalidField.into());}
-        let packets=self.prepare_login(inputs,routing)?;self.ue_origin=Some(binding.into_origin());Ok(packets)
+        let packets = if let Some((origin, timeout)) = binding.preempt_source() {
+            self.protocol.prepare_preempt_login(origin, timeout, inputs, routing)?
+        } else { self.prepare_login(inputs,routing)? };
+        self.ue_origin=Some(binding.into_origin());Ok(packets)
     }
     pub(in super::super) fn check_alias_action(&self, action: &super::super::ue_alias_action::AliasAction) -> Result<(), CodecError> {
         let origin = self.ue_origin.as_ref().ok_or(CodecError::InvalidField)?;

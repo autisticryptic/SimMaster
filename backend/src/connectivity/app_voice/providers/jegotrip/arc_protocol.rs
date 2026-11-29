@@ -23,6 +23,9 @@ use super::{
 };
 use std::{collections::BTreeMap, fmt, time::Instant};
 use super::direct_history::{self, DirectHistory};
+#[path="arc_ue_preempt.rs"]
+mod ue_preempt;
+use ue_preempt::PreemptState;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProtocolError { Rpc(CodecError), Transport(TransportError), Batch(BatchError) }
@@ -119,6 +122,7 @@ impl fmt::Debug for DirectReplayFrontier {
 }
 
 pub struct ArcProtocol {
+    preempt: Box<PreemptState>,
     rpc: ArcRpcSession, assembler: CallAssembler, incoming: Option<IncomingDispatcher>,
     call_incoming:Option<CallDispatcher>,
     client_ex: Option<super::rpc_client_ex::ClientExDispatcher>,
@@ -136,7 +140,7 @@ impl fmt::Debug for ArcProtocol {
 
 impl ArcProtocol {
     pub fn new(owner: AttemptOwner) -> Self {
-        Self { rpc: ArcRpcSession::new(owner), assembler: CallAssembler::default(), incoming: None, call_incoming:None, client_ex: None, client_ex_registration: None, native_receivers: None, im_binding: None,relation_events_policy:None,relation_events:None,
+        Self { preempt: Box::default(), rpc: ArcRpcSession::new(owner), assembler: CallAssembler::default(), incoming: None, call_incoming:None, client_ex: None, client_ex_registration: None, native_receivers: None, im_binding: None,relation_events_policy:None,relation_events:None,
             direct_pending: BTreeMap::new(), direct_seen: DirectHistory::new(Instant::now()), direct_last_id: 0 }
     }
 
@@ -159,6 +163,7 @@ impl ArcProtocol {
         if self.rpc.phase() == ArcPhase::Closed { self.assembler.close(); }
     }
     pub fn close(&mut self) {
+        self.preempt.clear();
         self.native_receivers = None; self.im_binding = None;self.relation_events=None;self.relation_events_policy=None;
         self.rpc.close(); self.assembler.close(); self.incoming = None; self.call_incoming=None; self.client_ex=None; self.client_ex_registration=None; self.direct_pending.clear(); self.direct_seen.clear();
     }
@@ -209,6 +214,7 @@ impl ArcProtocol {
     fn activate_native_receivers(&mut self) -> Result<(), ProtocolError> {
         let Some(setup) = self.native_setup() else { return Ok(()); };
         self.incoming = Some(self.rpc.incoming_native_dispatcher(setup.policy.clone())?);
+        self.activate_preempt()?;
         self.call_incoming = Some(self.rpc.native_call_dispatcher(setup.policy.clone())?);
         self.im_binding = self.rpc.native_im_binding(setup.policy.clone())?;
         if let Some(config)=self.relation_events_policy{let im=self.im_binding.as_ref().cloned().ok_or(CodecError::InvalidField)?;self.relation_events=Some(super::group_event_delivery::RelationEventBinding::original(im,self.rpc.relation_identity()?,config)?);}
@@ -299,6 +305,7 @@ impl ArcProtocol {
 
     pub fn prepare_logout(&mut self, routing: &[RpcProperty<'_>]) -> Result<OwnedCallPackets, ProtocolError> {
         let (id, bytes) = self.rpc.prepare_logout(routing)?;
+        self.preempt.clear();
         self.native_receivers = None;
         self.incoming = None; self.call_incoming=None; self.client_ex=None; self.client_ex_registration=None; self.direct_pending.clear(); self.direct_seen.clear();
         self.packets(id, bytes.expose_to_transport())
@@ -474,6 +481,9 @@ impl ArcProtocol {
                 self.record_direct(request.call_id,magic.to_vec());deliver(ProtocolEvent::OutgoingReply(OwnedCallPackets::uncharged(request.call_id,packets)));
             }
             return Ok(true);
+        }
+        if let Some(reply)=self.direct_preempt(owner,scope,&request,magic)? {
+            deliver(ProtocolEvent::OutgoingReply(reply));return Ok(true);
         }
         if let Some(binding)=&self.relation_events{if let Some(notice)=super::group_event_delivery::direct(binding,owner,scope,&request)?{
             let ticket=DirectReplyTicket{owner:self.rpc.owner().clone(),connection:self.rpc.connection_scope(),call_id:request.call_id};
