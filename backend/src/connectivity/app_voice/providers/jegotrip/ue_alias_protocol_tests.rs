@@ -7,6 +7,8 @@ mod preempt;
 mod realm_basis;
 #[path="ue_realm_context_tests.rs"]
 mod realm_context;
+#[path="ue_batch_protocol_tests.rs"]
+mod multi_aid;
 use super::*;
 use n::{arc_protocol::OwnedCallPackets, batch_scheduler::AliasWait, rpc_stream::{CodecError, RpcProperty},
     runtime_provision::ProvisionedCommonLogin};

@@ -158,6 +158,7 @@ pub struct HostingRpcTracker {
     client_reads:BTreeMap<i32,Arc<super::user_entry_client::ClientUserEntryRequest>>,
     client_replies:Vec<super::user_entry_client::ClientUserEntryCompletion>,
     alias_pending: std::sync::Weak<super::batch_scheduler::AliasRead>,
+    multi_pending: std::sync::Weak<super::ue_batch_read::BatchRead>,
 }
 
 impl Default for HostingRpcTracker {
@@ -169,11 +170,11 @@ impl HostingRpcTracker {
     /// Native nested hosting requires the original ARC session's one-time tracker.
     pub fn new() -> Self {
         Self { connection: RpcConnectionScope::fresh(), batch_owner: None,
-            next_id: Some(1), pending: BTreeMap::new(), unhosting: Vec::new(),client_reads:BTreeMap::new(),client_replies:Vec::new(),alias_pending:Default::default() }
+            next_id: Some(1), pending: BTreeMap::new(), unhosting: Vec::new(),client_reads:BTreeMap::new(),client_replies:Vec::new(),alias_pending:Default::default(),multi_pending:Default::default() }
     }
 
     pub(super) fn for_arc_session(owner: AttemptOwner, connection: RpcConnectionScope) -> Self {
-        Self { connection, batch_owner: Some(owner), next_id: Some(1), pending: BTreeMap::new(), unhosting: Vec::new(),client_reads:BTreeMap::new(),client_replies:Vec::new(),alias_pending:Default::default() }
+        Self { connection, batch_owner: Some(owner), next_id: Some(1), pending: BTreeMap::new(), unhosting: Vec::new(),client_reads:BTreeMap::new(),client_replies:Vec::new(),alias_pending:Default::default(),multi_pending:Default::default() }
     }
 
     /// Capture this when the authenticated connection installs its receive task.
@@ -184,7 +185,7 @@ impl HostingRpcTracker {
     }
 
     fn retained_read_count(&self) -> usize {
-        self.client_reads.len() + self.client_replies.len() + usize::from(self.alias_pending.upgrade().is_some_and(|r| r.pending()))
+        self.client_reads.len() + self.client_replies.len() + usize::from(self.alias_pending.upgrade().is_some_and(|r| r.pending())) + usize::from(self.multi_pending.upgrade().is_some_and(|r|r.pending()))
     }
     pub(super) fn queue_ue_alias(&mut self, scheduler: &mut super::batch_scheduler::BatchScheduler,
         origin: &Arc<super::batch_scheduler::AliasOrigin>, deadline: std::time::Instant) -> Result<super::batch_scheduler::AliasWait, super::batch_scheduler::BatchError> {
@@ -197,6 +198,16 @@ impl HostingRpcTracker {
         self.next_id = sequence.checked_add(1);
         self.alias_pending = Arc::downgrade(&read);
         Ok(AliasWait::original(read))
+    }
+    pub(super) fn queue_multi_aid(&mut self,scheduler:&mut super::batch_scheduler::BatchScheduler,query:Arc<super::ue_batch_query::BatchQuery>,auth:Box<super::arc_session::UserEntryAuth>,charge:Arc<super::native_rpc_budget::NativeRpcReservation>,deadline:std::time::Instant)->Result<super::ue_batch_read::BatchWait,super::user_entry_rpc::UserEntryError>{
+        use super::user_entry_rpc::UserEntryError as E;
+        let owner=self.batch_owner.as_ref().ok_or(E::Scope)?;
+        query.require_current()?;if !query.matches(owner,&self.connection)||!auth.matches(owner,&self.connection){return Err(E::Scope);}
+        if self.pending.len()+self.retained_read_count()>=MAX_MAP_ENTRIES{return Err(E::Capacity);}
+        let sequence=self.next_id.ok_or(E::Capacity)?;
+        let read=super::ue_batch_read::BatchRead::original(sequence,query,auth,deadline,charge)?;
+        scheduler.queue_multi_aid(read.clone()).map_err(|e|match e{super::batch_scheduler::BatchError::Backpressure|super::batch_scheduler::BatchError::Codec(CodecError::TooLarge)=>E::Capacity,_=>E::Scope})?;
+        self.next_id=sequence.checked_add(1);self.multi_pending=Arc::downgrade(&read);Ok(super::ue_batch_read::BatchWait::new(read))
     }
     pub(super) fn prepare_client_user_entry(&mut self,query:Arc<super::user_entry_client::ClientUserEntryQuery>,auth:Box<super::arc_session::UserEntryAuth>,budget:Arc<super::native_rpc_budget::NativeRpcReservation>)->Result<Arc<super::user_entry_client::ClientUserEntryRequest>,super::user_entry_rpc::UserEntryError>{
         use super::user_entry_rpc::UserEntryError as E;

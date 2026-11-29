@@ -77,6 +77,8 @@ impl OfflineBackend {
     where F: FnOnce(&mut Self, &mut Option<Box<super::super::batch_scheduler::StagedAliases>>) -> Result<Vec<OfflineEvent>, ProtocolError> {
         let mut staged = None;
         let events = receive(self, &mut staged);
+        let valid=events.is_ok()&&self.phase()==ArcPhase::Authenticated;
+        if let Some(scheduler)=&mut self.scheduler{scheduler.finish_multi_group(valid);}
         if let Some(result) = staged {
             if events.is_ok() && self.phase() == ArcPhase::Authenticated && self.ue_origin.as_ref().is_some_and(|o| o.matches(owner, scope)) {
                 if let (Some(origin), Some(scheduler)) = (&self.ue_origin, &mut self.scheduler) { scheduler.finish_ue_alias(origin, *result); }

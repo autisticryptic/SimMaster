@@ -28,6 +28,7 @@ use zeroize::Zeroizing;
 pub(super) struct NewClientTarget {
     owner: AttemptOwner,
     parent: RpcConnectionScope,
+    source: RpcConnectionScope,
     router: RouterPolicyIdentity,
     bootstrap_id: i32,
     reference: ObjectReference,
@@ -92,6 +93,7 @@ impl NewClientTarget {
         Ok(Some(Box::new(Self {
             owner: owner.clone(),
             parent: parent.clone(),
+            source: source.clone(),
             router: router.original_identity(),
             bootstrap_id,
             reference,
@@ -128,6 +130,7 @@ impl NewClientTarget {
     }
 
     pub(super) fn original_bootstrap_id(&self) -> i32 { self.bootstrap_id }
+    pub(super) fn original_source_is(&self, source:&RpcConnectionScope)->bool{self.source.matches(source)}
 }
 
 #[cfg(test)]

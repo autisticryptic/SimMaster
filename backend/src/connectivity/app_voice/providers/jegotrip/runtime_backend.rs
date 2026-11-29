@@ -53,6 +53,9 @@ mod reconciliation;
 mod user_entry;
 #[path="runtime_client_user_entry.rs"]
 mod client_user_entry;
+#[path="runtime_multi_aid.rs"]
+mod multi_aid;
+pub(super) use multi_aid::multi_error;
 #[path="runtime_session_alias.rs"]
 mod session_alias;
 use std::{fmt, sync::{Arc, Mutex, MutexGuard}, time::{Duration, Instant}};

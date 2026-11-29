@@ -654,6 +654,8 @@ impl OfflineBackend {
     }
 }
 
+#[path="offline_multi_aid.rs"]
+mod multi_aid;
 #[path="offline_client_user_entry.rs"]
 mod client_user_entry;
 

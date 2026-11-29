@@ -30,6 +30,8 @@ mod user_entry;
 #[path="account_session_alias.rs"]
 mod session_alias;
 pub(super) use session_alias::AliasAccount;
+#[path="account_multi_aid.rs"]
+mod multi_aid;
 #[path="account_user_read_recipient.rs"]
 mod user_read_recipient;
 #[path="account_read_status.rs"]
