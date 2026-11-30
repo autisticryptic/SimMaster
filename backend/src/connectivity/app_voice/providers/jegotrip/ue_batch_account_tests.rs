@@ -1,12 +1,17 @@
 //! Real manager, SQLite and original bootstrap/destination Common IO, Actions only.
 use super::*;
 #[path="ue_batch_account_peer.rs"]mod peer;
+#[path="mixed_group_account_tests.rs"]mod mixed_group;
 use peer::{Mode,Step};
 const INPUTS:[&[u8];2]=[b"[username:alice@account-domain.invalid]",b"[phone:+12345@account-domain.invalid]"];
 struct Multi{f:Fixture,steps:mpsc::Sender<Step>}
 impl Multi{
-    async fn open(enabled:bool,reference:bool)->Self{
-        let cert=Certificates::generate("IP:127.0.0.1");let listener=TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,0)).await.unwrap();let temp=TempDatabase::new();let manager=AccountManager::new(temp.database.clone());let cfg=serde_json::from_value(profile(&cert.root,listener.local_addr().unwrap().port(),enabled)).unwrap();let line=manager.create(cfg,100).await.unwrap().account.line_id;
+    async fn open(enabled:bool,reference:bool)->Self{Self::open_profile(enabled,reference,false).await}
+    async fn open_profile(enabled:bool,reference:bool,creation:bool)->Self{
+        let cert=Certificates::generate("IP:127.0.0.1");let listener=TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,0)).await.unwrap();let temp=TempDatabase::new();let manager=AccountManager::new(temp.database.clone());
+        let mut input=profile(&cert.root,listener.local_addr().unwrap().port(),enabled);
+        if creation{input["profile"]["group_creation"]=serde_json::json!({"create":true,"read_properties":true});}
+        let cfg=serde_json::from_value(input).unwrap();let line=manager.create(cfg,100).await.unwrap().account.line_id;
         let(steps,rx)=mpsc::channel(2);let task=tokio::spawn(Box::pin(bounded(peer::serve(listener,cert.server_config(&TLS13),rx,reference))));bounded(manager.start(&line,1,100)).await.unwrap();phase(&manager,&line,"hosted").await;let slot=manager.slot(&line).unwrap();let run=lock(&slot.run).clone().unwrap();let owner=run.controller.lock().await.resource_owner().unwrap();let scope=run.backend.original_scope(&owner).unwrap();let(unused,_)=mpsc::channel(1);drop(run);
         Self{f:Fixture{temp,manager,line,scope,steps:unused,peer:task},steps}
     }

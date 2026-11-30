@@ -4,7 +4,8 @@ use super::*;
 use n::{common_runtime::tests::CommonPeer,group_owner_only_test_support as support,rpc_envelope::{decode_request,encode_reply},rpc_stream::{Reader,Writer,RpcProperty}};
 use std::collections::BTreeMap;
 use tokio_rustls::rustls::ServerConfig;
-#[derive(Clone,Copy)]pub(super) enum Mode{Good,Missing,Foreign,Ambiguous,Rejected,Malformed,RealmChange}
+#[derive(Clone,Copy)]pub(super) enum Mode{Good,Missing,Foreign,Ambiguous,Rejected,Malformed,RealmChange,Aliases,AliasEmpty,AliasRejected}
+impl Mode{fn alias(self)->bool{matches!(self,Self::Aliases|Self::AliasEmpty|Self::AliasRejected)}}
 pub(super) struct Step{pub mode:Mode,pub seen:oneshot::Sender<()>,pub release:oneshot::Receiver<()>}
 pub(super) const FACTORY:&[u8]=b" original/UserEntry ";
 fn reply(id:i32,body:&[u8])->Vec<u8>{let mut p=vec![1];p.extend_from_slice(encode_reply(id,0,body).unwrap().expose_to_transport());p}
@@ -13,6 +14,12 @@ fn result(mode:Mode)->Vec<u8>{
     w.bytes(b"7_9").unwrap();w.bytes(b"username").unwrap();w.bytes(if matches!(mode,Mode::Foreign){b"other"}else{b"alice"}).unwrap();
     if !matches!(mode,Mode::Missing){w.bytes(b"008_1").unwrap();w.bytes(if matches!(mode,Mode::Ambiguous){b"username"}else{b"phone"}).unwrap();w.bytes(if matches!(mode,Mode::Ambiguous){b"alice"}else{b"+12345"}).unwrap();}
     w.bytes(b"").unwrap();let mut raw=w.finish().expose_to_transport().to_vec();if matches!(mode,Mode::Malformed){raw.push(255);}raw
+}
+fn alias_result(mode:Mode)->Vec<u8>{
+    assert!(mode.alias());let mut w=Writer::new();w.boolean(!matches!(mode,Mode::AliasRejected)).unwrap();
+    let has_rows=matches!(mode,Mode::Aliases);w.u32(if has_rows{1}else{0}).unwrap();
+    if has_rows{w.bytes(b"username").unwrap();w.bytes(b"fixture-account").unwrap();w.boolean(true).unwrap();}
+    w.bytes(b"").unwrap();w.finish().expose_to_transport().to_vec()
 }
 pub(super) async fn serve(listener:TcpListener,tls:Arc<ServerConfig>,mut steps:mpsc::Receiver<Step>,has_reference:bool)->usize{
     let raw=listener.into_std().unwrap();let mut boot=CommonPeer::open(TcpListener::from_std(raw.try_clone().unwrap()).unwrap(),tls.clone()).await;
@@ -27,11 +34,12 @@ pub(super) async fn serve(listener:TcpListener,tls:Arc<ServerConfig>,mut steps:m
             if call.method==b"logoutSession.AccountEntry.Account"{r.finish().unwrap();assert!(hosts.iter().all(Option::is_some));assert!(steps.try_recv().is_err());p.send(&[reply(last,&[0,1,0,0,0,0])]).await;while let Some(raw)=p.next_input_only().await{assert!(matches!(raw.as_slice(),[2]|[4]|[14]));}break;}
             assert_eq!(call.method,b"swapCalls.AccountEntry.Account");let batch=n::rpc_batch::read_payload(&mut r).unwrap();r.finish().unwrap();assert!(batch.results.is_empty());let mut fields=vec![];let mut w=Writer::new();w.boolean(true).unwrap();for v in [9,1,1,batch.fields[0],batch.fields[1],batch.fields[2]]{w.u32(v).unwrap();}w.u32(0).unwrap();w.u32(batch.requests.len()as u32).unwrap();
             for(&seq,req)in &batch.requests{
-                let multi=req.method==b"aidToUid.UserEntry.User";
+                let multi=req.method==b"aidToUid.UserEntry.User";let alias=req.method==b"getRelations.User.User";
                 if multi{assert!(has_reference);assert_eq!(req.metadata,[RpcProperty{key:b"id",value:FACTORY},RpcProperty{key:b"DeviceInfo.CC",value:b"fixture-cc"}]);let mut args=Reader::versioned(req.arguments).unwrap();assert_eq!(args.u32().unwrap(),2,"one complete set, never singleton loop");for(k,v)in[(b"phone".as_slice(),b"+12345".as_slice()),(b"username",b"alice")]{assert_eq!(args.bytes().unwrap(),k);assert_eq!(args.bytes().unwrap(),v);}args.finish().unwrap();}
+                else if alias{assert_eq!(req.metadata,[RpcProperty{key:b"id",value:b"#User"}]);assert_eq!(req.arguments,[0,0,1,0,0]);}
                 else{assert_eq!(req.method,b"updateStatus.SipGatewayPub.SipGateway");assert_eq!(req.metadata,[RpcProperty{key:b"id",value:b"#SipGateway"}]);let mut a=Reader::versioned(req.arguments).unwrap();assert_eq!(a.bytes().unwrap(),b"[username:fixture-account@account-domain.invalid]");let props=a.properties().unwrap();a.finish().unwrap();let i=match props.iter().find(|p|p.key==b"SipFlag").unwrap().value{b"4"=>0,b"3"=>1,_=>panic!("no other business")};assert_eq!(*hosts[i].get_or_insert(seq),seq);}
                 if let Some((method,args,_))=saved.get(&seq){assert_eq!(method.as_slice(),req.method);assert_eq!(args.as_slice(),req.arguments);}else{
-                    let body=if multi{assert!(hosts[0].is_some()&&hosts[1].is_none());let step=steps.try_recv().expect("no unsolicited or retried batch");reads+=1;step.seen.send(()).unwrap();step.release.await.unwrap();if matches!(step.mode,Mode::RealmChange){fields.push(RpcProperty{key:b"DomainName",value:b"changed.invalid"});}result(step.mode)}else{vec![0,1,0,0,0,0]};saved.insert(seq,(req.method.to_vec(),req.arguments.to_vec(),body));
+                    let body=if multi||alias{assert!(hosts[0].is_some()&&hosts[1].is_none());let step=steps.try_recv().expect("no unsolicited or retried read");assert_eq!(step.mode.alias(),alias,"the original alias and batch work remain separate");reads+=1;step.seen.send(()).unwrap();step.release.await.unwrap();if matches!(step.mode,Mode::RealmChange){fields.push(RpcProperty{key:b"DomainName",value:b"changed.invalid"});}if alias{alias_result(step.mode)}else{result(step.mode)}}else{vec![0,1,0,0,0,0]};saved.insert(seq,(req.method.to_vec(),req.arguments.to_vec(),body));
                 }
                 w.i32(seq).unwrap();w.u32(0).unwrap();w.bytes(&saved[&seq].2).unwrap();
             }

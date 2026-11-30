@@ -71,7 +71,24 @@ impl RelationIntent{
     pub(in super::super) fn belongs_to(&self,database:&Arc<Database>,run:&Arc<RunToken>,configuration:&Arc<RelationConfiguration>,parent:&Arc<ImReceiptGate>,owner:&AttemptOwner,scope:&RpcConnectionScope,message:&Arc<RelationMessage>,deadline:Instant)->bool{
         self.binds(owner,scope,message)&&Arc::ptr_eq(database,&self.database)&&Arc::ptr_eq(run,&self.run)&&Arc::ptr_eq(configuration,&self.configuration)&&Arc::ptr_eq(parent,&self.parent)&&deadline==self.deadline
     }
+    /// Validate only the same persisted, unbound preparation; this cannot
+    /// allocate a write row. No SQLite guard is retained across actor awaits.
+    pub(in super::super) fn require_read_preparation(&self,owner:&AttemptOwner,scope:&RpcConnectionScope,message:&Arc<RelationMessage>)->Result<(),&'static str>{
+        let current=||self.message.preparation_only()&&self.phase.load(Ordering::SeqCst)==PREPARING&&self.binds(owner,scope,message);
+        if !current(){return Err(SCOPE);}
+        self.database.with_conn(|c|{
+            let tx=Transaction::new_unchecked(c,TransactionBehavior::Deferred).map_err(|_|STORAGE)?;
+            validate_original(&tx,&self.run,&self.scope,&self.parent,&self.configuration,self.deadline)?;
+            self.fixed(&tx,0,None)?;
+            let unknown:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM app_voice_relation_writes WHERE line_id=?1 AND state=0)",[self.run.line_id()],|r|r.get(0)).map_err(|_|STORAGE)?;
+            if unknown{return Err(UNKNOWN);}
+            if !current(){return Err(SCOPE);}
+            tx.commit().map_err(|_|STORAGE)
+        })?;
+        if current(){Ok(())}else{Err(SCOPE)}
+    }
     pub(in super::super) fn bind(self:&Arc<Self>,binding:Arc<ImBinding>,identity:Arc<RelationIdentity>,policy:impl Into<RelationWriteGrant>)->Result<PreparedRelation,&'static str>{
+        if self.message.preparation_only(){return Err(SCOPE);}
         let policy=policy.into();let mut slot=lock(&self.transition);
         if self.phase.load(Ordering::SeqCst)!=PREPARING||!self.live()||binding.owner()!=&self.owner||!binding.scope().matches(&self.scope){return Err(SCOPE);}
         let result=RelationAction::original_captured(self.database.clone(),self.run.clone(),binding,identity,self.parent.clone(),self.message.clone(),self.deadline,policy,self.configuration.clone(),Some(self.clone()))?;

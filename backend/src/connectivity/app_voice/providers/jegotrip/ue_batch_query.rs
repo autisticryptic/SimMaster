@@ -48,6 +48,10 @@ impl BatchQuery {
     }
     pub(super) fn matches(&self,owner:&AttemptOwner,scope:&RpcConnectionScope)->bool{&self.owner==owner&&self.scope.matches(scope)&&self.live()}
     pub(super) fn realm_is(&self,realm:&Arc<RealmContext>)->bool{Arc::ptr_eq(&self.realm,realm)&&self.realm.current()}
+    pub(super) fn shares_alias_source(&self,alias:&super::ue_alias_action::AliasAction)->bool{
+        self.matches(alias.owner(),&alias.scope())&&alias.live()&&alias.realm_is(&self.realm)&&Arc::ptr_eq(&self.gate,&alias.parent_gate())
+            &&self.account.as_ref().zip(alias.account()).is_some_and(|(batch,read)|batch.same(read))
+    }
     pub(super) fn claim(&self)->bool{self.live()&&self.claimed.compare_exchange(false,true,Ordering::SeqCst,Ordering::SeqCst).is_ok()}
     pub(super) fn admit_once(&self)->bool{self.live()&&self.admitted.compare_exchange(false,true,Ordering::SeqCst,Ordering::SeqCst).is_ok()}
     pub(super) fn cancel(&self){self.interest.retire();}
