@@ -1,6 +1,6 @@
 //! Independent owned AccountAlive task. It never logs in or reacquires a main
 //! SDK session. Explicit legacy transport approval is separate from SDK TLS.
-use super::{alive_profile::AlivePolicy,alive_session::{AliveLink,AliveAgent,AliveResult},alive_io::AliveIo,native_receiver::NativeReceiverPolicy,
+use super::{alive_profile::{AccountAliveEndpoint,AlivePolicy,AliveRoutes},alive_session::{AliveLink,AliveAgent,AliveResult},alive_io::AliveIo,native_receiver::NativeReceiverPolicy,
     rpc_pending::RpcConnectionScope,session::AttemptOwner,transport_packets::CallKind};
 use std::{sync::Arc,time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
 use tokio::task::JoinHandle;
@@ -12,9 +12,9 @@ impl AliveRun{
         link.claim(owner,main,policy.interval)?;let stop=RpcConnectionScope::fresh();
         if policy.interval==0{link.idle("disabled");return Ok(Self{link,stop,task:None});}
         if !policy.allow_legacy_stcp{link.idle("blocked");return Ok(Self{link,stop,task:None});}
-        let endpoint=match policy.select(reference){Ok(value)=>value,Err(_)=>{link.idle("unapproved");return Ok(Self{link,stop,task:None});}};
+        let routes=match policy.select(reference){Ok(value)=>value,Err(_)=>{link.idle("unapproved");return Ok(Self{link,stop,task:None});}};
         let current=link.clone();let cancelled=stop.clone();
-        let task=tokio::spawn(async move{run(current,cancelled,endpoint,receiver,budgets).await;});
+        let task=tokio::spawn(async move{run(current,cancelled,routes,receiver,budgets).await;});
         Ok(Self{link,stop,task:Some(task)})
     }
     pub(super) async fn close(&mut self)->Result<(),&'static str>{
@@ -30,7 +30,7 @@ impl AliveRun{
     }
 }
 impl Drop for AliveRun{fn drop(&mut self){self.stop.close();self.link.close();}}
-struct Connection{agent:AliveAgent,io:AliveIo}
+struct Connection{io:AliveIo,agent:AliveAgent}
 fn wall_ms()->Result<u64,&'static str>{SystemTime::now().duration_since(UNIX_EPOCH).ok().and_then(|d|u64::try_from(d.as_millis()).ok()).ok_or("app_account_alive_clock_invalid")}
 fn end(now:Instant,budget:Duration)->Result<Instant,&'static str>{now.checked_add(budget).ok_or("app_account_alive_clock_invalid")}
 #[derive(Clone,Copy)]
@@ -40,22 +40,29 @@ impl AliveBackoff{
     pub(super) fn reset(&mut self){self.0=Duration::from_secs(6);}
     pub(super) fn fail(&mut self,now:Instant)->Result<Instant,&'static str>{let next=end(now,self.0)?;self.0=(self.0*2).min(Duration::from_secs(600));Ok(next)}
 }
-async fn open(link:&Arc<AliveLink>,endpoint:&super::alive_profile::AccountAliveEndpoint,budgets:AliveBudgets)->Result<Connection,&'static str>{
+async fn open(link:&Arc<AliveLink>,endpoint:&AccountAliveEndpoint,budgets:AliveBudgets)->Result<Connection,&'static str>{
     let mut agent=link.agent()?;let now=Instant::now();let deadline=end(now,budgets.rpc)?;
     let request=agent.prepare(wall_ms()?,now,deadline)?;
     let mut io=AliveIo::connect(endpoint,link.main_scope(),agent.scope(),deadline.min(end(now,budgets.connect)?),budgets.partial,budgets.io).await?;
     io.send(CallKind::Request,request.expose_to_transport(),deadline).await?;Ok(Connection{agent,io})
 }
-async fn run(link:Arc<AliveLink>,stop:RpcConnectionScope,endpoint:super::alive_profile::AccountAliveEndpoint,receiver:Arc<NativeReceiverPolicy>,budgets:AliveBudgets){
+fn retry_next(link:&AliveLink,routes:&mut AliveRoutes,backoff:&mut AliveBackoff)->Result<Instant,&'static str>{
+    link.idle("retrying");
+    // Keep the old per-failure backoff, even when the next peer differs.
+    let next=backoff.fail(Instant::now())?;
+    routes.advance();
+    Ok(next)
+}
+async fn run(link:Arc<AliveLink>,stop:RpcConnectionScope,mut routes:AliveRoutes,receiver:Arc<NativeReceiverPolicy>,budgets:AliveBudgets){
     let main=link.main_scope();let mut connection:Option<Connection>=None;let mut wake=Instant::now();let mut backoff=AliveBackoff::new();
     loop{
         if !stop.is_open()||!link.live(){break;}
         if connection.is_none(){
             if Instant::now()<wake{tokio::select!{biased;_=stop.closed()=>break,_=main.session_ended()=>break,_=tokio::time::sleep_until(wake.into())=>{}}}
             if !stop.is_open()||!link.live(){break;}
-            match open(&link,&endpoint,budgets).await{
+            match open(&link,routes.current(),budgets).await{
                 Ok(value)=>connection=Some(value),
-                Err(_)=>{if !stop.is_open()||!link.live(){break;}link.idle("retrying");let Ok(next)=backoff.fail(Instant::now())else{break;};wake=next;continue;}
+                Err(_)=>{if !stop.is_open()||!link.live(){break;}let Ok(next)=retry_next(&link,&mut routes,&mut backoff)else{break;};wake=next;continue;}
             }
         }
         let Some(current)=connection.as_mut()else{break;};let now=Instant::now();
@@ -78,6 +85,8 @@ async fn run(link:Arc<AliveLink>,stop:RpcConnectionScope,endpoint:super::alive_p
                 match message.kind{
                     CallKind::Reply=>match current.agent.response(message.payload.expose_to_transport(),Instant::now())?{
                         Some(AliveResult::Accepted)=>{backoff.reset();wake=link.due(Instant::now())?;}
+                        Some(AliveResult::Rejected) if routes.has_alternates()=>return Err("app_account_alive_registration_rejected"),
+                        // Preserve legacy same-socket retry when there is no alternate.
                         Some(AliveResult::Rejected)=>wake=backoff.fail(Instant::now())?,
                         Some(AliveResult::SessionInvalid)=>return Ok(true),None=>{},
                     },
@@ -92,7 +101,11 @@ async fn run(link:Arc<AliveLink>,stop:RpcConnectionScope,endpoint:super::alive_p
         }.await;
         match step{
             Ok(true)=>break,Ok(false)=>{},Err(_)=>{
-                connection=None;if !stop.is_open()||!link.live(){break;}link.idle("retrying");let Ok(next)=backoff.fail(Instant::now())else{break;};wake=next;
+                // No new agent can be attempted before both original owners
+                // (socket and correlation state) have been dropped.
+                drop(connection.take());
+                if !stop.is_open()||!link.live(){break;}
+                let Ok(next)=retry_next(&link,&mut routes,&mut backoff)else{break;};wake=next;
             }
         }
     }

@@ -22,6 +22,19 @@ impl Drop for AccountAliveEndpoint{fn drop(&mut self){self.host.zeroize();}}
 #[derive(Clone)]
 pub(super) struct AlivePolicy{pub allow_legacy_stcp:bool,pub interval:u32,endpoints:Arc<Vec<AccountAliveEndpoint>>}
 impl fmt::Debug for AlivePolicy{fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.write_str("AlivePolicy(<redacted>)")}}
+
+/// A nonempty, duplicate-free snapshot of exact approved peers in the
+/// original reference order. The policy owns the actual addresses.
+pub(super) struct AliveRoutes{
+    approved:Arc<Vec<AccountAliveEndpoint>>,
+    order:Vec<usize>,
+    cursor:usize,
+}
+impl AliveRoutes{
+    pub(super) fn current(&self)->&AccountAliveEndpoint{&self.approved[self.order[self.cursor]]}
+    pub(super) fn has_alternates(&self)->bool{self.order.len()>1}
+    pub(super) fn advance(&mut self){self.cursor=(self.cursor+1)%self.order.len();}
+}
 impl AlivePolicy{
     pub(super) fn capture(config:&AccountAliveConfig)->Result<Self,&'static str>{
         if config.interval_seconds!=0&&!(60..=600).contains(&config.interval_seconds){return Err("app_account_alive_configuration_invalid");}
@@ -33,15 +46,24 @@ impl AlivePolicy{
         Ok(Self{allow_legacy_stcp:config.allow_legacy_stcp,interval:config.interval_seconds,endpoints:Arc::new(config.endpoints.clone())})
     }
     pub(super) fn bytes(&self)->usize{self.endpoints.iter().map(|e|e.host.len()+2).sum()}
-    pub(super) fn select(&self,reference:&[u8])->Result<AccountAliveEndpoint,&'static str>{
+    pub(super) fn select(&self,reference:&[u8])->Result<AliveRoutes,&'static str>{
         if !self.allow_legacy_stcp{return Err("app_account_alive_transport_not_approved");}
-        if reference.len()>MAX_FIELD_BYTES{return Err("app_account_alive_reference_invalid");}
-        let reference=parse_object_reference(reference).map_err(|_|"app_account_alive_reference_invalid")?;
-        if reference.identity()!=b"AccountAlive"||reference.components().len()!=1{return Err("app_account_alive_reference_invalid");}
-        let ReferenceTarget::Direct(endpoints)=reference.target()else{return Err("app_account_alive_reference_invalid");};
-        // No TLS scheme downgrade, arbitrary selection or hidden retry across
-        // returned targets. Multi-endpoint routing requires a separate policy.
-        if endpoints.len()!=1||endpoints[0].scheme()!=b"stcp"||endpoints[0].router_id().is_some(){return Err("app_account_alive_reference_invalid");}
-        self.endpoints.iter().find(|e|e.host.as_bytes()==endpoints[0].host()&&e.port==endpoints[0].port()).cloned().ok_or("app_account_alive_endpoint_unapproved")
+        let invalid="app_account_alive_reference_invalid";
+        if reference.len()>MAX_FIELD_BYTES{return Err(invalid);}
+        let reference=parse_object_reference(reference).map_err(|_|invalid)?;
+        if reference.identity()!=b"AccountAlive"||reference.components().len()!=1{return Err(invalid);}
+        let ReferenceTarget::Direct(endpoints)=reference.target()else{return Err(invalid);};
+        // Admit the entire reference before dialing any peer, never just its
+        // approved prefix, and never infer peers from the allowlist alone.
+        if endpoints.is_empty()||endpoints.len()>self.endpoints.len(){return Err(invalid);}
+        let mut order=Vec::with_capacity(endpoints.len());
+        for endpoint in endpoints{
+            if endpoint.scheme()!=b"stcp"||endpoint.router_id().is_some(){return Err(invalid);}
+            let index=self.endpoints.iter().position(|e|e.host.as_bytes()==endpoint.host()&&e.port==endpoint.port())
+                .ok_or("app_account_alive_endpoint_unapproved")?;
+            if order.contains(&index){return Err(invalid);}
+            order.push(index);
+        }
+        Ok(AliveRoutes{approved:self.endpoints.clone(),order,cursor:0})
     }
 }

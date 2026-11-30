@@ -10,6 +10,8 @@ mod session;
 mod io;
 #[path="alive_account_tests.rs"]
 mod account;
+#[path="alive_failover_tests.rs"]
+mod failover;
 fn policy_config(port:u16,approved:bool)->AccountAliveConfig{AccountAliveConfig{allow_legacy_stcp:approved,interval_seconds:60,endpoints:vec![AccountAliveEndpoint{host:"127.0.0.1".into(),port}]}}
 fn receiver()->Arc<NativeReceiverPolicy>{NativeReceiverPolicy::capture(&NativeReceiverConfig{im_messages:None,direct_domains:None,invite_notifications:None}).unwrap()}
 fn authenticated()->(ArcRpcSession,AttemptOwner,RpcConnectionScope,Arc<AliveLink>){
