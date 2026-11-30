@@ -10,6 +10,11 @@ use super::super::{
 };
 use std::future::Future;
 
+#[path="account_mixed_write.rs"]
+mod write;
+pub(in super::super) use write::{MixedGroupWrite,MixedWriteApproval};
+#[cfg(test)] pub(in super::super) use write::MixedWireTest;
+
 const SCOPE:&str="app_account_group_mixed_scope_invalid";
 const ABSENT:&str="app_account_group_mixed_not_installed";
 const TIMEOUT:&str="app_account_group_mixed_timeout";

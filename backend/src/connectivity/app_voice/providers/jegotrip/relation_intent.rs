@@ -96,6 +96,17 @@ impl RelationIntent{
         *slot=Arc::downgrade(action);self.phase.store(BOUND,Ordering::SeqCst);drop(slot);
         if !self.live(){action.cancel();return Err(SCOPE);}Ok(result)
     }
+    /// The old bind never promotes a read draft. This separate constructor
+    /// consumes the already approved bytes and binds only this original row.
+    pub(in super::super) fn bind_mixed(self:&Arc<Self>,binding:Arc<ImBinding>,mixed:MixedGroupWrite)->Result<Arc<RelationAction>,&'static str>{
+        let mut slot=lock(&self.transition);
+        if !self.message.preparation_only()||self.phase.load(Ordering::SeqCst)!=PREPARING||!self.live()
+            ||binding.owner()!=&self.owner||!binding.scope().matches(&self.scope){return Err(SCOPE);}
+        let result=RelationAction::original_mixed(self.database.clone(),self.run.clone(),binding,self.parent.clone(),self.message.clone(),self.deadline,self.configuration.clone(),self.clone(),mixed)?;
+        let PreparedRelation::Fresh(action)=result else{return Err(SCOPE);};
+        *slot=Arc::downgrade(&action);self.phase.store(BOUND,Ordering::SeqCst);drop(slot);
+        if !self.live(){action.cancel();return Err(SCOPE);}Ok(action)
+    }
     pub(super) fn commit_binding(&self,c:&Connection,write:i64)->Result<(),&'static str>{
         if !self.live()||self.phase.load(Ordering::SeqCst)!=PREPARING{return Err(SCOPE);}self.fixed(c,0,None)?;
         let count=c.execute("UPDATE app_voice_relation_intents SET state=1,write_id=?2,updated_at=?3 WHERE id=?1 AND state=0 AND write_id IS NULL",params![self.id,write,chrono::Utc::now().to_rfc3339()]).map_err(|_|STORAGE)?;

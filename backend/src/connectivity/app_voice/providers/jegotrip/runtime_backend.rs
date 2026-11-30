@@ -242,6 +242,7 @@ pub struct RuntimeProfile {
     group_management:Option<super::group_management::NativeGroupManagementConfig>,
     group_creation:Option<super::group_create::NativeGroupCreateConfig>,
     group_owner_only:bool,
+    group_mixed_write:bool,
     session_alias_read:bool, session_alias_preempt:bool,
     relation_events:Option<super::group_events::NativeRelationEventsConfig>,
     io_timeout: Duration, rpc_timeout: Duration, bootstrap:Option<BootstrapProfile>, common:Option<CommonProfile>, common_bootstrap:Option<CommonBootstrapProfile>, call_incoming:Option<CallBinding>,call_control:Option<Vec<Property>>,native_call_control:bool,byte_length:usize,
@@ -481,7 +482,7 @@ impl RuntimeProfile {
             poll_routing, logout_routing, incoming, offline_reception: false, client_ex: false, reference_decode_key: input.reference_decode_key,
             native_receivers: None,
             handshake_timeout: input.handshake_timeout, partial_timeout: input.partial_timeout,
-            account_alive:None,im_sync:None,im_receipts:None,im_user_read:None,im_read_status:None,im_send:None,relation_updates:None,group_management:None,group_creation:None,group_owner_only:false,session_alias_read:false,session_alias_preempt:false,relation_events:None,io_timeout: input.io_timeout, rpc_timeout: input.rpc_timeout, bootstrap, common, common_bootstrap, call_incoming:None,call_control:None,native_call_control:false,byte_length:total,
+            account_alive:None,im_sync:None,im_receipts:None,im_user_read:None,im_read_status:None,im_send:None,relation_updates:None,group_management:None,group_creation:None,group_owner_only:false,group_mixed_write:false,session_alias_read:false,session_alias_preempt:false,relation_events:None,io_timeout: input.io_timeout, rpc_timeout: input.rpc_timeout, bootstrap, common, common_bootstrap, call_incoming:None,call_control:None,native_call_control:false,byte_length:total,
         })
     }
 }

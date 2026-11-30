@@ -13,6 +13,16 @@ pub(in super::super) struct MaterializedMembers {
     _charge: Arc<NativeRpcReservation>,
 }
 impl MaterializedMembers {
+    // Only the independently approved original draft has a wire builder.
+    pub(in super::super) fn canonical_for_mixed_write(&self,approval:&super::super::account_runtime::MixedWriteApproval,scope:&RpcConnectionScope)->Result<MixedCreateWire,CodecError>{
+        if !approval.matches(&self.draft,scope)||!self._charge.belongs_to(scope)||self.rows.first()!=Some(&0)||self.draft.properties.first()!=Some(&0){return Err(CodecError::InvalidField);}
+        let size=3+self.rows.len()+self.draft.properties.len();
+        if size>MAX_FIELD_BYTES{return Err(CodecError::TooLarge);}
+        let charge=scope.reserve_native_rpc(size+size_of::<super::super::account_runtime::MixedGroupWrite>()+256)?;
+        let mut bytes=Zeroizing::new(Vec::with_capacity(size));
+        bytes.extend_from_slice(&[0,0,1,0,0]);bytes.extend_from_slice(&self.rows[1..]);bytes.extend_from_slice(&self.draft.properties[1..]);
+        Ok(MixedCreateWire{bytes,charge})
+    }
     pub(in super::super) fn matches_draft(&self, draft:&Arc<CreateInput>,scope:&RpcConnectionScope)->bool{
         Arc::ptr_eq(&self.draft,draft)&&draft.preparation_only()&&draft.belongs_to(scope)&&self._charge.belongs_to(scope)
     }
@@ -20,6 +30,12 @@ impl MaterializedMembers {
     #[cfg(test)] pub(in super::super) fn fixture_member(&self,label:&[u8])->Option<Relation<'_>>{
         read_rows(&self.rows,0).ok()?.into_iter().find(|r|r.label==label)
     }
+}
+
+pub(in super::super) struct MixedCreateWire{bytes:Zeroizing<Vec<u8>>,charge:Arc<NativeRpcReservation>}
+impl MixedCreateWire{
+    pub(in super::super) fn bytes(&self)->&[u8]{&self.bytes}
+    pub(in super::super) fn belongs_to(&self,scope:&RpcConnectionScope)->bool{self.charge.belongs_to(scope)}
 }
 
 /// Validate the frozen record boundaries before allocating borrowed model

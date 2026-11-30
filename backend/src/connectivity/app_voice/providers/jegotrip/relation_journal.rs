@@ -1,6 +1,6 @@
 //! Independent Group relation WRITE intent journal. Stored rows/results are
 //! DATA, never current SDK auth, a new WRITE permit or permission to resend.
-use super::{account_runs::{self,RunToken},account_store,arc_session::RelationIdentity,
+use super::{account_runs::{self,RunToken},account_runtime::MixedGroupWrite,account_store,arc_session::RelationIdentity,
     group_directory_data::{GroupId,Relation},group_relation_updates::{self,Removal},
     im_delivery::ImBinding,im_inbox::ImReceiptGate,native_rpc_budget::NativeRpcReservation,
     relation_update_policy::{NativeRelationUpdateConfig as Policy,RelationWriteGrant},group_management_store as management,rpc_pending::RpcConnectionScope,
@@ -116,8 +116,9 @@ impl RelationMessage{
     }
 }
 pub(super) enum PreparedRelation{Fresh(Arc<RelationAction>),Replay(RelationWriteView)}
+enum RelationPayload{Legacy(RelationWriteGrant),Mixed(Box<MixedGroupWrite>)}
 struct PermitSlot{cancelled:bool,permit:Weak<RelationPermit>}
-pub(super) struct RelationAction{database:Arc<Database>,run:Arc<RunToken>,binding:Arc<ImBinding>,identity:Arc<RelationIdentity>,parent:Arc<ImReceiptGate>,gate:Arc<ImReceiptGate>,message:Arc<RelationMessage>,intent:Option<Arc<RelationIntent>>,intent_hash:[u8;32],configuration:Arc<RelationConfiguration>,row:AtomicI64,deadline:Instant,permit:Mutex<PermitSlot>}
+pub(super) struct RelationAction{database:Arc<Database>,run:Arc<RunToken>,binding:Arc<ImBinding>,identity:Arc<RelationIdentity>,parent:Arc<ImReceiptGate>,gate:Arc<ImReceiptGate>,message:Arc<RelationMessage>,intent:Option<Arc<RelationIntent>>,intent_hash:[u8;32],configuration:Arc<RelationConfiguration>,row:AtomicI64,deadline:Instant,permit:Mutex<PermitSlot>,mixed:Option<Box<MixedGroupWrite>>}
 impl fmt::Debug for RelationAction{fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.write_str("RelationAction(<redacted>)")}}
 impl RelationAction{
     #[cfg(test)]
@@ -130,24 +131,52 @@ impl RelationAction{
         Self::original_captured(database,run,binding,identity,parent,Arc::new(message),deadline,policy.into(),configuration,None)
     }
     fn original_captured(database:Arc<Database>,run:Arc<RunToken>,binding:Arc<ImBinding>,identity:Arc<RelationIdentity>,parent:Arc<ImReceiptGate>,message:Arc<RelationMessage>,deadline:Instant,policy:RelationWriteGrant,configuration:Arc<RelationConfiguration>,intent:Option<Arc<RelationIntent>>)->Result<PreparedRelation,&'static str>{
-        if !identity.authenticates(&binding)||!message.matches(&binding.scope(),policy)||!parent.live()||Instant::now()>=deadline||run.line_id()!=binding.owner().line_id()||intent.as_ref().is_some_and(|i|!i.binds(binding.owner(),&binding.scope(),&message)){return Err(SCOPE);}
-        let uid=identity.uid_for(binding.owner(),&binding.scope()).ok_or(SCOPE)?;
-        let intent_hash=hash(&[b"original-relation-intent-v1",binding.identity(),uid,&message.fingerprint()]);
+        Self::capture(database,run,binding,identity,parent,message,deadline,configuration,intent,RelationPayload::Legacy(policy))
+    }
+    fn original_mixed(database:Arc<Database>,run:Arc<RunToken>,binding:Arc<ImBinding>,parent:Arc<ImReceiptGate>,message:Arc<RelationMessage>,deadline:Instant,configuration:Arc<RelationConfiguration>,intent:Arc<RelationIntent>,mixed:MixedGroupWrite)->Result<PreparedRelation,&'static str>{
+        let identity=mixed.identity().clone();
+        Self::capture(database,run,binding,identity,parent,message,deadline,configuration,Some(intent),RelationPayload::Mixed(Box::new(mixed)))
+    }
+    fn capture(database:Arc<Database>,run:Arc<RunToken>,binding:Arc<ImBinding>,identity:Arc<RelationIdentity>,parent:Arc<ImReceiptGate>,message:Arc<RelationMessage>,deadline:Instant,configuration:Arc<RelationConfiguration>,intent:Option<Arc<RelationIntent>>,payload:RelationPayload)->Result<PreparedRelation,&'static str>{
+        let scope=binding.scope();
+        if !identity.authenticates(&binding)||!parent.live()||Instant::now()>=deadline||run.line_id()!=binding.owner().line_id()||intent.as_ref().is_some_and(|i|!i.binds(binding.owner(),&scope,&message)){return Err(SCOPE);}
+        let mixed=match payload{
+            RelationPayload::Legacy(policy) if message.matches(&scope,policy)=>None,
+            RelationPayload::Mixed(work) if intent.is_some()&&message.mixed_read_draft().is_some_and(|draft|work.live(binding.owner(),&scope,draft))=>Some(work),
+            _=>return Err(SCOPE),
+        };
+        let uid=identity.uid_for(binding.owner(),&scope).ok_or(SCOPE)?;
+        let mixed_args_hash=mixed.as_ref().map(|m|hash(&[b"original-relation-args-v1",m.arguments()]));
+        let intent_hash=if let (Some(m),Some(digest))=(&mixed,&mixed_args_hash){
+            hash(&[b"original-mixed-relation-intent-v1",binding.identity(),uid,&message.fingerprint(),digest,&[u8::from(m.read_after())]])
+        }else{hash(&[b"original-relation-intent-v1",binding.identity(),uid,&message.fingerprint()])};
         let gate=intent.as_ref().map_or_else(ImReceiptGate::fresh,|i|i.gate());
-        let action=Arc::new(Self{database,run,binding,identity,parent,gate,message,intent,intent_hash,configuration,row:AtomicI64::new(0),deadline,permit:Mutex::new(PermitSlot{cancelled:false,permit:Weak::new()})});
+        let action=Arc::new(Self{database,run,binding,identity,parent,gate,message,intent,intent_hash,configuration,row:AtomicI64::new(0),deadline,permit:Mutex::new(PermitSlot{cancelled:false,permit:Weak::new()}),mixed});
         let(id,replay)=action.database.with_conn(|c|{
             let tx=Transaction::new_unchecked(c,TransactionBehavior::Immediate).map_err(|_|STORAGE)?;action.validate(&tx)?;
             let old:Option<(i64,Vec<u8>)>=tx.query_row("SELECT id,intent_hash FROM app_voice_relation_writes WHERE line_id=?1 AND user_nonce=?2",params![action.run.line_id(),action.message.nonce.as_str()],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|_|STORAGE)?;
-            if let Some((id,hash))=old{if hash.as_slice()!=action.intent_hash.as_slice(){return Err("app_account_relation_nonce_conflict");}return Ok((id,true));}
+            if let Some((id,hash))=old{if action.mixed.is_some()||hash.as_slice()!=action.intent_hash.as_slice(){return Err("app_account_relation_nonce_conflict");}return Ok((id,true));}
             let unknown:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM app_voice_relation_writes WHERE line_id=?1 AND state=0)",[action.run.line_id()],|r|r.get(0)).map_err(|_|STORAGE)?;if unknown{return Err(UNKNOWN);}
             let(local,total):(i64,i64)=tx.query_row("SELECT COALESCE(SUM(line_id=?1),0),COUNT(*) FROM app_voice_relation_writes",[action.run.line_id()],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|_|STORAGE)?;if local>=128||total>=4096{return Err("app_account_relation_full");}
             tx.execute("INSERT INTO app_voice_relation_writes(line_id,revision,user_nonce,intent_hash,identity_key,run_nonce,scope_epoch,target_kind,additions,updates,removals,state,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,0,?12)",params![action.run.line_id(),action.run.revision() as i64,action.message.nonce.as_str(),action.intent_hash.as_slice(),action.binding.identity().as_slice(),action.run.nonce(),action.binding.receipt_epoch(),action.message.target_kind(),action.message.counts[0] as i64,action.message.counts[1] as i64,action.message.counts[2] as i64,chrono::Utc::now().to_rfc3339()]).map_err(|_|STORAGE)?;
-            let id=tx.last_insert_rowid();management::capture(&tx,action.run.line_id(),action.message.nonce.as_str(),action.message.management,None,Some(id))?;if let Some(intent)=&action.intent{intent.commit_binding(&tx,id)?;}action.validate(&tx)?;tx.commit().map_err(|_|STORAGE)?;Ok((id,false))
+            let id=tx.last_insert_rowid();
+            // Mixed binds the immutable normalized arguments to the same
+            // original draft and WRITE row atomically, before any RPC ID.
+            if let Some(digest)=&mixed_args_hash{
+                if !action.mixed_current(){return Err(SCOPE);}
+                let changed=tx.execute("UPDATE app_voice_relation_writes SET arguments_hash=?2 WHERE id=?1 AND state=0 AND arguments_hash IS NULL AND request_id IS NULL",params![id,digest.as_slice()]).map_err(|_|STORAGE)?;
+                if changed!=1{return Err(SCOPE);}
+            }
+            management::capture(&tx,action.run.line_id(),action.message.nonce.as_str(),action.message.management,None,Some(id))?;
+            if let Some(intent)=&action.intent{intent.commit_binding(&tx,id)?;}
+            action.validate(&tx)?;if !action.mixed_current(){return Err(SCOPE);}tx.commit().map_err(|_|STORAGE)?;Ok((id,false))
         })?;
         if replay{return Ok(PreparedRelation::Replay(action.database.with_conn(|c|view(c,id))?));}
         action.row.store(id,Ordering::SeqCst);Ok(PreparedRelation::Fresh(action))
     }
     fn live(&self)->bool{self.parent.live()&&self.gate.live()&&Instant::now()<self.deadline&&self.identity.authenticates(&self.binding)&&self.message.owner_source_current(self.owner(),&self.scope())}
+    // Memory-only. No SQLite or ManagedRun is reached through this witness.
+    fn mixed_current(&self)->bool{self.mixed.as_ref().is_none_or(|m|self.message.mixed_read_draft().is_some_and(|d|m.live(self.owner(),&self.scope(),d)))}
     fn validate(&self,c:&Connection)->Result<(),&'static str>{
         if !self.live()||account_store::metadata(c,self.run.line_id())?.is_none_or(|a|a.revision!=self.run.revision())||!account_runs::runtime_matches(c,&self.run)?{return Err(SCOPE);}
         self.configuration.require_current(c,self.run.line_id(),self.run.revision(),&self.scope())?;
@@ -159,7 +188,7 @@ impl RelationAction{
     pub(super) fn gate(&self)->Arc<ImReceiptGate>{self.gate.clone()}
     pub(super) fn deadline(&self)->Instant{self.deadline}
     pub(super) fn permit(self:&Arc<Self>,policy:impl Into<RelationWriteGrant>)->Result<Arc<RelationPermit>,&'static str>{
-        let policy=policy.into();let mut slot=lock(&self.permit);if slot.cancelled||slot.permit.upgrade().is_some()||!self.live()||!self.message.matches(&self.scope(),policy){return Err(SCOPE);}
+        let policy=policy.into();let mut slot=lock(&self.permit);if self.mixed.is_some()||slot.cancelled||slot.permit.upgrade().is_some()||!self.live()||!self.message.matches(&self.scope(),policy){return Err(SCOPE);}
         let uid=self.identity.uid_for(self.owner(),&self.scope()).ok_or(SCOPE)?;let size=self.message.arguments_size(uid)?;
         let budget=self.scope().reserve_native_rpc(size.checked_add(std::mem::size_of::<RelationPermit>()+64).ok_or("app_account_relation_capacity")?).map_err(|_|"app_account_relation_capacity")?;
         let arguments=self.message.arguments(uid)?;let arguments_hash=hash(&[b"original-relation-args-v1",&arguments]);let row=self.row.load(Ordering::SeqCst);
@@ -169,6 +198,21 @@ impl RelationAction{
         })?;
         let permit=Arc::new(RelationPermit{action:self.clone(),arguments,arguments_hash,phase:AtomicU8::new(QUEUED),request:Mutex::new(None),transition:Mutex::new(()),budget,changed:tokio::sync::Notify::new()});slot.permit=Arc::downgrade(&permit);drop(slot);
         if !self.live(){permit.cancel();return Err(SCOPE);}Ok(permit)
+    }
+    pub(super) fn permit_mixed(self:&Arc<Self>)->Result<Arc<RelationPermit>,&'static str>{
+        let mut slot=lock(&self.permit);
+        let mixed=self.mixed.as_ref().ok_or(SCOPE)?;
+        if slot.cancelled||slot.permit.upgrade().is_some()||!self.live()||!self.mixed_current(){return Err(SCOPE);}
+        let arguments_hash=hash(&[b"original-relation-args-v1",mixed.arguments()]);
+        // The approval owns and already charges the canonical bytes; the
+        // permit borrows that same frozen allocation instead of re-encoding.
+        let budget=self.scope().reserve_native_rpc(std::mem::size_of::<RelationPermit>()+64).map_err(|_|"app_account_relation_capacity")?;
+        let permit=Arc::new(RelationPermit{action:self.clone(),arguments:Zeroizing::new(Vec::new()),arguments_hash,phase:AtomicU8::new(QUEUED),request:Mutex::new(None),transition:Mutex::new(()),budget,changed:tokio::sync::Notify::new()});
+        self.database.with_conn(|c|{let tx=Transaction::new_unchecked(c,TransactionBehavior::Deferred).map_err(|_|STORAGE)?;
+            self.validate(&tx)?;permit.fixed(&tx)?;permit.mixed_row(&tx,None)?;tx.commit().map_err(|_|STORAGE)
+        })?;
+        slot.permit=Arc::downgrade(&permit);drop(slot);
+        if !self.live()||!self.mixed_current(){permit.cancel();return Err(SCOPE);}Ok(permit)
     }
     pub(super) fn cancel(&self){
         let permit={let mut s=lock(&self.permit);s.cancelled=true;s.permit.upgrade()};
@@ -182,36 +226,73 @@ pub(super) struct RelationPermit{action:Arc<RelationAction>,arguments:Zeroizing<
 impl fmt::Debug for RelationPermit{fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.write_str("RelationPermit(<redacted>)")}}
 impl RelationPermit{
     pub(super) fn binding(&self)->&Arc<ImBinding>{&self.action.binding}
-    pub(super) fn matches_session_uri(&self,uri:Option<&[u8]>)->bool{self.action.message.creation.as_ref().and_then(|c|c.owner_only.as_ref()).is_none_or(|s|s.current_uri(self.action.owner(),&self.action.scope(),uri))}
-    pub(super) fn arguments(&self)->&[u8]{&self.arguments}
+    pub(super) fn matches_session_uri(&self,uri:Option<&[u8]>)->bool{
+        self.action.message.creation.as_ref().and_then(|c|c.owner_only.as_ref()).is_none_or(|s|s.current_uri(self.action.owner(),&self.action.scope(),uri))
+            &&self.action.mixed.as_ref().is_none_or(|m|m.matches_uri(self.action.owner(),&self.action.scope(),uri))
+    }
+    pub(super) fn arguments(&self)->&[u8]{self.action.mixed.as_ref().map_or(self.arguments.as_slice(),|m|m.arguments())}
+    pub(super) fn mixed_physical_write(&self)->bool{self.action.mixed.is_some()}
+    #[cfg(test)]pub(super) fn mixed_before_wire(&self)->Option<Arc<super::account_runtime::MixedWireTest>>{self.action.mixed.as_ref()?.before_wire()}
+    #[cfg(test)]pub(super) fn mixed_prefix(&self)->Option<Arc<super::router_runtime::tests::client_read_io::ClientReadIoTest>>{self.action.mixed.as_ref()?.prefix()}
     pub(super) fn management_operation(&self)->Option<super::group_management::GroupWriteOperation>{self.action.message.management_operation()}
     pub(super) fn deadline(&self)->Instant{self.action.deadline}
     pub(super) fn gate(&self)->Arc<ImReceiptGate>{self.action.gate()}
     pub(super) fn parent_gate(&self)->Arc<ImReceiptGate>{self.action.parent.clone()}
     pub(super) fn token_for(&self,owner:&AttemptOwner,scope:&RpcConnectionScope)->Option<&[u8]>{self.action.identity.token_for(owner,scope)}
-    pub(super) fn matches(&self,owner:&AttemptOwner,scope:&RpcConnectionScope)->bool{self.action.live()&&self.binding().matches(owner,scope)&&self.budget.belongs_to(scope)&&self.phase.load(Ordering::SeqCst)<RESOLVED}
-    pub(super) fn retained_bytes(&self)->usize{self.arguments.len()+self.action.message.maps.len()+256}
+    pub(super) fn matches(&self,owner:&AttemptOwner,scope:&RpcConnectionScope)->bool{
+        let phase=self.phase.load(Ordering::SeqCst);
+        self.action.live()&&self.binding().matches(owner,scope)&&self.budget.belongs_to(scope)&&phase<RESOLVED&&(phase==SUBMITTED||self.action.mixed_current())
+    }
+    pub(super) fn retained_bytes(&self)->usize{self.arguments().len()+self.action.message.maps.len()+256}
     fn fixed(&self,c:&Connection)->Result<(),&'static str>{
         let yes:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM app_voice_relation_writes WHERE id=?1 AND line_id=?2 AND revision=?3 AND identity_key=?4 AND user_nonce=?5 AND intent_hash=?6 AND arguments_hash=?7 AND run_nonce=?8 AND scope_epoch=?9)",params![self.action.row.load(Ordering::SeqCst),self.action.run.line_id(),self.action.run.revision() as i64,self.binding().identity().as_slice(),self.action.message.nonce.as_str(),self.action.intent_hash.as_slice(),self.arguments_hash.as_slice(),self.action.run.nonce(),self.binding().receipt_epoch()],|r|r.get(0)).map_err(|_|STORAGE)?;if !yes{return Err(SCOPE);}management::require(c,self.action.run.line_id(),self.action.message.nonce.as_str(),self.action.message.management,None,Some(self.action.row.load(Ordering::SeqCst)))
     }
+    fn mixed_row(&self,c:&Connection,request:Option<i32>)->Result<(),&'static str>{
+        if !self.mixed_physical_write(){return Ok(());}
+        let yes:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM app_voice_relation_writes w WHERE w.id=?1 AND w.state=0 AND w.request_id IS ?2 AND NOT EXISTS(SELECT 1 FROM app_voice_relation_writes other WHERE other.line_id=w.line_id AND other.id<>w.id AND other.state=0))",params![self.action.row.load(Ordering::SeqCst),request],|r|r.get(0)).map_err(|_|STORAGE)?;
+        if yes{Ok(())}else{Err(SCOPE)}
+    }
+    fn durable_wire_check(&self,id:i32)->bool{
+        self.action.database.with_conn(|c|{
+            if self.mixed_physical_write(){
+                let tx=Transaction::new_unchecked(c,TransactionBehavior::Deferred).map_err(|_|STORAGE)?;
+                self.action.validate(&tx)?;self.fixed(&tx)?;self.mixed_row(&tx,Some(id))?;
+                tx.commit().map_err(|_|STORAGE)
+            }else{self.action.validate(c)?;self.fixed(c)}
+        }).is_ok()
+    }
     pub(super) fn arm(&self,id:i32,deadline:Instant)->Result<(),&'static str>{
-        let _transition=lock(&self.transition);let end=deadline.min(self.deadline());let mut request=lock(&self.request);if id<=0||request.is_some()||self.phase.load(Ordering::SeqCst)!=QUEUED||!self.action.live()||Instant::now()>=end{return Err(SCOPE);}
-        self.action.database.with_conn(|c|{let tx=Transaction::new_unchecked(c,TransactionBehavior::Immediate).map_err(|_|STORAGE)?;self.action.validate(&tx)?;self.fixed(&tx)?;
-            let n=tx.execute("UPDATE app_voice_relation_writes SET request_id=?3 WHERE id=?1 AND user_nonce=?2 AND state=0 AND request_id IS NULL",params![self.action.row.load(Ordering::SeqCst),self.action.message.nonce.as_str(),id]).map_err(|_|STORAGE)?;if n!=1||Instant::now()>=end{return Err(SCOPE);}self.action.validate(&tx)?;tx.commit().map_err(|_|STORAGE)
+        let _transition=lock(&self.transition);let end=deadline.min(self.deadline());let mut request=lock(&self.request);if id<=0||request.is_some()||self.phase.load(Ordering::SeqCst)!=QUEUED||!self.action.live()||!self.action.mixed_current()||Instant::now()>=end{return Err(SCOPE);}
+        self.action.database.with_conn(|c|{let tx=Transaction::new_unchecked(c,TransactionBehavior::Immediate).map_err(|_|STORAGE)?;self.action.validate(&tx)?;self.fixed(&tx)?;self.mixed_row(&tx,None)?;
+            let n=tx.execute("UPDATE app_voice_relation_writes SET request_id=?3 WHERE id=?1 AND user_nonce=?2 AND state=0 AND request_id IS NULL",params![self.action.row.load(Ordering::SeqCst),self.action.message.nonce.as_str(),id]).map_err(|_|STORAGE)?;if n!=1||Instant::now()>=end||!self.action.mixed_current(){return Err(SCOPE);}self.action.validate(&tx)?;self.mixed_row(&tx,Some(id))?;tx.commit().map_err(|_|STORAGE)
         })?;*request=Some(Request{id,deadline:end});Ok(())
     }
     pub(super) fn current(&self,id:i32)->bool{self.action.live()&&lock(&self.request).as_ref().is_some_and(|r|r.id==id&&Instant::now()<r.deadline)}
     pub(super) fn packet_current(&self,id:i32)->bool{
         if self.management_operation().is_none()||!self.current(id)||self.phase.load(Ordering::SeqCst)>=RESOLVED{return false;}
+        if self.mixed_physical_write(){
+            return self.action.mixed_current()&&self.durable_wire_check(id)&&self.action.mixed_current()&&self.current(id)&&self.phase.load(Ordering::SeqCst)<RESOLVED;
+        }
         self.action.database.with_conn(|c|{self.action.validate(c)?;self.fixed(c)}).is_ok()&&self.current(id)&&self.phase.load(Ordering::SeqCst)<RESOLVED
     }
     pub(super) fn begin_write(&self,id:i32)->bool{
         let _transition=lock(&self.transition);
-        if !self.current(id)||self.phase.load(Ordering::SeqCst)!=QUEUED{return false;}
-        if self.action.database.with_conn(|c|{self.action.validate(c)?;self.fixed(c)}).is_err(){return false;}
-        self.current(id)&&self.phase.compare_exchange(QUEUED,WRITING,Ordering::SeqCst,Ordering::SeqCst).is_ok()
+        if !self.current(id)||!self.action.mixed_current()||self.phase.load(Ordering::SeqCst)!=QUEUED{return false;}
+        if !self.durable_wire_check(id){return false;}
+        self.current(id)&&self.action.mixed_current()&&self.phase.compare_exchange(QUEUED,WRITING,Ordering::SeqCst,Ordering::SeqCst).is_ok()
     }
-    pub(super) fn submitted(&self)->bool{let _transition=lock(&self.transition);self.phase.compare_exchange(WRITING,SUBMITTED,Ordering::SeqCst,Ordering::SeqCst).is_ok()}
+    /// Called only by the retained Router packet wrapper immediately before
+    /// polling the existing fenced lower I/O. Admission/encoding do not arm
+    /// WRITING. Once the lower poll was allowed, cancellation is conservative.
+    pub(super) fn begin_mixed_wire(&self,id:i32)->bool{
+        if !self.mixed_physical_write(){return true;}
+        match self.phase.load(Ordering::SeqCst){
+            QUEUED=>self.begin_write(id),
+            WRITING|SUBMITTED=>self.current(id)&&self.action.mixed_current(),
+            _=>false,
+        }
+    }
+    pub(super) fn submitted(&self)->bool{let _transition=lock(&self.transition);self.action.mixed_current()&&self.phase.compare_exchange(WRITING,SUBMITTED,Ordering::SeqCst,Ordering::SeqCst).is_ok()}
     pub(super) fn retired(&self)->bool{self.phase.load(Ordering::SeqCst)>=RETIRED}
     pub(super) fn closed_original_io(&self)->bool{self.phase.load(Ordering::SeqCst)==CLOSED}
     pub(super) fn resolve(&self,reply:&super::rpc_relation_update::OwnedRelationReply)->Result<RelationWriteView,&'static str>{
@@ -226,7 +307,7 @@ impl RelationPermit{
         })?;
         self.action.database.publish_committed_app_event(event);
         // A missing/expired/budget-denied READ brand cannot turn this committed WRITE into an error.
-        if let (Some(input),Some(created),Some(intent),Some(deadline))=(&self.action.message.creation,reply.created(),&self.action.intent,lock(&self.request).as_ref().map(|r|r.deadline)){if created.accepted&&input.read_properties{
+        if let (Some(input),Some(created),Some(intent),Some(deadline))=(&self.action.message.creation,reply.created(),&self.action.intent,lock(&self.request).as_ref().map(|r|r.deadline)){if created.accepted&&input.read_properties&&self.action.mixed.as_ref().is_none_or(|m|m.read_after()){
             if let Ok(budget)=self.action.scope().reserve_native_rpc(std::mem::size_of::<CreateCommit>()+std::mem::size_of::<super::group_create_read::CommittedCreation>()+self.action.message.nonce.len()+256){
                 let token=CreateCommit{intent:intent.clone(),intent_hash:self.action.intent_hash,database:self.action.database.clone(),run:self.action.run.clone(),binding:self.binding().clone(),parent:self.action.parent.clone(),configuration:self.action.configuration.clone(),input:input.clone(),created:created.clone(),write:self.action.row.load(Ordering::SeqCst),request:id,nonce:Zeroizing::new(self.action.message.nonce.to_string()),arguments_hash:self.arguments_hash,deadline,_budget:budget};
                 data.creation_receipt=super::group_create_read::CommittedCreation::original(token).ok();

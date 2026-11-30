@@ -40,6 +40,7 @@ impl BatchQuery {
     pub(super) fn scope(&self)->RpcConnectionScope{self.scope.clone()}
     pub(super) fn deadline(&self)->Instant{self.deadline}
     pub(super) fn live(&self)->bool{self.scope.is_open()&&!self.scope.session_revoked()&&self.gate.live()&&self.interest.live()&&self.realm.current()&&self.book.permits_client_read(&self.owner,&self.scope)&&Instant::now()<self.deadline}
+    pub(super) fn current_target(&self)->bool{self.live()&&self.book.matches_client_target(&self.owner,&self.scope,&self.target)}
     pub(super) fn require_current(&self)->Result<(),E>{
         if Instant::now()>=self.deadline{return Err(E::Timeout);}
         if !self.live()||!self.book.matches_client_target(&self.owner,&self.scope,&self.target){return Err(E::Scope);}
