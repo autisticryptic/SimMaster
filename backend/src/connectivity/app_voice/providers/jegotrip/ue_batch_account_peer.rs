@@ -4,21 +4,22 @@ use super::*;
 use n::{common_runtime::tests::CommonPeer,group_owner_only_test_support as support,rpc_envelope::{decode_request,encode_reply},rpc_stream::{Reader,Writer,RpcProperty}};
 use std::collections::BTreeMap;
 use tokio_rustls::rustls::ServerConfig;
-#[derive(Clone,Copy)]pub(super) enum Mode{Good,Missing,Foreign,Ambiguous,Rejected,Malformed,RealmChange,Aliases,AliasEmpty,AliasRejected}
-impl Mode{fn alias(self)->bool{matches!(self,Self::Aliases|Self::AliasEmpty|Self::AliasRejected)}}
+#[derive(Clone,Copy)]pub(super) enum Mode{Good,Missing,Foreign,Ambiguous,Rejected,Malformed,RealmChange,Aliases,AliasEmpty,AliasRejected,CurrentAlice,OtherAliasKind,OwnerMap}
+impl Mode{fn alias(self)->bool{matches!(self,Self::Aliases|Self::AliasEmpty|Self::AliasRejected|Self::CurrentAlice|Self::OtherAliasKind)}}
 pub(super) struct Step{pub mode:Mode,pub seen:oneshot::Sender<()>,pub release:oneshot::Receiver<()>}
 pub(super) const FACTORY:&[u8]=b" original/UserEntry ";
 fn reply(id:i32,body:&[u8])->Vec<u8>{let mut p=vec![1];p.extend_from_slice(encode_reply(id,0,body).unwrap().expose_to_transport());p}
 fn result(mode:Mode)->Vec<u8>{
     let mut w=Writer::new();w.boolean(!matches!(mode,Mode::Rejected)).unwrap();w.u32(if matches!(mode,Mode::Missing){1}else{2}).unwrap();
-    w.bytes(b"7_9").unwrap();w.bytes(b"username").unwrap();w.bytes(if matches!(mode,Mode::Foreign){b"other"}else{b"alice"}).unwrap();
+    w.bytes(if matches!(mode,Mode::OwnerMap){support::UID}else{b"7_9"}).unwrap();w.bytes(b"username").unwrap();w.bytes(if matches!(mode,Mode::Foreign){b"other"}else{b"alice"}).unwrap();
     if !matches!(mode,Mode::Missing){w.bytes(b"008_1").unwrap();w.bytes(if matches!(mode,Mode::Ambiguous){b"username"}else{b"phone"}).unwrap();w.bytes(if matches!(mode,Mode::Ambiguous){b"alice"}else{b"+12345"}).unwrap();}
     w.bytes(b"").unwrap();let mut raw=w.finish().expose_to_transport().to_vec();if matches!(mode,Mode::Malformed){raw.push(255);}raw
 }
 fn alias_result(mode:Mode)->Vec<u8>{
     assert!(mode.alias());let mut w=Writer::new();w.boolean(!matches!(mode,Mode::AliasRejected)).unwrap();
-    let has_rows=matches!(mode,Mode::Aliases);w.u32(if has_rows{1}else{0}).unwrap();
-    if has_rows{w.bytes(b"username").unwrap();w.bytes(b"fixture-account").unwrap();w.boolean(true).unwrap();}
+    let sample=match mode{Mode::Aliases=>Some((b"fixture-account".as_slice(),true)),Mode::CurrentAlice=>Some((b"alice".as_slice(),false)),Mode::OtherAliasKind=>Some((b"+12345".as_slice(),true)),_=>None};
+    w.u32(u32::from(sample.is_some())).unwrap();
+    if let Some((value,preemptible))=sample{w.bytes(b"username").unwrap();w.bytes(value).unwrap();w.boolean(preemptible).unwrap();}
     w.bytes(b"").unwrap();w.finish().expose_to_transport().to_vec()
 }
 pub(super) async fn serve(listener:TcpListener,tls:Arc<ServerConfig>,mut steps:mpsc::Receiver<Step>,has_reference:bool)->usize{

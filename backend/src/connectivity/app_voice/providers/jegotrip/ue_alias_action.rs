@@ -61,6 +61,10 @@ impl AliasObservation{
         if !Arc::ptr_eq(action, &self.action) || !action.live() { return None; }
         self.wait.observed_count(action.owner(), &action.scope())
     }
+    pub(super) fn contains_any_for(&self,action:&Arc<AliasAction>,realm:&Arc<super::ue_realm::RealmContext>,pairs:&[super::user_entry_data::Aid<'_>])->Option<bool>{
+        if !Arc::ptr_eq(action,&self.action)||!action.live()||!action.realm_is(realm){return None;}
+        self.wait.observed_any_pair(action.owner(),&action.scope(),pairs)
+    }
     pub(super) fn current(&self)->bool{self.action.live()&&self.wait.outcome()==Some(Ok(()))}
     pub(super) fn expired(&self)->bool{Instant::now()>=self.action.deadline()||matches!(self.wait.sampled_outcome(),super::batch_scheduler::AliasOutcome::Expired)}
 }

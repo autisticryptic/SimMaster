@@ -11,6 +11,9 @@ pub(super) const METHOD:&str="createOrganize.GroupServer.Group";
 #[path="group_mixed_input.rs"]
 mod mixed_input;
 pub(super) use mixed_input::MixedGroupInput;
+#[path="group_mixed_materialize.rs"]
+mod mixed_materialize;
+pub(super) use mixed_materialize::MaterializedMembers;
 #[derive(Clone,Copy,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeGroupCreateConfig{pub create:bool,#[serde(default)]pub read_properties:bool}
