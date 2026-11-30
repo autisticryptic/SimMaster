@@ -8,6 +8,9 @@ use serde::{Deserialize,Serialize};
 use std::{fmt,sync::Arc};
 use zeroize::Zeroizing;
 pub(super) const METHOD:&str="createOrganize.GroupServer.Group";
+#[path="group_mixed_input.rs"]
+mod mixed_input;
+pub(super) use mixed_input::MixedGroupInput;
 #[derive(Clone,Copy,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeGroupCreateConfig{pub create:bool,#[serde(default)]pub read_properties:bool}
@@ -44,7 +47,7 @@ pub(super) fn size(name:&str,group_type:u32,owner:&[u8],members:&[Relation<'_>],
  }
  if map.checked_add(properties).and_then(|v|v.checked_add(3)).is_none_or(|v|v>MAX_FIELD_BYTES){return Err(CodecError::TooLarge);}Ok((map,properties))
 }
-pub(super) struct CreateInput{pub(super) owner_only:Option<Arc<super::group_owner_only::OwnerOnlySource>>,owner:Zeroizing<Vec<u8>>,members:Zeroizing<Vec<u8>>,properties:Zeroizing<Vec<u8>>,pub(super) initial_members:usize,pub(super) property_count:usize,pub(super) read_properties:bool,fingerprint:[u8;32],_budget:Arc<NativeRpcReservation>}
+pub(super) struct CreateInput{pub(super) owner_only:Option<Arc<super::group_owner_only::OwnerOnlySource>>,preparation_only:bool,owner:Zeroizing<Vec<u8>>,members:Zeroizing<Vec<u8>>,properties:Zeroizing<Vec<u8>>,pub(super) initial_members:usize,pub(super) property_count:usize,pub(super) read_properties:bool,fingerprint:[u8;32],_budget:Arc<NativeRpcReservation>}
 impl fmt::Debug for CreateInput{fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.write_str("CreateInput(<redacted>)")}}
 impl CreateInput{
  pub(super) fn capture(scope:&RpcConnectionScope,name:&str,group_type:u32,owner:&[u8],members:&[Relation<'_>],props:&[PublicProperty<'_>],read_properties:bool)->Result<Arc<Self>,CodecError>{
@@ -54,7 +57,7 @@ impl CreateInput{
   for m in ordered{w.bytes(m.label)?;w.u32(m.flags)?;w.bytes(m.first)?;w.bytes(m.second)?;w.properties(&m.properties)?;}let members=Zeroizing::new(w.finish().expose_to_transport().to_vec());
   let properties=encode_properties(name,group_type,props,b)?;
   let fingerprint=digest(&[b"original-explicit-owner-group-create-v1",owner,&members,&properties,&[u8::from(read_properties)]]);
-  Ok(Arc::new(Self{owner_only:None,owner:Zeroizing::new(owner.to_vec()),initial_members,property_count:props.len()+2,members,properties,read_properties,fingerprint,_budget:budget}))
+  Ok(Arc::new(Self{owner_only:None,preparation_only:false,owner:Zeroizing::new(owner.to_vec()),initial_members,property_count:props.len()+2,members,properties,read_properties,fingerprint,_budget:budget}))
  }
  pub(super) fn belongs_to(&self,scope:&RpcConnectionScope)->bool{self._budget.belongs_to(scope)}
  pub(super) fn fingerprint(&self)->[u8;32]{self.fingerprint}
@@ -64,10 +67,12 @@ impl CreateInput{
   if !source.current(owner,scope){return Err(CodecError::InvalidField);}let size=properties_size(name,kind,props)?;
   let budget=scope.reserve_native_rpc(size*2+std::mem::size_of::<Self>()+(props.len()+2)*(std::mem::size_of::<RpcProperty<'_>>()+std::mem::size_of::<&RpcProperty<'_>>())+256)?;
   let properties=encode_properties(name,kind,props,size)?;let fingerprint=digest(&[b"original-session-owner-only-group-create-v1",&properties,&[u8::from(read_properties)]]);
-  Ok(Arc::new(Self{owner_only:Some(source),owner:Zeroizing::new(Vec::new()),members:Zeroizing::new(Vec::new()),properties,initial_members:1,property_count:props.len()+2,read_properties,fingerprint,_budget:budget}))
+  Ok(Arc::new(Self{owner_only:Some(source),preparation_only:false,owner:Zeroizing::new(Vec::new()),members:Zeroizing::new(Vec::new()),properties,initial_members:1,property_count:props.len()+2,read_properties,fingerprint,_budget:budget}))
  }
- pub(super) fn measured_arguments(&self,uid:&[u8])->Result<usize,CodecError>{match &self.owner_only{Some(s)=>s.size(uid,&self.properties),None=>Ok(self.arguments_size())}}
+ pub(super) fn preparation_only(&self)->bool{self.preparation_only}
+ pub(super) fn measured_arguments(&self,uid:&[u8])->Result<usize,CodecError>{if self.preparation_only{return Err(CodecError::InvalidField);}match &self.owner_only{Some(s)=>s.size(uid,&self.properties),None=>Ok(self.arguments_size())}}
  pub(super) fn arguments(&self,uid:&[u8])->Result<Zeroizing<Vec<u8>>,CodecError>{
+  if self.preparation_only{return Err(CodecError::InvalidField);}
   if let Some(source)=&self.owner_only{return source.arguments(uid,&self.properties);}
   if uid!=self.owner.as_slice(){return Err(CodecError::InvalidField);}let mut b=Zeroizing::new(Vec::with_capacity(self.arguments_size()));b.extend_from_slice(&[0,0,1,0,0]);b.extend_from_slice(&self.members[1..]);b.extend_from_slice(&self.properties[1..]);Ok(b)
  }

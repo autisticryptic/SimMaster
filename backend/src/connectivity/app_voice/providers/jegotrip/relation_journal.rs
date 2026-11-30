@@ -91,6 +91,10 @@ impl RelationMessage{
     pub(super) fn capture_owner_only(scope:&RpcConnectionScope,owner:&AttemptOwner,source:Arc<super::group_owner_only::OwnerOnlySource>,name:&str,kind:u32,properties:&[super::group_management::PublicProperty<'_>],nonce:&str,read_properties:bool,policy:super::group_create::NativeGroupCreateConfig)->Result<Self,&'static str>{
         Self::creation_message(scope,nonce,read_properties,policy,||super::group_create::CreateInput::capture_owner_only(scope,owner,source,name,kind,properties,read_properties).map_err(|e|if e==super::rpc_stream::CodecError::TooLarge{"app_account_relation_capacity"}else{"app_account_group_create_invalid"}))
     }
+    pub(super) fn capture_mixed_preparation(scope:&RpcConnectionScope,input:super::group_create::MixedGroupInput<'_>,policy:super::group_create::NativeGroupCreateConfig)->Result<Self,&'static str>{
+        Self::creation_message(scope,input.nonce,input.read_properties,policy,||super::group_create::CreateInput::capture_preparation(scope,input).map_err(|e|
+            if e==super::rpc_stream::CodecError::TooLarge{"app_account_relation_capacity"}else{"app_account_group_mixed_invalid"}))
+    }
     fn creation_message(scope:&RpcConnectionScope,nonce:&str,read_properties:bool,policy:super::group_create::NativeGroupCreateConfig,capture:impl FnOnce()->Result<Arc<super::group_create::CreateInput>,&'static str>)->Result<Self,&'static str>{
         policy.validate()?;if read_properties&&!policy.read_properties{return Err("app_account_group_create_not_installed");}if nonce.len()!=32||!nonce.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(INVALID);}
         let budget=scope.reserve_native_rpc(std::mem::size_of::<Self>()+std::mem::size_of::<RelationAction>()+std::mem::size_of::<RelationIntent>()+std::mem::size_of::<RelationConfiguration>()+nonce.len()+256).map_err(|_|"app_account_relation_capacity")?;
@@ -101,7 +105,8 @@ impl RelationMessage{
     pub(super) fn management_operation(&self)->Option<super::group_management::GroupWriteOperation>{self.management.map(|d|d.operation)}
     fn owner_source_current(&self,owner:&AttemptOwner,scope:&RpcConnectionScope)->bool{self.creation.as_ref().and_then(|c|c.owner_only.as_ref()).is_none_or(|s|s.current(owner,scope))}
     fn target_kind(&self)->&'static str{if self.group.is_some()||self.creation.is_some(){"group"}else{"buddy"}}
-    fn matches(&self,scope:&RpcConnectionScope,policy:RelationWriteGrant)->bool{self.budget.belongs_to(scope)&&policy.admits(self.counts,self.management)&&self.creation.as_ref().is_none_or(|c|c.belongs_to(scope)&&match policy{RelationWriteGrant::Creation(p)=>c.owner_only.is_none()&&(!c.read_properties||p.read_properties),RelationWriteGrant::OwnerOnly(p)=>c.owner_only.is_some()&&(!c.read_properties||p.read_properties),_=>false})}
+    fn preparation_only(&self)->bool{self.creation.as_ref().is_some_and(|c|c.preparation_only())}
+    fn matches(&self,scope:&RpcConnectionScope,policy:RelationWriteGrant)->bool{!self.preparation_only()&&self.budget.belongs_to(scope)&&policy.admits(self.counts,self.management)&&self.creation.as_ref().is_none_or(|c|c.belongs_to(scope)&&match policy{RelationWriteGrant::Creation(p)=>c.owner_only.is_none()&&(!c.read_properties||p.read_properties),RelationWriteGrant::OwnerOnly(p)=>c.owner_only.is_some()&&(!c.read_properties||p.read_properties),_=>false})}
     fn arguments_size(&self,uid:&[u8])->Result<usize,&'static str>{if let Some(c)=&self.creation{return c.measured_arguments(uid).map_err(|_|"app_account_group_create_invalid");}let id=self.group.as_deref().map_or(uid,|g|g.as_slice());let size=9usize.checked_add(id.len()).and_then(|n|n.checked_add(self.maps.len())).ok_or("app_account_relation_capacity")?;if size>MAX_STREAM_BYTES{return Err("app_account_relation_capacity");}Ok(size)}
     fn arguments(&self,uid:&[u8])->Result<Zeroizing<Vec<u8>>,&'static str>{
         if let Some(c)=&self.creation{return c.arguments(uid).map_err(|_|"app_account_group_create_owner_mismatch");}
