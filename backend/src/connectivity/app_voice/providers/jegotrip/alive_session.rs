@@ -28,7 +28,10 @@ impl AliveLink{
         if !self.live(){return "stopped";}
         let state=lock(&self.state);if state.phase=="registered"&&!state.agent.as_ref().is_some_and(RpcConnectionScope::is_open){"retrying"}else{state.phase}
     }
-    pub(super) fn idle(&self,phase:&'static str){let mut state=lock(&self.state);state.phase=phase;state.activity=None;if let Some(agent)=state.agent.take(){agent.close();}}
+    pub(super) fn idle(&self,phase:&'static str){
+        let mut state=lock(&self.state);if state.stopped{return;}
+        state.phase=phase;state.activity=None;if let Some(agent)=state.agent.take(){agent.close();}
+    }
     pub(super) fn close(&self){let mut state=lock(&self.state);state.stopped=true;state.phase="stopped";state.activity=None;state.identity=None;if let Some(scope)=state.agent.take(){scope.close();}}
     pub(super) fn agent(self:&Arc<Self>)->Result<AliveAgent,&'static str>{
         if !self.live(){return Err("app_account_alive_scope_invalid");}
