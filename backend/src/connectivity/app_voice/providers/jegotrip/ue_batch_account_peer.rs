@@ -31,13 +31,16 @@ pub(super) async fn serve_dialogue(listener:TcpListener,tls:Arc<ServerConfig>,mu
         let mut p=CommonPeer::open(TcpListener::from_std(raw.try_clone().unwrap()).unwrap(),tls).await;let frame=p.next().await.unwrap();let login=decode_request(&frame[1..]).unwrap();assert_eq!(login.call_id,1);assert_eq!(login.method,b"loginSession.AccountEntry.Account");p.send(&[reply(login.call_id,&support::login_result())]).await;
         let mut last=1;let mut hosts=[None,None];let mut reads=0;let mut saved=BTreeMap::<i32,(Vec<u8>,Vec<u8>,Vec<u8>)>::new();
         loop{
-            if reads==2&&writes.as_ref().is_some_and(|w|w.expect_no_create_close()){
-                // Only the explicitly planned abort cases expect a physical
-                // close instead of the original unregister/logout completes.
-                while let Some(raw)=p.next_input_only().await{assert!(matches!(raw.as_slice(),[2]|[4]|[14]),"no complete mixed CREATE crossed the expired physical fence");}
-                writes.as_ref().unwrap().finish(true);break;
-            }
-            let frame=p.next().await.unwrap();assert_eq!(frame[0],0);let call=decode_request(&frame[1..]).unwrap();assert!(call.call_id>last);last=call.call_id;
+            // Keep the original sequence/metadata checks and service already
+            // admitted polls until EOF. Two READs alone do not mean the client
+            // has reached the deliberate physical interruption.
+            let Some(frame)=p.next().await else{
+                let w=writes.as_ref().expect("original fixture must reach logout");
+                assert!(w.expect_no_create_close());assert_eq!(reads,2);assert!(hosts[0].is_some()&&hosts[1].is_none());
+                assert!(steps.try_recv().is_err());w.finish(true);break;
+            };
+            if writes.as_ref().is_some_and(|w|w.expect_no_create_close())&&matches!(frame.as_slice(),[2]|[4]|[14]){continue;}
+            assert_eq!(frame[0],0);let call=decode_request(&frame[1..]).unwrap();assert!(call.call_id>last);last=call.call_id;
             if let Some(w)=&mut writes{
                 if matches!(call.method,b"createOrganize.GroupServer.Group"|b"getPropsPrefixs.GroupServer.Group"){
                     if w.respond(&mut p,&frame).await{w.finish(true);break;}
