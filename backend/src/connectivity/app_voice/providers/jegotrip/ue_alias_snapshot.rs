@@ -193,6 +193,9 @@ impl AliasWait {
         if kind.is_empty() || value.is_empty() { return None; }
         self.observed(owner, scope, |rows| rows.contains(kind, value))
     }
+    pub(in super::super) fn observed_any_pair(&self, owner:&AttemptOwner, scope:&RpcConnectionScope, pairs:&[super::super::user_entry_data::Aid<'_>])->Option<bool>{
+        self.observed(owner,scope,|rows|pairs.iter().any(|aid|rows.contains(aid.kind().bytes(),aid.value())))
+    }
     pub(in super::super) fn observed_count(&self, owner: &AttemptOwner, scope: &RpcConnectionScope) -> Option<usize> {
         self.observed(owner, scope, AliasRows::count)
     }

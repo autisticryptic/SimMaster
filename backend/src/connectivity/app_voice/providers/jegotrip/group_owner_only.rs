@@ -14,6 +14,8 @@ use zeroize::Zeroizing;
 pub struct GroupOwnerOnlyConfig { pub from_session: bool }
 impl fmt::Debug for GroupOwnerOnlyConfig { fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result { f.write_str("GroupOwnerOnlyConfig(<redacted>)") } }
 
+pub(super) fn group_login_uri_digest(uri:&[u8])->[u8;32]{digest(&[b"original-group-owner-uri-v1",uri])}
+
 pub(super) struct OwnerOnlySource {
     owner: AttemptOwner,
     scope: RpcConnectionScope,
@@ -31,13 +33,18 @@ impl OwnerOnlySource {
         if !reference.matches(owner,scope,router)||!book.permits_client_read(owner,scope){return Err(CodecError::InvalidField);}
         let first=RecipientUri::parse(uri)?.value();
         let budget=scope.reserve_native_rpc(reference.retained_bytes()+first.len()+owner.line_id().len()+std::mem::size_of::<Self>()+128)?;
-        Ok(Arc::new(Self{owner:owner.clone(),scope:scope.clone(),book,_reference:reference,uri_digest:digest(&[b"original-group-owner-uri-v1",uri]),first:Zeroizing::new(first.to_vec()),_budget:budget}))
+        Ok(Arc::new(Self{owner:owner.clone(),scope:scope.clone(),book,_reference:reference,uri_digest:group_login_uri_digest(uri),first:Zeroizing::new(first.to_vec()),_budget:budget}))
     }
     pub(super) fn current(&self,owner:&AttemptOwner,scope:&RpcConnectionScope)->bool {
         &self.owner==owner&&self.scope.matches(scope)&&self._budget.belongs_to(scope)&&self.book.permits_client_read(owner,scope)
     }
     pub(super) fn current_uri(&self,owner:&AttemptOwner,scope:&RpcConnectionScope,uri:Option<&[u8]>)->bool {
-        self.current(owner,scope)&&uri.is_some_and(|v|digest(&[b"original-group-owner-uri-v1",v])==self.uri_digest)
+        self.current(owner,scope)&&uri.is_some_and(|v|group_login_uri_digest(v)==self.uri_digest)
+    }
+    /// DATA from the derived URI only when the same native actor saw those
+    /// exact login bytes. This does not select the owner-only WRITE mode.
+    pub(super) fn first_for_mixed(&self,owner:&AttemptOwner,scope:&RpcConnectionScope,identity:&super::arc_session::RelationIdentity)->Option<&[u8]>{
+        (self.current(owner,scope)&&identity.matches(owner,scope)&&identity.matches_group_login_uri(&self.uri_digest)).then_some(self.first.as_slice())
     }
     pub(super) fn size(&self,uid:&[u8],properties:&[u8])->Result<usize,CodecError> {
         if !self.current(&self.owner,&self.scope)||!valid_uid(uid)||properties.first()!=Some(&0){return Err(CodecError::InvalidField);}

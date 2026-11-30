@@ -2,7 +2,8 @@
 //! reservation nor successful READs can create a RelationPermit or a GroupID.
 use super::*;
 use super::super::{
-    group_create::MixedGroupInput,native_rpc_budget::NativeRpcReservation,
+    arc_session::RelationIdentity,group_create::{MaterializedMembers,MixedGroupInput},group_owner_only::OwnerOnlySource,
+    native_rpc_budget::NativeRpcReservation,rpc_stream::CodecError,
     relation_journal::{IntentAdmission,RelationIntent,RelationMessage},
     runtime_backend::multi_error,ue_alias_action::{AliasAction,AliasObservation},
     ue_batch_query::BatchQuery,ue_batch_read::BatchObservation,user_entry_data::{AidKind,RecipientUri},
@@ -71,6 +72,36 @@ impl MixedGroupEvidence{
     }
 }
 
+/// A move-only local transformation of the same two live observations. The
+/// unbound RelationIntent and draft remain unchanged; no request ID exists.
+#[must_use]
+pub(in super::super) struct MaterializedMixedGroup{
+    evidence:MixedGroupEvidence,identity:Arc<RelationIdentity>,source:Arc<OwnerOnlySource>,members:MaterializedMembers,
+}
+impl fmt::Debug for MaterializedMixedGroup{fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.write_str("MaterializedMixedGroup(<redacted>)")}}
+impl MaterializedMixedGroup{
+    pub(in super::super) fn require_current(&self,manager:&AccountManager)->Result<(),&'static str>{
+        let checked=(||{
+            self.evidence.require_current(manager)?;
+            let p=&self.evidence.preparation;
+            let scope=p.alias.scope();
+            let draft=p.message.mixed_read_draft().ok_or(SCOPE)?;
+            if !self.members.matches_draft(draft,&scope)||self.source.first_for_mixed(p.alias.owner(),&scope,&self.identity).is_none(){return Err(SCOPE);}
+            Ok(())
+        })();
+        if checked.is_err(){self.evidence.preparation.retire();}
+        checked
+    }
+    #[cfg(test)]
+    pub(in super::super) fn fixture_inserted_owner(&self,manager:&AccountManager)->Option<bool>{
+        self.require_current(manager).ok()?;Some(self.members.fixture_inserted_owner())
+    }
+    #[cfg(test)]
+    pub(in super::super) fn fixture_member(&self,manager:&AccountManager,label:&[u8])->Option<super::super::group_directory_data::Relation<'_>>{
+        self.require_current(manager).ok()?;self.members.fixture_member(label)
+    }
+}
+
 impl AccountManager{
     /// Explicit preparation consent reserves the shared relation slot. Separate
     /// consent admits the two READs. Neither is consent to send a WRITE.
@@ -125,5 +156,22 @@ impl AccountManager{
         let evidence=MixedGroupEvidence{preparation:p,aliases,resolution};
         evidence.require_current(self)?;
         Ok(evidence)
+    }
+
+    pub(in super::super) async fn materialize_mixed_group(&self,evidence:MixedGroupEvidence)->Result<MaterializedMixedGroup,&'static str>{
+        evidence.require_current(self)?;
+        let p=&evidence.preparation;
+        let scope=p.alias.scope();
+        let realm=scope.realm_slot().current(p.alias.owner(),&scope,&p.alias.parent_gate()).filter(|r|p.alias.realm_is(r)).ok_or(SCOPE)?;
+        let (commands,source)=p.run.backend.capture_mixed_owner(&p.alias)?;
+        let identity=p.while_live(commands.original_relation_identity(p.alias.owner(),&scope)).await?.map_err(|_|SCOPE)?;
+        evidence.require_current(self)?;
+        let draft=p.message.mixed_read_draft().ok_or(SCOPE)?;
+        let rows=evidence.resolution.member_rows(&p.query).map_err(multi_error)?;
+        let members=draft.materialize_read_draft(&p.alias,&evidence.aliases,&rows,&realm,&identity,&source)
+            .map_err(|e|if e==CodecError::TooLarge{CAPACITY}else{INVALID})?;
+        let result=MaterializedMixedGroup{evidence,identity,source,members};
+        result.require_current(self)?;
+        Ok(result)
     }
 }

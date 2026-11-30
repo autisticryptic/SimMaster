@@ -44,6 +44,28 @@ impl NativeHostingBackend{
         }
         RelationMessage::capture_mixed_preparation(scope,input,policy)
     }
+    /// Local capture only; the command is used to sample the already
+    /// authenticated actor, not to send another network request.
+    pub(in super::super) fn capture_mixed_owner(&self,alias:&super::super::ue_alias_action::AliasAction)->Result<(RuntimeCommands,Arc<super::super::group_owner_only::OwnerOnlySource>),&'static str>{
+        const SCOPE:&str="app_account_group_mixed_scope_invalid";
+        let owner=alias.owner();let scope=alias.scope();
+        let attempt=self.original(owner).map_err(|_|SCOPE)?;
+        {
+            let state=lock(&attempt.state);
+            if !state.configured||state.retired||state.logout_started||state.unregister_started||!attempt.scope.matches(&scope){return Err(SCOPE);}
+        }
+        let realm=scope.realm_slot().current(owner,&scope,&alias.parent_gate()).filter(|r|alias.realm_is(r)).ok_or(SCOPE)?;
+        let reference=lock(&attempt.user_entry_uid_local).clone().map_err(|_|SCOPE)?.ok_or(SCOPE)?;
+        let common=self.profile.common.as_ref().ok_or(SCOPE)?;
+        let source={
+            let uri=lock(&attempt.session_uri);let uri=uri.as_ref().ok_or(SCOPE)?.as_bytes();
+            let parsed=super::super::user_entry_data::RecipientUri::parse(uri).map_err(|_|SCOPE)?;
+            if !parsed.authority().is_some_and(|r|realm.same_value(r)){return Err(SCOPE);}
+            super::super::group_owner_only::OwnerOnlySource::original(owner,&scope,&common.router,reference,attempt.user_entries.clone(),uri)
+                .map_err(|e|if e==super::super::rpc_stream::CodecError::TooLarge{"app_account_relation_capacity"}else{SCOPE})?
+        };
+        Ok((attempt.commands(owner,&scope).map_err(|_|SCOPE)?,source))
+    }
     pub(in super::super) async fn read_created_properties(&self,receipt:Arc<super::super::group_create_read::CommittedCreation>)->Result<super::super::group_create_read::PropertiesReadView,RuntimeError>{
         if !self.group_creation_enabled()||self.profile.group_creation.is_none_or(|p|!p.read_properties)||!receipt.current(){return Err(RuntimeError::Scope);}
         let scope=receipt.scope();let owner=receipt.owner();let attempt=self.original(owner).map_err(|_|RuntimeError::Scope)?;

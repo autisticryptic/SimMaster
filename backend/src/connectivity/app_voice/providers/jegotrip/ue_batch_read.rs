@@ -61,5 +61,24 @@ impl BatchObservation{
     pub(super) fn uid_for(&self,query:&Arc<BatchQuery>,index:usize)->Option<&[u8]>{
         self.count_for(query).ok()?;let uri=RecipientUri::parse(query.input(index)?).ok()?;self.map.uid_for(query.data(),uri.aid())
     }
+    pub(super) fn member_rows<'a>(&'a self,query:&'a Arc<BatchQuery>)->Result<BatchMemberRows<'a>,E>{
+        Ok(BatchMemberRows{observation:self,query,count:self.count_for(query)?})
+    }
     pub(super) fn matches(&self,owner:&AttemptOwner,scope:&RpcConnectionScope)->bool{self.read.query.matches(owner,scope)&&self.read.current()}
+}
+
+/// Bound, borrowed lookup for one local transformation. The original intent
+/// and SQL/actor conditions are checked again before a result can escape.
+pub(super) struct BatchMemberRows<'a>{observation:&'a BatchObservation,query:&'a Arc<BatchQuery>,count:usize}
+impl<'a> BatchMemberRows<'a>{
+    pub(super) fn len(&self)->usize{self.count}
+    pub(super) fn matches_alias(&self,alias:&super::ue_alias_action::AliasAction)->bool{
+        self.query.shares_alias_source(alias)&&self.observation.read.current()
+    }
+    pub(super) fn row(&self,index:usize)->Option<(&'a [u8],&'a [u8])>{
+        if index>=self.count||!self.observation.read.current(){return None;}
+        let label=self.query.input(index)?;
+        let pair=RecipientUri::parse(label).ok()?.aid();
+        Some((label,self.observation.map.uid_for(self.query.data(),pair)?))
+    }
 }
