@@ -3,7 +3,24 @@
 use super::*;
 use super::super::{account_runs::RunToken,group_directory_data::Relation,group_relation_updates::Removal,
     im_inbox::ImReceiptGate,relation_journal::{RelationMessage,PreparedRelation,RelationWait,RelationWriteView,RelationConfiguration,RelationIntent}};
+impl RuntimeProfile{
+    pub(in super::super) fn with_group_mixed_write(mut self,config:Option<super::super::group_create::GroupMixedWriteConfig>)->Result<Self,ProfileError>{
+        let Some(config)=config else{return Ok(self);};
+        if !config.write||self.group_mixed_write||self.group_creation.is_none()||!self.session_alias_read||self.common_bootstrap.is_none()||self.gateway_uri.is_some(){return Err(ProfileError::InvalidConfiguration);}
+        add_bytes(&mut self.byte_length,std::mem::size_of_val(&config))?;self.group_mixed_write=true;Ok(self)
+    }
+}
 impl NativeHostingBackend{
+    pub(in super::super) fn group_mixed_write_enabled(&self)->bool{
+        self.profile.group_mixed_write&&self.group_creation_enabled()&&self.session_alias_installed()
+    }
+    pub(in super::super) fn mixed_write_commands(&self,owner:&AttemptOwner,scope:&RpcConnectionScope)->Result<RuntimeCommands,&'static str>{
+        const SCOPE:&str="app_account_group_mixed_scope_invalid";
+        if !self.group_mixed_write_enabled(){return Err("app_account_group_mixed_write_not_installed");}
+        let attempt=self.original(owner).map_err(|_|SCOPE)?;
+        {let s=lock(&attempt.state);if !s.configured||s.retired||s.logout_started||s.unregister_started||!attempt.scope.matches(scope)||scope.session_revoked(){return Err(SCOPE);}}
+        attempt.commands(owner,scope).map_err(|_|SCOPE)
+    }
     pub(in super::super) fn relation_updates_enabled(&self)->bool{self.profile.relation_updates.is_some()&&self.im_messages_enabled()}
     pub(in super::super) fn group_creation_enabled(&self)->bool{self.profile.group_creation.is_some()&&self.im_messages_enabled()}
     pub(in super::super) fn group_creation_properties_enabled(&self)->bool{self.group_creation_enabled()&&self.profile.group_creation.is_some_and(|p|p.read_properties)}

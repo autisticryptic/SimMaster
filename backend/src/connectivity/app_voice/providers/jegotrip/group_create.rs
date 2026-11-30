@@ -13,7 +13,12 @@ mod mixed_input;
 pub(super) use mixed_input::MixedGroupInput;
 #[path="group_mixed_materialize.rs"]
 mod mixed_materialize;
-pub(super) use mixed_materialize::MaterializedMembers;
+pub(super) use mixed_materialize::{MaterializedMembers,MixedCreateWire};
+
+/// Independent installation of the internal mixed-member WRITE path.
+#[derive(Clone,Copy,Deserialize,Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupMixedWriteConfig{pub write:bool}
 #[derive(Clone,Copy,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeGroupCreateConfig{pub create:bool,#[serde(default)]pub read_properties:bool}

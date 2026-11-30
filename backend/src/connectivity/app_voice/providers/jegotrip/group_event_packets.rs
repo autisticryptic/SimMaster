@@ -46,6 +46,12 @@ impl GroupEventPackets{
         let preempt=super::ue_preempt::PreemptPackets::capture(scope,receipts)?;
         Ok(Some(Arc::new(Self{preempt:Some(preempt),original,entries:Vec::new(),org:Vec::new(),_budget:budget,_org_budget:None,buddy_check:None,management:None,created_read:None})))
     }
+    fn begin_mixed_wire(&self)->bool{
+        self.original.as_ref().is_none_or(|p|p.begin_mixed_wire())&&self.management.as_ref().is_none_or(|r|r.permit().begin_mixed_wire(r.id()))
+    }
+    #[cfg(test)]fn mixed_before_wire(&self)->Option<Arc<super::account_runtime::MixedWireTest>>{
+        self.management.as_ref().and_then(|r|r.permit().mixed_before_wire()).or_else(||self.original.as_ref().and_then(|p|p.mixed_before_wire()))
+    }
     pub(super) fn current(&self,now:Instant)->bool{self.preempt.as_ref().is_none_or(|p|p.current(now))&&self.original.as_ref().is_none_or(|p|p.current(now))&&self.created_read.as_ref().is_none_or(|r|r.active())&&self.management.as_ref().is_none_or(|r|r.permit().packet_current(r.id()))&&self.buddy_check.as_ref().is_none_or(|r|r.active())&&self.org.iter().all(|(t,p)|p.authorizes(t,now))&&self.entries.iter().all(|(ticket,proof)|{
         let im=ticket.notice().binding().im();ticket.matches(im.owner(),&im.scope())&&proof.as_ref().is_none_or(|p|p.authorizes(ticket,now))
     })}
@@ -59,8 +65,9 @@ pub(super) fn result(accepted:bool)->Result<RpcBytes,CodecError>{let mut w=Write
 pub(super) async fn poll_original_write<F,T>(original:F,event:Option<&Arc<GroupEventPackets>>)->Result<T,super::runtime_connector::ConnectError>
 where F:std::future::Future<Output=Result<T,super::runtime_connector::ConnectError>>{
     tokio::pin!(original);
+    #[cfg(test)] if let Some(t)=event.and_then(|e|e.mixed_before_wire()){t.pause().await;}
     std::future::poll_fn(|cx|{
-        if event.is_some_and(|e|!e.current(Instant::now())){return std::task::Poll::Ready(Err(super::runtime_connector::ConnectError::Scope));}
+        if event.is_some_and(|e|!e.current(Instant::now())||!e.begin_mixed_wire()){return std::task::Poll::Ready(Err(super::runtime_connector::ConnectError::Scope));}
         std::future::Future::poll(original.as_mut(),cx)
     }).await
 }

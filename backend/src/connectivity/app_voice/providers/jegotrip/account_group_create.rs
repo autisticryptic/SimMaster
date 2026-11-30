@@ -42,7 +42,10 @@ impl AccountManager{
  }
  pub(crate) async fn finish_group_create(&self,prepared:PreparedGroupCreate)->Result<GroupCreateView,&'static str>{
   let PreparedGroupCreate{write,read_properties}=prepared;let run=write.run.clone();let owner=write.owner.clone();let scope=write.scope.clone();
-  let mut result=self.finish_relation_update(write).await?;
+  let result=self.finish_relation_update(write).await?;
+  Ok(Self::committed_group_view(run,owner,scope,read_properties,result).await)
+ }
+ pub(in super::super) async fn committed_group_view(run:Arc<ManagedRun>,owner:AttemptOwner,scope:RpcConnectionScope,read_properties:bool,mut result:RelationWriteView)->GroupCreateView{
   // Membership/history replay cannot reproduce this brand. Only the current
   // exact committed create result may feed the original property request.
   let properties_read=if !read_properties{n::group_create_read::PropertiesReadView::no_result("not_requested")}else if let Some(receipt)=result.creation_receipt.take(){
@@ -54,7 +57,7 @@ impl AccountManager{
    });
    match tokio::time::timeout_at(deadline.into(),read).await{Ok(Ok(view))=>view,_=>n::group_create_read::PropertiesReadView::no_result("unverified")}
   }else{n::group_create_read::PropertiesReadView::no_result("not_attempted")};
-  Ok(GroupCreateView{write:result,properties_read})
+  GroupCreateView{write:result,properties_read}
  }
 }
 impl RelationHttpScratch{pub(crate) fn matches_create(&self,p:&PreparedGroupCreate)->bool{self.0.belongs_to(&p.write.scope)}}

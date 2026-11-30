@@ -1101,7 +1101,12 @@ impl<I> Actor<I> where I: AsyncRead + AsyncWrite + Unpin + Send + 'static {
         let user_interest=user_wait.as_ref().map(|work|work.permit.clone());
         if let Some(work)=&send_wait{if !work.permit.begin_write(packets.call_id){work.permit.cancel();self.backend.retire_im_send(packets.call_id);let _=command.completion.send(Err(RuntimeError::Cancelled));return Ok(());}im_gates.push(work.permit.gate());im_gates.push(work.permit.parent_gate());}
         let send_interest=send_wait.as_ref().map(|work|work.permit.clone());
-        if let Some(work)=&relation_wait{if !work.permit.begin_write(packets.call_id){work.permit.cancel();self.backend.retire_relation_update(packets.call_id);let _=command.completion.send(Err(RuntimeError::Cancelled));return Ok(());}im_gates.push(work.permit.gate());im_gates.push(work.permit.parent_gate());}
+        if let Some(work)=&relation_wait{
+            // Mixed starts only in the retained Router poll wrapper. Merely
+            // encoding a positive ID is not a possible physical write.
+            if !work.permit.mixed_physical_write()&&!work.permit.begin_write(packets.call_id){work.permit.cancel();self.backend.retire_relation_update(packets.call_id);let _=command.completion.send(Err(RuntimeError::Cancelled));return Ok(());}
+            im_gates.push(work.permit.gate());im_gates.push(work.permit.parent_gate());
+        }
         let relation_interest=relation_wait.as_ref().map(|work|work.permit.clone());
         let native_deadline=if let Some(work)=&relation_wait{Some(native_deadline.ok_or(RuntimeError::Timeout)?.min(work.permit.deadline()))}else if let Some(work)=&send_wait{Some(native_deadline.ok_or(RuntimeError::Timeout)?.min(work.permit.deadline()))}else if let Some(work)=&received_wait{Some(work.permit.effective_deadline(native_deadline.ok_or(RuntimeError::Timeout)?))}else if let Some(work)=&user_wait{Some(native_deadline.ok_or(RuntimeError::Timeout)?.min(work.permit.deadline()))}else{native_deadline};
         if is_logout { self.pending.retain(|id, _| self.backend.is_pending(*id)); }
@@ -1115,6 +1120,11 @@ impl<I> Actor<I> where I: AsyncRead + AsyncWrite + Unpin + Send + 'static {
         if let Some((_,work))=&client_wait{if let Some(test)=work.query.action().client_io_test(){if test.is_prefix(){self.common.as_mut().ok_or(RuntimeError::Closed)?.gate_client_read_test(test);}}}
         #[cfg(test)] if let Some(wait)=&alias_wait{self.alias_prefix_test(wait)?;}
         #[cfg(test)] if let Some(wait)=&multi_wait{self.multi_prefix_test(wait)?;}
+        #[cfg(test)]
+        if let Some(test)=relation_wait.as_ref().and_then(|w|w.permit.mixed_prefix()){
+            test.after_admission(packets.call_id,&self.scope).await;
+            self.common.as_mut().ok_or(RuntimeError::Closed)?.gate_client_read_test(test);
+        }
         let completion=if read_owned_frame{None}else{Some(&mut command.completion)};
         let mut sending = Box::pin(self.send_packets(&packets.packets,completion,native_deadline));
         let sent = if !invite_claims.is_empty() || !im_gates.is_empty() {

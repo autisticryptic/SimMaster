@@ -1,6 +1,7 @@
 //! Real original Common/TLS/Router + AccountManager and SQLite. Actions only;
 //! the peer permits alias and AID READs but never a CREATE or property read.
 #[path="mixed_group_materialize_tests.rs"]mod materialization;
+#[path="mixed_group_write_account_tests.rs"]mod write;
 use super::*;
 use n::{account_runtime::mixed_group::{MixedGroupEvidence,PreparedMixedGroup},
     group_create::{CreateInput,MixedGroupInput},group_directory_data::Relation};

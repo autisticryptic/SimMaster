@@ -4,6 +4,8 @@ use super::*;
 use n::{common_runtime::tests::CommonPeer,group_owner_only_test_support as support,rpc_envelope::{decode_request,encode_reply},rpc_stream::{Reader,Writer,RpcProperty}};
 use std::collections::BTreeMap;
 use tokio_rustls::rustls::ServerConfig;
+#[path="mixed_group_write_peer.rs"]mod mixed_write;
+pub(super) use mixed_write::{WriteDialogue,WriteFlow};
 #[derive(Clone,Copy)]pub(super) enum Mode{Good,Missing,Foreign,Ambiguous,Rejected,Malformed,RealmChange,Aliases,AliasEmpty,AliasRejected,CurrentAlice,OtherAliasKind,OwnerMap}
 impl Mode{fn alias(self)->bool{matches!(self,Self::Aliases|Self::AliasEmpty|Self::AliasRejected|Self::CurrentAlice|Self::OtherAliasKind)}}
 pub(super) struct Step{pub mode:Mode,pub seen:oneshot::Sender<()>,pub release:oneshot::Receiver<()>}
@@ -22,17 +24,29 @@ fn alias_result(mode:Mode)->Vec<u8>{
     if let Some((value,preemptible))=sample{w.bytes(b"username").unwrap();w.bytes(value).unwrap();w.boolean(preemptible).unwrap();}
     w.bytes(b"").unwrap();w.finish().expose_to_transport().to_vec()
 }
-pub(super) async fn serve(listener:TcpListener,tls:Arc<ServerConfig>,mut steps:mpsc::Receiver<Step>,has_reference:bool)->usize{
+pub(super) async fn serve_dialogue(listener:TcpListener,tls:Arc<ServerConfig>,mut steps:mpsc::Receiver<Step>,has_reference:bool,mut writes:Option<WriteDialogue>)->usize{
     let raw=listener.into_std().unwrap();let mut boot=CommonPeer::open(TcpListener::from_std(raw.try_clone().unwrap()).unwrap(),tls.clone()).await;
     let p=boot.next().await.unwrap();let call=decode_request(&p[1..]).unwrap();assert_eq!(call.method,b"getAppConfigs.AccountEntry.Account");boot.send(&[reply(call.call_id,&support::bootstrap(if has_reference{FACTORY}else{b""}))]).await;
     let sdk=async{
         let mut p=CommonPeer::open(TcpListener::from_std(raw.try_clone().unwrap()).unwrap(),tls).await;let frame=p.next().await.unwrap();let login=decode_request(&frame[1..]).unwrap();assert_eq!(login.call_id,1);assert_eq!(login.method,b"loginSession.AccountEntry.Account");p.send(&[reply(login.call_id,&support::login_result())]).await;
         let mut last=1;let mut hosts=[None,None];let mut reads=0;let mut saved=BTreeMap::<i32,(Vec<u8>,Vec<u8>,Vec<u8>)>::new();
         loop{
+            if reads==2&&writes.as_ref().is_some_and(|w|w.expect_no_create_close()){
+                // Only the explicitly planned abort cases expect a physical
+                // close instead of the original unregister/logout completes.
+                while let Some(raw)=p.next_input_only().await{assert!(matches!(raw.as_slice(),[2]|[4]|[14]),"no complete mixed CREATE crossed the expired physical fence");}
+                writes.as_ref().unwrap().finish(true);break;
+            }
             let frame=p.next().await.unwrap();assert_eq!(frame[0],0);let call=decode_request(&frame[1..]).unwrap();assert!(call.call_id>last);last=call.call_id;
+            if let Some(w)=&mut writes{
+                if matches!(call.method,b"createOrganize.GroupServer.Group"|b"getPropsPrefixs.GroupServer.Group"){
+                    if w.respond(&mut p,&frame).await{w.finish(true);break;}
+                    continue;
+                }
+            }
             assert_eq!(call.metadata.len(),2);assert_eq!(call.metadata.iter().find(|v|v.key==b"id").unwrap().value,b"DestEntry");assert_eq!(call.metadata.iter().find(|v|v.key==b"token").unwrap().value,b"fixture-auth");
             let mut r=Reader::versioned(call.arguments).unwrap();assert_eq!(r.bytes().unwrap(),support::UID);assert_eq!(r.bytes().unwrap(),b"fixture-original-selector");
-            if call.method==b"logoutSession.AccountEntry.Account"{r.finish().unwrap();assert!(hosts.iter().all(Option::is_some));assert!(steps.try_recv().is_err());p.send(&[reply(last,&[0,1,0,0,0,0])]).await;while let Some(raw)=p.next_input_only().await{assert!(matches!(raw.as_slice(),[2]|[4]|[14]));}break;}
+            if call.method==b"logoutSession.AccountEntry.Account"{r.finish().unwrap();assert!(hosts.iter().all(Option::is_some));assert!(steps.try_recv().is_err());if let Some(w)=&writes{w.finish(false);}p.send(&[reply(last,&[0,1,0,0,0,0])]).await;while let Some(raw)=p.next_input_only().await{assert!(matches!(raw.as_slice(),[2]|[4]|[14]));}break;}
             assert_eq!(call.method,b"swapCalls.AccountEntry.Account");let batch=n::rpc_batch::read_payload(&mut r).unwrap();r.finish().unwrap();assert!(batch.results.is_empty());let mut fields=vec![];let mut w=Writer::new();w.boolean(true).unwrap();for v in [9,1,1,batch.fields[0],batch.fields[1],batch.fields[2]]{w.u32(v).unwrap();}w.u32(0).unwrap();w.u32(batch.requests.len()as u32).unwrap();
             for(&seq,req)in &batch.requests{
                 let multi=req.method==b"aidToUid.UserEntry.User";let alias=req.method==b"getRelations.User.User";

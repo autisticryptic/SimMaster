@@ -61,6 +61,11 @@ impl BatchObservation{
     pub(super) fn uid_for(&self,query:&Arc<BatchQuery>,index:usize)->Option<&[u8]>{
         self.count_for(query).ok()?;let uri=RecipientUri::parse(query.input(index)?).ok()?;self.map.uid_for(query.data(),uri.aid())
     }
+    // SQL is checked by the bound WRITE journal, never while holding a
+    // snapshot/IO lock. This is only the original in-memory observation.
+    pub(super) fn current_for_write(&self,query:&Arc<BatchQuery>)->bool{
+        Arc::ptr_eq(query,self.read.query())&&query.current_target()&&self.read.current()
+    }
     pub(super) fn member_rows<'a>(&'a self,query:&'a Arc<BatchQuery>)->Result<BatchMemberRows<'a>,E>{
         Ok(BatchMemberRows{observation:self,query,count:self.count_for(query)?})
     }

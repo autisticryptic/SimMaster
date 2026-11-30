@@ -34,6 +34,8 @@ pub(super) use session_alias::AliasAccount;
 mod multi_aid;
 #[path="account_mixed_group.rs"]
 mod mixed_group;
+pub(super) use mixed_group::{MixedGroupWrite,MixedWriteApproval};
+#[cfg(test)] pub(super) use mixed_group::MixedWireTest;
 #[path="account_user_read_recipient.rs"]
 mod user_read_recipient;
 #[path="account_read_status.rs"]
