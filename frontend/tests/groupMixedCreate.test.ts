@@ -57,7 +57,7 @@ void test('mixed one-shot stores only an opaque marker and requires paired durab
   const h = await history(), s = storage();let reads=0,posts=0
   const p: MixedCreatePorts = { storage:s,current:()=>true,read:()=>Promise.resolve(++reads===1 ? empty : h),post:(submitted)=>{
     posts++;assert.deepEqual(submitted,body());const raw=s.getItem(relationStorageKey(line));assert.ok(raw)
-    for (const private of [nonce,'private-mixed-name','alice','realm.invalid']) assert.ok(!raw.includes(private))
+    for (const hidden of [nonce,'private-mixed-name','alice','realm.invalid']) assert.ok(!raw.includes(hidden))
     assert.equal(loadRelationMarker(s,line)?.management?.operation,'create_mixed')
     return Promise.resolve({ write:h.writes[0],properties_read:read })
   } }
