@@ -1,0 +1,3 @@
+208ed49a90a0f98710aba236d7e35b02f755975b3a281b3b476f19261b863bfd  ./frontend-dist.tar.gz
+83ad7bf88c01f2ccdacf363ee5f60b1c48ff0777ea1fe85b5891c361dff9ae67  ./simadmin-linux-amd64.tar.gz
+e29147275449de5a3b56bdf2c9fb15dd5fbaf159a6017efe0370e0610376bfbe  ./simadmin-linux-arm64.tar.gz
