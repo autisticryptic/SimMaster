@@ -82,10 +82,18 @@ class MixedWriteContract(unittest.TestCase):
         for k in ('at most one authorized CREATE','physical.as_slice()','independent READ only after successful durable CREATE result','r.bytes().unwrap(),GROUP'):self.assertIn(k,peer)
         self.assertIn('no third connection',src('ue_batch_account_peer.rs'))
 
-    def test_no_public_mixed_write_route_or_frontend(self):
+    def test_only_the_dedicated_authenticated_http_route_can_select_the_mixed_write_pipeline(self):
         for p in (ROOT/'backend/src/api').glob('app_voice*.rs'):
+            if p.name.endswith('_http_tests.rs'):
+                continue
             code=p.read_text(encoding='utf-8')
-            for k in ('approve_mixed_group(', 'submit_mixed_group(', '/groups/create/mixed'):
+            for k in ('approve_mixed_group(', 'submit_mixed_group('):
                 self.assertNotIn(k,code,p.name)
+            self.assertEqual(code.count('/groups/create/mixed'),int(p.name=='app_voice.rs'),p.name)
+            self.assertEqual(code.count('prepare_admin_mixed_group('),int(p.name=='app_voice_group_mixed.rs'),p.name)
+        mixed=(ROOT/'backend/src/api/app_voice_group_mixed.rs').read_text(encoding='utf-8')
+        self.assertIn('AdminSessionCheck::capture(&state.database,&parts.headers)',mixed)
+        self.assertIn('async fn create(WebSession(admin):WebSession',mixed)
+        self.assertIn('group_mixed::route()', (ROOT/'backend/src/api/app_voice.rs').read_text(encoding='utf-8'))
 
 if __name__=='__main__':unittest.main()

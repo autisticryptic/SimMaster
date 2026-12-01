@@ -49,17 +49,18 @@ impl NativeHostingBackend{
         if !s.configured||s.retired||s.logout_started||s.unregister_started||!attempt.scope.is_open()||attempt.scope.session_revoked(){return Err("app_account_relation_scope_invalid");}
         let message=RelationMessage::capture_creation(&attempt.scope,name,kind,owner,members,properties,nonce,read_properties,policy)?;Ok((attempt.owner.clone(),attempt.scope.clone(),message))
     }
-    pub(in super::super) fn capture_mixed_preparation(&self,owner:&AttemptOwner,scope:&RpcConnectionScope,input:super::super::group_create::MixedGroupInput<'_>)->Result<RelationMessage,&'static str>{
+    pub(in super::super) fn capture_mixed_preparation(&self,owner:&AttemptOwner,scope:&RpcConnectionScope,input:super::super::group_create::MixedGroupInput<'_>,admin_mixed:bool)->Result<RelationMessage,&'static str>{
         const SCOPE:&str="app_account_relation_scope_invalid";
         const ABSENT:&str="app_account_group_mixed_not_installed";
         if !self.group_creation_enabled()||!self.session_alias_installed(){return Err(ABSENT);}
+        if admin_mixed&&!self.group_mixed_write_enabled(){return Err("app_account_group_mixed_write_not_installed");}
         let policy=self.profile.group_creation.ok_or(ABSENT)?;
         let attempt=self.original(owner).map_err(|_|SCOPE)?;
         {
             let s=lock(&attempt.state);
             if !s.configured||s.retired||s.logout_started||s.unregister_started||!attempt.scope.matches(scope)||!scope.is_open()||scope.session_revoked(){return Err(SCOPE);}
         }
-        RelationMessage::capture_mixed_preparation(scope,input,policy)
+        RelationMessage::capture_mixed_preparation(scope,input,policy,admin_mixed)
     }
     /// Local capture only; the command is used to sample the already
     /// authenticated actor, not to send another network request.

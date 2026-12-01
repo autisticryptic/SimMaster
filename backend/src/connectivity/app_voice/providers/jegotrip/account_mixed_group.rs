@@ -8,18 +8,23 @@ use super::super::{
     runtime_backend::multi_error,ue_alias_action::{AliasAction,AliasObservation},
     ue_batch_query::BatchQuery,ue_batch_read::BatchObservation,user_entry_data::{AidKind,RecipientUri},
 };
+use crate::api::auth::AdminSessionCheck;
 use std::future::Future;
 
 #[path="account_mixed_write.rs"]
 mod write;
 pub(in super::super) use write::{MixedGroupWrite,MixedWriteApproval};
 #[cfg(test)] pub(in super::super) use write::MixedWireTest;
+#[path="account_mixed_http.rs"]
+mod admin_http;
+use admin_http::MixedHttpScratch;
 
 const SCOPE:&str="app_account_group_mixed_scope_invalid";
 const ABSENT:&str="app_account_group_mixed_not_installed";
 const TIMEOUT:&str="app_account_group_mixed_timeout";
 const INVALID:&str="app_account_group_mixed_invalid";
 const CAPACITY:&str="app_account_relation_capacity";
+const ADMIN_REQUIRED:&str="app_account_group_mixed_auth_required";
 
 pub(in super::super) struct PreparedMixedGroup{
     run:Arc<ManagedRun>,message:Arc<RelationMessage>,intent:Arc<RelationIntent>,alias:Arc<AliasAction>,
@@ -111,6 +116,10 @@ impl AccountManager{
     /// Explicit preparation consent reserves the shared relation slot. Separate
     /// consent admits the two READs. Neither is consent to send a WRITE.
     pub(in super::super) fn prepare_mixed_group(&self,line:&str,revision:u64,input:MixedGroupInput<'_>,prepare_consent:bool,read_consent:bool)->Result<PreparedMixedGroup,&'static str>{
+        self.prepare_mixed_group_with_admin(line,revision,input,prepare_consent,read_consent,None)
+    }
+    fn prepare_mixed_group_with_admin(&self,line:&str,revision:u64,input:MixedGroupInput<'_>,prepare_consent:bool,read_consent:bool,
+        admin:Option<(Arc<AdminSessionCheck>,&MixedHttpScratch)>)->Result<PreparedMixedGroup,&'static str>{
         let started=Instant::now();
         if !prepare_consent||!read_consent{return Err("app_account_group_mixed_consent_required");}
         self.check_revision(line,revision)?;
@@ -124,9 +133,15 @@ impl AccountManager{
         let alias=run.backend.reserve_account_alias(started,&account,run.im_gate.clone())?;
         let owner=alias.owner();
         let scope=alias.scope();
+        let admin=if let Some((proof,scratch))=admin {
+            if !proof.current(&run.database){return Err(ADMIN_REQUIRED);}
+            if !scratch.0.belongs_to(&scope){return Err(SCOPE);}
+            Some(proof)
+        }else{None};
+        let admin_mixed=admin.is_some();
         let realm=scope.realm_slot().current(owner,&scope,&run.im_gate).ok_or(SCOPE)?;
         if !alias.realm_is(&realm){return Err(SCOPE);}
-        let message=Arc::new(run.backend.capture_mixed_preparation(owner,&scope,input)?);
+        let message=Arc::new(run.backend.capture_mixed_preparation(owner,&scope,input,admin_mixed)?);
         let charge=scope.reserve_native_rpc(std::mem::size_of::<MixedGroupEvidence>()+256).map_err(|_|CAPACITY)?;
         let query={
             let _scratch=scope.reserve_native_rpc(input.members.len()*std::mem::size_of::<&[u8]>()+64).map_err(|_|CAPACITY)?;
@@ -141,8 +156,12 @@ impl AccountManager{
         if !query.shares_alias_source(&alias){return Err(SCOPE);}
         let deadline=alias.deadline().min(query.deadline());
         if Instant::now()>=deadline{return Err(TIMEOUT);}
-        let admission=RelationIntent::capture(run.database.clone(),run.run_token.clone(),owner.clone(),scope,message.clone(),configuration,run.im_gate.clone(),deadline)?;
-        let IntentAdmission::Fresh(intent)=admission else{return Err(SCOPE);};
+        let admission=if admin_mixed{
+            RelationIntent::capture_with_admin(run.database.clone(),run.run_token.clone(),owner.clone(),scope,message.clone(),configuration,run.im_gate.clone(),deadline,admin)?
+        }else{
+            RelationIntent::capture(run.database.clone(),run.run_token.clone(),owner.clone(),scope,message.clone(),configuration,run.im_gate.clone(),deadline)?
+        };
+        let IntentAdmission::Fresh(intent)=admission else{return Err(if admin_mixed{"app_account_relation_nonce_retired"}else{SCOPE});};
         let p=PreparedMixedGroup{run,message,intent,alias,query,deadline,_charge:charge};
         p.require_current(self)?;
         Ok(p)

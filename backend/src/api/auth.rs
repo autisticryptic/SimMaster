@@ -308,15 +308,36 @@ fn response_with_session<T: Serialize>(
 /// For sensitive operations which require an actual admin session even when
 /// ordinary console routes allow anonymous access. No raw cookie crosses the
 /// business await and the original session can be checked again after logout.
-pub(super) struct AdminSessionCheck(zeroize::Zeroizing<String>);
+pub(crate) struct AdminSessionCheck(zeroize::Zeroizing<String>, std::sync::Weak<Database>);
 impl AdminSessionCheck {
-    pub(super) fn capture(database: &Database, headers: &HeaderMap) -> Option<Self> {
+    pub(super) fn capture(database: &std::sync::Arc<Database>, headers: &HeaderMap) -> Option<Self> {
         let token = zeroize::Zeroizing::new(cookie_token(headers)?);
-        let check = Self(zeroize::Zeroizing::new(hash_session_token(&token)));
+        let check = Self(zeroize::Zeroizing::new(hash_session_token(&token)), std::sync::Arc::downgrade(database));
         check.current(database).then_some(check)
     }
-    pub(super) fn current(&self, database: &Database) -> bool {
-        database.auth_is_configured().unwrap_or(false) && database.auth_session_valid(&self.0).unwrap_or(false)
+    #[cfg(test)]
+    pub(crate) fn fixture(database: &std::sync::Arc<Database>) -> Self {
+        let token = generate_session_token().unwrap();
+        database.replace_admin_password_hash("isolated-synthetic-admin").unwrap();
+        database.insert_auth_session(&token.hash, 60).unwrap();
+        let mut headers=HeaderMap::new();
+        headers.insert(header::COOKIE, HeaderValue::from_str(&format!("{SESSION_COOKIE}={}",token.token)).unwrap());
+        Self::capture(database,&headers).unwrap()
+    }
+    pub(crate) fn belongs_to(&self, database: &Database) -> bool {
+        std::ptr::eq(self.1.as_ptr(), database)
+    }
+    pub(crate) fn current(&self, database: &Database) -> bool {
+        self.belongs_to(database) && database.auth_is_configured().unwrap_or(false) && database.auth_session_valid(&self.0).unwrap_or(false)
+    }
+    // Read-only check using the original, already-held SQLite transaction.
+    // Do not reacquire Database's mutex or refresh an expiring web session.
+    pub(crate) fn current_in(&self, c: &rusqlite::Connection) -> bool {
+        c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM auth_config WHERE key='admin_password_hash') AND EXISTS(SELECT 1 FROM auth_sessions WHERE session_hash=?1 AND expires_at>?2)",
+            rusqlite::params![self.0.as_str(), chrono::Utc::now().timestamp()],
+            |r| r.get::<_, bool>(0),
+        ).unwrap_or(false)
     }
 }
 

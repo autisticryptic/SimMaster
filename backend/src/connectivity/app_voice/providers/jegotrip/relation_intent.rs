@@ -1,12 +1,14 @@
 //! Durable before-await relation preparation exclusion, NOT a native WRITE grant.
 //! Preparing rows never stand in for UID/token/ImBinding, an RPC id or a reply.
 use super::*;
+use crate::api::auth::AdminSessionCheck;
+const ADMIN_REQUIRED:&str="app_account_group_mixed_auth_required";
 const PREPARING:u8=0;const BOUND:u8=1;const RETIRED:u8=2;
 pub(in super::super) enum IntentAdmission{Fresh(Arc<RelationIntent>),Replay(i64)}
 pub(in super::super) struct RelationIntent{
     database:Arc<Database>,run:Arc<RunToken>,owner:AttemptOwner,scope:RpcConnectionScope,
     message:Arc<RelationMessage>,configuration:Arc<RelationConfiguration>,parent:Arc<ImReceiptGate>,gate:Arc<ImReceiptGate>,
-    claim:Zeroizing<String>,body_hash:[u8;32],id:i64,deadline:Instant,phase:AtomicU8,transition:Mutex<Weak<RelationAction>>,
+    admin:Option<Arc<AdminSessionCheck>>,claim:Zeroizing<String>,body_hash:[u8;32],id:i64,deadline:Instant,phase:AtomicU8,transition:Mutex<Weak<RelationAction>>,
 }
 impl fmt::Debug for RelationIntent{fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.write_str("RelationIntent(<redacted>)")}}
 pub(in super::super) fn initialize_schema(c:&Connection)->Result<(),&'static str>{
@@ -27,10 +29,16 @@ pub(in super::super) fn delete_account(c:&Connection,line:&str)->Result<(),&'sta
 }
 impl RelationIntent{
     pub(in super::super) fn capture(database:Arc<Database>,run:Arc<RunToken>,owner:AttemptOwner,scope:RpcConnectionScope,message:Arc<RelationMessage>,configuration:Arc<RelationConfiguration>,parent:Arc<ImReceiptGate>,deadline:Instant)->Result<IntentAdmission,&'static str>{
+        Self::capture_with_admin(database,run,owner,scope,message,configuration,parent,deadline,None)
+    }
+    pub(in super::super) fn capture_with_admin(database:Arc<Database>,run:Arc<RunToken>,owner:AttemptOwner,scope:RpcConnectionScope,message:Arc<RelationMessage>,configuration:Arc<RelationConfiguration>,parent:Arc<ImReceiptGate>,deadline:Instant,admin:Option<Arc<AdminSessionCheck>>)->Result<IntentAdmission,&'static str>{
+        let mixed_admin=message.management_operation()==Some(super::super::group_management::GroupWriteOperation::CreateMixed);
+        if mixed_admin!=admin.is_some()||admin.as_ref().is_some_and(|a|!a.belongs_to(&database)){return Err(ADMIN_REQUIRED);}
         if owner.line_id()!=run.line_id()||!message.owner_source_current(&owner,&scope)||!message.budget.belongs_to(&scope)||!scope.is_open()||scope.session_revoked()||!parent.live()||Instant::now()>=deadline{return Err(SCOPE);}
         let body_hash=message.fingerprint();let claim=Zeroizing::new(super::super::account_runtime::local_nonce().map_err(|_|"app_account_relation_entropy_failed")?);
         let(id,replay)=database.with_conn(|c|{
             let tx=Transaction::new_unchecked(c,TransactionBehavior::Immediate).map_err(|_|STORAGE)?;
+            if admin.as_ref().is_some_and(|a|!a.current_in(&tx)){return Err(ADMIN_REQUIRED);}
             validate_original(&tx,&run,&scope,&parent,&configuration,deadline)?;management::validate_shared(&tx,run.line_id())?;
             let old:Option<(i64,Vec<u8>,i64,Option<i64>)>=tx.query_row("SELECT id,body_hash,state,write_id FROM app_voice_relation_intents WHERE line_id=?1 AND user_nonce=?2",params![run.line_id(),message.nonce.as_str()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(|_|STORAGE)?;
             if let Some((old_id,body,state,write))=old{
@@ -56,8 +64,11 @@ impl RelationIntent{
             let id=tx.last_insert_rowid();if let Some(input)=&message.creation{super::super::group_create_store::capture_input(&tx,run.line_id(),message.nonce.as_str(),input,id)?;}management::capture(&tx,run.line_id(),message.nonce.as_str(),message.management,Some(id),None)?;validate_original(&tx,&run,&scope,&parent,&configuration,deadline)?;if !message.owner_source_current(&owner,&scope){return Err(SCOPE);}tx.commit().map_err(|_|STORAGE)?;Ok((id,false))
         })?;
         if replay{return Ok(IntentAdmission::Replay(id));}
-        let intent=Arc::new(Self{database,run,owner,scope,message,configuration,parent,gate:ImReceiptGate::fresh(),claim,body_hash,id,deadline,phase:AtomicU8::new(PREPARING),transition:Mutex::new(Weak::new())});
+        let intent=Arc::new(Self{database,run,owner,scope,message,configuration,parent,gate:ImReceiptGate::fresh(),admin,claim,body_hash,id,deadline,phase:AtomicU8::new(PREPARING),transition:Mutex::new(Weak::new())});
         if !intent.live(){intent.cancel();return Err(SCOPE);}Ok(IntentAdmission::Fresh(intent))
+    }
+    pub(super) fn require_admin(&self,c:&Connection)->Result<(),&'static str>{
+        if self.admin.as_ref().is_some_and(|a|!a.current_in(c)){return Err(ADMIN_REQUIRED);}Ok(())
     }
     fn live(&self)->bool{self.message.owner_source_current(&self.owner,&self.scope)&&self.scope.is_open()&&!self.scope.session_revoked()&&self.parent.live()&&self.gate.live()&&Instant::now()<self.deadline}
     pub(super) fn fixed(&self,c:&Connection,state:i64,write:Option<i64>)->Result<(),&'static str>{
@@ -78,6 +89,7 @@ impl RelationIntent{
         if !current(){return Err(SCOPE);}
         self.database.with_conn(|c|{
             let tx=Transaction::new_unchecked(c,TransactionBehavior::Deferred).map_err(|_|STORAGE)?;
+            self.require_admin(&tx)?;
             validate_original(&tx,&self.run,&self.scope,&self.parent,&self.configuration,self.deadline)?;
             self.fixed(&tx,0,None)?;
             let unknown:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM app_voice_relation_writes WHERE line_id=?1 AND state=0)",[self.run.line_id()],|r|r.get(0)).map_err(|_|STORAGE)?;
@@ -108,7 +120,7 @@ impl RelationIntent{
         if !self.live(){action.cancel();return Err(SCOPE);}Ok(action)
     }
     pub(super) fn commit_binding(&self,c:&Connection,write:i64)->Result<(),&'static str>{
-        if !self.live()||self.phase.load(Ordering::SeqCst)!=PREPARING{return Err(SCOPE);}self.fixed(c,0,None)?;
+        if !self.live()||self.phase.load(Ordering::SeqCst)!=PREPARING{return Err(SCOPE);}self.require_admin(c)?;self.fixed(c,0,None)?;
         let count=c.execute("UPDATE app_voice_relation_intents SET state=1,write_id=?2,updated_at=?3 WHERE id=?1 AND state=0 AND write_id IS NULL",params![self.id,write,chrono::Utc::now().to_rfc3339()]).map_err(|_|STORAGE)?;
         if count!=1{return Err(SCOPE);}self.fixed(c,1,Some(write))
     }

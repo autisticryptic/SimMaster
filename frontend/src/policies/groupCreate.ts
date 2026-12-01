@@ -1,6 +1,6 @@
 import { parseChanges } from './relationWrite.ts'
 import { groupPropertyList } from './groupManagement.ts'
-import { relationHistoryRows, type RelationHistoryRow } from './relationHistory.ts'
+import { relationHistoryRows, type GroupCreationOperation, type RelationHistoryRow } from './relationHistory.ts'
 export interface GroupCreateBody { expected_revision: number; nonce: string; name: string; group_type: number; expected_owner_uid: string; members: { uid: string; relation_type: number; first: string; second: string; properties: { key: number[]; value: number[] }[] }[]; properties: { key: string; value: string | number }[]; consent: true; write_consent: true; properties_read_consent: boolean }
 export interface GroupCreateOutcome { write: RelationHistoryRow; read: { state: 'not_requested' | 'not_attempted' | 'unverified' | 'observed' | 'rejected'; accepted: boolean | null; properties: number | null } }
 function text(s: string, max: number): boolean { const enc = new TextEncoder(); return !s.includes('\0') && new TextDecoder('utf-8', { fatal: true }).decode(enc.encode(s)) === s && enc.encode(s).length <= max }
@@ -27,11 +27,12 @@ export function captureGroupCreateBody(value: unknown): GroupCreateBody | null {
   for (const raw of v.members) { if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null; const m = raw as Record<string, unknown>; const keys = ['uid', 'relation_type', 'first', 'second', 'properties']; if (Reflect.ownKeys(m).length !== keys.length || !keys.every((k) => Object.hasOwn(m, k))) return null; members.push({ label: m.uid, relation_type: m.relation_type, first: m.first, second: m.second, properties: m.properties }) }
   try { return groupCreateBody(v.expected_revision, v.nonce, v.name, v.group_type, v.expected_owner_uid, JSON.stringify(members), JSON.stringify(v.properties), v.consent === true, v.write_consent === true, v.properties_read_consent) } catch { return null }
 }
-export function groupCreateOutcome(value: unknown, operation: 'create' | 'create_owner_only' = 'create'): GroupCreateOutcome | null {
+export function groupCreateOutcome(value: unknown, operation: GroupCreationOperation = 'create'): GroupCreateOutcome | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null
   const v = value as Record<string, unknown>; const keys = Reflect.ownKeys(v)
   if (keys.length !== 2 || !keys.includes('write') || !keys.includes('properties_read')) return null
   const write = relationHistoryRows([v.write])?.[0]; if (!write || write.management?.operation !== operation) return null
+  if (operation === 'create_mixed' && write.state !== 'confirmed' && write.state !== 'rejected') return null
   if (!v.properties_read || typeof v.properties_read !== 'object' || Array.isArray(v.properties_read)) return null
   const r = v.properties_read as Record<string, unknown>; const rk = Reflect.ownKeys(r); if (rk.length !== 3 || !['state', 'accepted', 'properties'].every((k) => rk.includes(k))) return null
   const state = r.state; if (state !== 'not_requested' && state !== 'not_attempted' && state !== 'unverified' && state !== 'observed' && state !== 'rejected') return null

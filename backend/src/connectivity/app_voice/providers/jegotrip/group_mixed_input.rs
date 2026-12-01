@@ -4,12 +4,17 @@ use super::*;
 use super::super::user_entry_data::{AidKind, RecipientUri};
 
 #[derive(Clone,Copy)]
-pub(in super::super) struct MixedGroupInput<'a>{
+pub(crate) struct MixedGroupInput<'a>{
     pub name:&'a str,pub kind:u32,pub members:&'a [Relation<'a>],pub properties:&'a [PublicProperty<'a>],
     pub nonce:&'a str,pub read_properties:bool,
 }
+// Only parses a label; it cannot attest the current realm or grant any read.
+pub(crate) fn mixed_label_is_uid(label:&[u8])->Result<bool,CodecError>{Ok(RecipientUri::parse(label)?.kind()==AidKind::Uid)}
 impl CreateInput{
     pub(in super::super) fn capture_preparation(scope:&RpcConnectionScope,input:MixedGroupInput<'_>)->Result<Arc<Self>,CodecError>{
+        Self::capture_preparation_mode(scope,input,false)
+    }
+    pub(in super::super) fn capture_preparation_mode(scope:&RpcConnectionScope,input:MixedGroupInput<'_>,admin_mixed:bool)->Result<Arc<Self>,CodecError>{
         let MixedGroupInput{name,kind,members,properties,read_properties,..}=input;
         let props=properties_size(name,kind,properties)?;
         if members.is_empty()||members.len()>MAX_MAP_ENTRIES{return Err(CodecError::InvalidField);}
@@ -41,8 +46,9 @@ impl CreateInput{
         for m in ordered{w.bytes(m.label)?;w.u32(m.flags)?;w.bytes(m.first)?;w.bytes(m.second)?;w.properties(&m.properties)?;}
         let body=Zeroizing::new(w.finish().expose_to_transport().to_vec());
         let properties=encode_properties(name,kind,properties,props)?;
-        let fingerprint=digest(&[b"original-mixed-group-read-preparation-v1",&body,&properties,&[u8::from(read_properties)]]);
-        Ok(Arc::new(Self{owner_only:None,preparation_only:true,owner:Zeroizing::new(Vec::new()),members:body,
+        let domain:&[u8]=if admin_mixed {b"original-admin-mixed-group-preparation-v1"} else {b"original-mixed-group-read-preparation-v1"};
+        let fingerprint=digest(&[domain,&body,&properties,&[u8::from(read_properties)]]);
+        Ok(Arc::new(Self{owner_only:None,preparation_only:true,admin_mixed,owner:Zeroizing::new(Vec::new()),members:body,
             property_count:input.properties.len()+2,initial_members:members.len(),read_properties,properties,fingerprint,_budget:charge}))
     }
 }

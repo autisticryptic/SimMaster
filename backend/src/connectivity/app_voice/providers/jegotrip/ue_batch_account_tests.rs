@@ -1,6 +1,6 @@
 //! Real manager, SQLite and original bootstrap/destination Common IO, Actions only.
 use super::*;
-#[path="ue_batch_account_peer.rs"]mod peer;
+#[path="ue_batch_account_peer.rs"]pub(crate) mod peer;
 #[path="mixed_group_account_tests.rs"]mod mixed_group;
 use peer::{Mode,Step};
 const INPUTS:[&[u8];2]=[b"[username:alice@account-domain.invalid]",b"[phone:+12345@account-domain.invalid]"];

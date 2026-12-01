@@ -4,10 +4,12 @@ use n::group_owner_only_test_support::{UID,GROUP};
 use crate::platform::db::Database;
 
 #[derive(Clone,Copy,PartialEq,Eq)]
-pub(in super::super) enum WriteFlow{ConfirmedRead,ConfirmedOnly,Rejected,ReadRejected,Abort,LostReply}
-pub(in super::super) struct WriteDialogue{flow:WriteFlow,db:Arc<Database>,line:String,create:Option<i32>,read:Option<i32>}
+pub(crate) enum WriteFlow{ConfirmedRead,ConfirmedOnly,Rejected,ReadRejected,Abort,LostReply}
+pub(crate) struct ReplyGate{pub sent:oneshot::Sender<()>,pub release:oneshot::Receiver<()>}
+pub(crate) struct WriteDialogue{flow:WriteFlow,db:Arc<Database>,line:String,create:Option<i32>,read:Option<i32>,admin:bool,before_reply:Option<ReplyGate>}
 impl WriteDialogue{
-    pub(in super::super) fn new(flow:WriteFlow,db:Arc<Database>,line:String)->Self{Self{flow,db,line,create:None,read:None}}
+    pub(in super::super) fn new(flow:WriteFlow,db:Arc<Database>,line:String)->Self{Self{flow,db,line,create:None,read:None,admin:false,before_reply:None}}
+    pub(crate) fn new_admin(flow:WriteFlow,db:Arc<Database>,line:String,before_reply:Option<ReplyGate>)->Self{Self{admin:true,before_reply,..Self::new(flow,db,line)}}
     pub(super) fn expect_no_create_close(&self)->bool{self.flow==WriteFlow::Abort}
     pub(super) fn finish(&self,closed:bool){
         assert_eq!(closed,matches!(self.flow,WriteFlow::Abort|WriteFlow::LostReply));
@@ -34,7 +36,12 @@ impl WriteDialogue{
                 "SELECT w.state,w.request_id,d.initial_members,i.body_hash=d.body_hash,w.arguments_hash FROM app_voice_relation_writes w JOIN app_voice_relation_intents i ON i.write_id=w.id JOIN app_voice_group_creations d ON d.intent_id=i.id AND d.write_id=w.id WHERE w.line_id=?1 AND i.state=1 AND i.user_nonce=w.user_nonce AND d.group_id IS NULL AND d.reply_hash IS NULL",
                 [&self.line],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).map_err(|_|"mixed fixture database")).unwrap();
             assert_eq!((state,request,draft_count,same),(0,req.call_id,3,true));assert_eq!(stored.as_slice(),physical.as_slice());
+            if self.admin{
+                let marked:bool=self.db.with_conn(|c|c.query_row("SELECT EXISTS(SELECT 1 FROM app_voice_group_creations WHERE line_id=?1 AND admin_mixed_hash=body_hash AND write_id IS NOT NULL)",[&self.line],|r|r.get(0)).map_err(|_|"admin mixed fixture marker")).unwrap();
+                assert!(marked);
+            }
             if self.flow==WriteFlow::LostReply{return true;}
+            if let Some(gate)=self.before_reply.take(){gate.sent.send(()).unwrap();gate.release.await.unwrap();}
             let mut w=Writer::new();w.boolean(self.flow!=WriteFlow::Rejected).unwrap();w.bytes(GROUP).unwrap();w.u32(0).unwrap();
             w.bytes(b"private-result").unwrap();w.bytes(b"").unwrap();w.properties(&[]).unwrap();w.i64(-7).unwrap();w.i64(12).unwrap();w.bytes(b"").unwrap();
             peer.send(&[reply(req.call_id,w.finish().expose_to_transport())]).await;
