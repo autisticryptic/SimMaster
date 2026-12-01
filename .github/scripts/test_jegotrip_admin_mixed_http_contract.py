@@ -102,6 +102,7 @@ class AdminMixedContract(unittest.TestCase):
         self.assertIn('relationMarkerResolved(marker, after)',flow)
         method=api.split('async createMixedGroup',1)[1].split('async createOwnerOnlyGroup',1)[0]
         self.assertIn('/groups/create/mixed',method);self.assertIn('skipAuthRedirect: true',method)
+        self.assertTrue(method.rstrip().endswith('}'), 'API client class methods cannot end in a comma')
 
     def test_original_frontend_runners_cover_exact_mixed_own_history_and_reload(self):
         ui=R/'frontend';self.assertIn(' tests/groupMixedCreate.test.ts',text(ui/'package.json'));self.assertIn(".concat(['jegotrip-group-mixed.spec.ts'])",text(ui/'playwright.jegotrip.config.ts'))

@@ -1177,7 +1177,7 @@ class SimAdminCurrentAPI {
   }
   async createMixedGroup(lineId: string, body: import('../policies/groupMixedCreate').MixedGroupCreateBody) {
     return request<ApiResponse<unknown>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/groups/create/mixed`, { method: 'POST', body: JSON.stringify(body), cache: 'no-store', timeoutMs: 10000, skipAuthRedirect: true })
-  },
+  }
   async createOwnerOnlyGroup(lineId: string, body: import('../policies/groupOwnerOnly').OwnerOnlyBody) {
     return request<ApiResponse<unknown>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/groups/create/owner-only`, { method: 'POST', body: JSON.stringify(body), cache: 'no-store', timeoutMs: 10000, skipAuthRedirect: true })
   }
