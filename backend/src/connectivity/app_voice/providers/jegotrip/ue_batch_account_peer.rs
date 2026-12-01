@@ -5,10 +5,10 @@ use n::{common_runtime::tests::CommonPeer,group_owner_only_test_support as suppo
 use std::collections::BTreeMap;
 use tokio_rustls::rustls::ServerConfig;
 #[path="mixed_group_write_peer.rs"]mod mixed_write;
-pub(super) use mixed_write::{WriteDialogue,WriteFlow};
-#[derive(Clone,Copy)]pub(super) enum Mode{Good,Missing,Foreign,Ambiguous,Rejected,Malformed,RealmChange,Aliases,AliasEmpty,AliasRejected,CurrentAlice,OtherAliasKind,OwnerMap}
+pub(crate) use mixed_write::{ReplyGate,WriteDialogue,WriteFlow};
+#[derive(Clone,Copy)]pub(crate) enum Mode{Good,Missing,Foreign,Ambiguous,Rejected,Malformed,RealmChange,Aliases,AliasEmpty,AliasRejected,CurrentAlice,OtherAliasKind,OwnerMap}
 impl Mode{fn alias(self)->bool{matches!(self,Self::Aliases|Self::AliasEmpty|Self::AliasRejected|Self::CurrentAlice|Self::OtherAliasKind)}}
-pub(super) struct Step{pub mode:Mode,pub seen:oneshot::Sender<()>,pub release:oneshot::Receiver<()>}
+pub(crate) struct Step{pub mode:Mode,pub seen:oneshot::Sender<()>,pub release:oneshot::Receiver<()>}
 pub(super) const FACTORY:&[u8]=b" original/UserEntry ";
 fn reply(id:i32,body:&[u8])->Vec<u8>{let mut p=vec![1];p.extend_from_slice(encode_reply(id,0,body).unwrap().expose_to_transport());p}
 fn result(mode:Mode)->Vec<u8>{
@@ -24,7 +24,7 @@ fn alias_result(mode:Mode)->Vec<u8>{
     if let Some((value,preemptible))=sample{w.bytes(b"username").unwrap();w.bytes(value).unwrap();w.boolean(preemptible).unwrap();}
     w.bytes(b"").unwrap();w.finish().expose_to_transport().to_vec()
 }
-pub(super) async fn serve_dialogue(listener:TcpListener,tls:Arc<ServerConfig>,mut steps:mpsc::Receiver<Step>,has_reference:bool,mut writes:Option<WriteDialogue>)->usize{
+pub(crate) async fn serve_dialogue(listener:TcpListener,tls:Arc<ServerConfig>,mut steps:mpsc::Receiver<Step>,has_reference:bool,mut writes:Option<WriteDialogue>)->usize{
     let raw=listener.into_std().unwrap();let mut boot=CommonPeer::open(TcpListener::from_std(raw.try_clone().unwrap()).unwrap(),tls.clone()).await;
     let p=boot.next().await.unwrap();let call=decode_request(&p[1..]).unwrap();assert_eq!(call.method,b"getAppConfigs.AccountEntry.Account");boot.send(&[reply(call.call_id,&support::bootstrap(if has_reference{FACTORY}else{b""}))]).await;
     let sdk=async{

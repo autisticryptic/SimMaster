@@ -115,6 +115,29 @@ async fn mixed_write_cancellation_after_one_actual_transport_byte_preserves_unkn
     assert!(prefix.dropped.load(Ordering::SeqCst));assert_eq!(prefix.accepted.load(Ordering::SeqCst),1);
 }).await;}
 #[tokio::test]
+async fn admin_mixed_revocation_at_router_boundary_does_not_emit_create(){Box::pin(async{
+    let m=Multi::open_mixed(true,Some(WriteFlow::Abort)).await;
+    let admin=Arc::new(crate::api::auth::AdminSessionCheck::fixture(&m.f.temp.database));
+    let entries=members(b"[uid:33_7]");
+    let scratch=m.f.manager.reserve_admin_mixed_scratch(&m.f.line,1,256,&admin).unwrap();
+    let request=m.f.manager.prepare_admin_mixed_group(&m.f.line,1,input(&entries,NONCE,"team"),true,true,true,admin.clone(),&scratch).unwrap();drop(scratch);
+    let (alias_ready,alias_go)=m.plan(Mode::AliasEmpty).await;
+    let (batch_ready,batch_go)=m.plan(Mode::Good).await;
+    let mut preparing=Box::pin(m.f.manager.approve_admin_mixed_for_test(request));
+    tokio::select!{r=&mut preparing=>panic!("before original alias {r:?}"),v=bounded(alias_ready)=>v.unwrap()};alias_go.send(()).unwrap();
+    tokio::select!{r=&mut preparing=>panic!("before original batch {r:?}"),v=bounded(batch_ready)=>v.unwrap()};batch_go.send(()).unwrap();
+    let mut approved=bounded(preparing).await.unwrap();pause_for_physical_fault(&m).await;
+    let gate=approved.hold_before_wire();let mut work=Box::pin(m.f.manager.submit_mixed_group(approved));
+    tokio::select!{r=&mut work=>panic!("before retained Router poll {r:?}"),_=bounded(gate.entered())=>{}}
+    let j=journal(&m);assert_eq!(j.0,0);assert!(j.1.unwrap()>0&&j.2&&!j.3,"armed before the real poll");
+    assert!(admin.current(&m.f.temp.database));
+    m.f.temp.database.replace_admin_password_hash("rotated-before-wire").unwrap();assert!(!admin.current(&m.f.temp.database));
+    gate.release();assert!(bounded(work).await.is_err());bounded(m.f.scope.closed()).await;
+    assert_eq!(journal(&m),(3,j.1,true,false));
+    let stored=m.f.manager.relation_write_history(&m.f.line,128).unwrap();assert_eq!(stored[0].management.as_ref().unwrap().operation,"create_mixed");
+    drop(stored);join_faulted(m,(3,j.1,true,false)).await;
+}).await;}
+#[tokio::test]
 async fn mixed_write_complete_request_with_lost_reply_stays_unknown_and_never_runs_after_read(){Box::pin(async{
     let m=Multi::open_mixed(true,Some(WriteFlow::LostReply)).await;let draft=material(&m).await;
     let approved=m.f.manager.approve_mixed_group(draft,true,true).unwrap();assert!(bounded(m.f.manager.submit_mixed_group(approved)).await.is_err());

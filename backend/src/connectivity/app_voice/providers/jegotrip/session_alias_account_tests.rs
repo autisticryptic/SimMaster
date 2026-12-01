@@ -6,7 +6,7 @@ mod realm_basis;
 #[path="ue_realm_context_account_tests.rs"]
 mod realm_context;
 #[path="ue_batch_account_tests.rs"]
-mod multi_aid;
+pub(crate) mod multi_aid;
 use super::*;
 use crate::connectivity::app_voice::providers::jegotrip as n;
 use n::{account_runtime::session_alias::PreparedSessionAliasRead, session_alias_account_peer as local_peer,

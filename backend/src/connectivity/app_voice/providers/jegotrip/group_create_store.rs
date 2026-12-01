@@ -22,13 +22,32 @@ pub(super) fn enable_owner_only(c:&Connection)->Result<(),&'static str>{
  ALTER TABLE app_voice_group_creations ADD COLUMN owner_only_hash BLOB CHECK((owner_only=0 AND owner_only_hash IS NULL) OR (owner_only=1 AND typeof(owner_only_hash)='blob' AND owner_only_hash=body_hash));").map_err(|_|STORAGE)?;}
  c.execute_batch("CREATE TRIGGER IF NOT EXISTS app_voice_owner_mode_immutable BEFORE UPDATE OF owner_only,owner_only_hash ON app_voice_group_creations WHEN NEW.owner_only IS NOT OLD.owner_only OR NEW.owner_only_hash IS NOT OLD.owner_only_hash BEGIN SELECT RAISE(ABORT,'immutable group creation mode'); END;").map_err(|_|STORAGE)
 }
-fn operation(c:&Connection,line:&str,nonce:&str)->Result<GroupWriteOperation,&'static str>{
+pub(super) fn admin_mixed_installed(c:&Connection)->Result<bool,&'static str>{
+ c.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('app_voice_group_creations') WHERE name='admin_mixed_hash')",[],|r|r.get(0)).map_err(|_|STORAGE)
+}
+/// Install only on an explicit config create/replace; old rows stay Create.
+pub(super) fn enable_admin_mixed(c:&Connection)->Result<(),&'static str>{
+ if !installed(c)?{return Err(STORAGE);}
+ if !admin_mixed_installed(c)?{c.execute_batch("ALTER TABLE app_voice_group_creations ADD COLUMN admin_mixed_hash BLOB CHECK(admin_mixed_hash IS NULL OR (typeof(admin_mixed_hash)='blob' AND length(admin_mixed_hash)=32 AND admin_mixed_hash=body_hash));").map_err(|_|STORAGE)?;}
+ c.execute_batch("CREATE TRIGGER IF NOT EXISTS app_voice_admin_mixed_mode_immutable BEFORE UPDATE OF admin_mixed_hash ON app_voice_group_creations WHEN NEW.admin_mixed_hash IS NOT OLD.admin_mixed_hash BEGIN SELECT RAISE(ABORT,'immutable admin mixed group mode'); END;").map_err(|_|STORAGE)
+}
+fn legacy_operation(c:&Connection,line:&str,nonce:&str)->Result<GroupWriteOperation,&'static str>{
  if !mode_schema(c)?{return Ok(GroupWriteOperation::Create);}let tag:i64=c.query_row("SELECT CASE WHEN owner_only=0 AND owner_only_hash IS NULL THEN 0 WHEN owner_only=1 AND initial_members=1 AND typeof(owner_only_hash)='blob' AND owner_only_hash=body_hash THEN 1 ELSE -1 END FROM app_voice_group_creations WHERE line_id=?1 AND user_nonce=?2",params![line,nonce],|r|r.get(0)).map_err(|_|STORAGE)?;
  match tag{0=>Ok(GroupWriteOperation::Create),1=>Ok(GroupWriteOperation::CreateOwnerOnly),_=>Err(STORAGE)}
 }
+fn operation(c:&Connection,line:&str,nonce:&str)->Result<GroupWriteOperation,&'static str>{
+ let legacy=legacy_operation(c,line,nonce)?;
+ if !admin_mixed_installed(c)?{return Ok(legacy);}
+ let tag:i64=c.query_row("SELECT CASE WHEN admin_mixed_hash IS NULL THEN 0 WHEN typeof(admin_mixed_hash)='blob' AND length(admin_mixed_hash)=32 AND admin_mixed_hash=body_hash THEN 1 ELSE -1 END FROM app_voice_group_creations WHERE line_id=?1 AND user_nonce=?2",params![line,nonce],|r|r.get(0)).map_err(|_|STORAGE)?;
+ match tag{0=>Ok(legacy),1 if legacy==GroupWriteOperation::Create=>Ok(GroupWriteOperation::CreateMixed),_=>Err(STORAGE)}
+}
 pub(super) fn capture_input(c:&Connection,line:&str,nonce:&str,input:&CreateInput,intent:i64)->Result<(),&'static str>{
  if !installed(c)?{return Err("app_account_group_create_not_installed");}
- let sql=if input.owner_only.is_none(){"INSERT INTO app_voice_group_creations(line_id,user_nonce,intent_id,properties,initial_members,read_properties,body_hash) VALUES(?1,?2,?3,?4,?5,?6,?7)"}else{
+ let ordinary="INSERT INTO app_voice_group_creations(line_id,user_nonce,intent_id,properties,initial_members,read_properties,body_hash) VALUES(?1,?2,?3,?4,?5,?6,?7)";
+ let sql=if input.operation()==GroupWriteOperation::CreateMixed{
+  if !admin_mixed_installed(c)?{return Err("app_account_group_mixed_write_not_installed");}
+  "INSERT INTO app_voice_group_creations(line_id,user_nonce,intent_id,properties,initial_members,read_properties,body_hash,admin_mixed_hash) VALUES(?1,?2,?3,?4,?5,?6,?7,?7)"
+ }else if input.owner_only.is_none(){ordinary}else{
   if !mode_schema(c)?{return Err("app_account_group_owner_only_not_installed");}
   "INSERT INTO app_voice_group_creations(line_id,user_nonce,intent_id,properties,initial_members,read_properties,body_hash,owner_only,owner_only_hash) VALUES(?1,?2,?3,?4,?5,?6,?7,1,?7)"
  };
@@ -49,7 +68,13 @@ pub(super) fn validate_shared(c:&Connection,line:&str)->Result<(),&'static str>{
  let bad:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM app_voice_group_creations d WHERE d.line_id=?1 AND (NOT EXISTS(SELECT 1 FROM app_voice_relation_intents i WHERE i.id=d.intent_id AND i.body_hash=d.body_hash AND i.line_id=d.line_id AND i.user_nonce=d.user_nonce AND i.target_kind='group' AND i.additions+i.updates+i.removals=0 AND ((i.state IN(0,2) AND i.write_id IS NULL AND d.write_id IS NULL) OR(i.state=1 AND i.write_id=d.write_id))) OR(d.write_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM app_voice_relation_writes w WHERE w.id=d.write_id AND w.line_id=d.line_id AND w.user_nonce=d.user_nonce AND w.target_kind='group' AND w.additions+w.updates+w.removals=0)))) OR EXISTS(SELECT 1 FROM app_voice_relation_intents i WHERE i.line_id=?1 AND i.additions+i.updates+i.removals=0 AND NOT EXISTS(SELECT 1 FROM app_voice_group_creations d WHERE d.line_id=i.line_id AND d.user_nonce=i.user_nonce AND d.intent_id=i.id) AND NOT EXISTS(SELECT 1 FROM app_voice_group_write_operations d WHERE d.line_id=i.line_id AND d.user_nonce=i.user_nonce AND d.intent_id=i.id)) OR EXISTS(SELECT 1 FROM app_voice_relation_writes w WHERE w.line_id=?1 AND w.additions+w.updates+w.removals=0 AND NOT EXISTS(SELECT 1 FROM app_voice_group_creations d WHERE d.line_id=w.line_id AND d.user_nonce=w.user_nonce AND d.write_id=w.id) AND NOT EXISTS(SELECT 1 FROM app_voice_group_write_operations d WHERE d.line_id=w.line_id AND d.user_nonce=w.user_nonce AND d.write_id=w.id)) OR EXISTS(SELECT 1 FROM app_voice_group_creations a JOIN app_voice_group_write_operations b ON a.line_id=b.line_id AND a.user_nonce=b.user_nonce WHERE a.line_id=?1)",[line],|r|r.get(0)).map_err(|_|STORAGE)?;
  let old_bad:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM app_voice_group_write_operations d WHERE d.line_id=?1 AND (d.intent_id IS NULL OR NOT EXISTS(SELECT 1 FROM app_voice_relation_intents i WHERE i.id=d.intent_id AND i.line_id=d.line_id AND i.user_nonce=d.user_nonce AND i.target_kind='group' AND i.additions+i.updates+i.removals=0 AND ((i.state IN(0,2) AND i.write_id IS NULL AND d.write_id IS NULL) OR(i.state=1 AND i.write_id=d.write_id))) OR(d.write_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM app_voice_relation_writes w WHERE w.id=d.write_id AND w.line_id=d.line_id AND w.user_nonce=d.user_nonce AND w.target_kind='group' AND w.additions+w.updates+w.removals=0))))",[line],|r|r.get(0)).map_err(|_|STORAGE)?;
  if bad||old_bad{return Err(STORAGE);}
- if mode_schema(c)?{let corrupt:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM app_voice_group_creations WHERE line_id=?1 AND NOT ((owner_only=0 AND owner_only_hash IS NULL) OR (owner_only=1 AND initial_members=1 AND typeof(owner_only_hash)='blob' AND owner_only_hash=body_hash)))",[line],|r|r.get(0)).map_err(|_|STORAGE)?;if corrupt{return Err(STORAGE);}}Ok(())
+ if mode_schema(c)?{let corrupt:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM app_voice_group_creations WHERE line_id=?1 AND NOT ((owner_only=0 AND owner_only_hash IS NULL) OR (owner_only=1 AND initial_members=1 AND typeof(owner_only_hash)='blob' AND owner_only_hash=body_hash)))",[line],|r|r.get(0)).map_err(|_|STORAGE)?;if corrupt{return Err(STORAGE);}}
+ if admin_mixed_installed(c)?{
+  let corrupt:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM app_voice_group_creations WHERE line_id=?1 AND admin_mixed_hash IS NOT NULL AND (typeof(admin_mixed_hash)<>'blob' OR length(admin_mixed_hash)<>32 OR admin_mixed_hash<>body_hash))",[line],|r|r.get(0)).map_err(|_|STORAGE)?;
+  if corrupt{return Err(STORAGE);}
+  if mode_schema(c)?{let overlap:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM app_voice_group_creations WHERE line_id=?1 AND admin_mixed_hash IS NOT NULL AND owner_only<>0)",[line],|r|r.get(0)).map_err(|_|STORAGE)?;if overlap{return Err(STORAGE);}}
+ }
+ Ok(())
 }
 pub(super) fn commit_result(c:&Connection,line:&str,nonce:&str,write:i64,result:&CreatedReply)->Result<(),&'static str>{
  let group=if result.accepted{Some(result.group.as_slice())}else{None};let n=c.execute("UPDATE app_voice_group_creations SET group_id=?4,reply_hash=?5,relation_type=?6,relation_properties=?7 WHERE line_id=?1 AND user_nonce=?2 AND write_id=?3 AND reply_hash IS NULL AND EXISTS(SELECT 1 FROM app_voice_relation_writes w WHERE w.id=?3 AND w.line_id=?1 AND w.user_nonce=?2 AND w.state=?8)",params![line,nonce,write,group,result.fingerprint.as_slice(),i64::from(result.relation_type),result.relation_properties as i64,if result.accepted{1}else{2}]).map_err(|_|STORAGE)?;if n!=1{return Err(STORAGE);}Ok(())

@@ -1,11 +1,15 @@
 // Persisted relation outcomes are DATA, never current SDK/WRITE permission.
 export type RelationState = 'uncertain' | 'confirmed' | 'rejected' | 'not_sent'
-export interface GroupManagementSummary { operation: 'set_properties' | 'disband' | 'create' | 'create_owner_only'; properties: number }
+export type GroupCreationOperation = 'create' | 'create_owner_only' | 'create_mixed'
+export interface GroupManagementSummary { operation: 'set_properties' | 'disband' | GroupCreationOperation; properties: number }
 export function managementSummary(value: unknown): GroupManagementSummary | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null
   const keys = Reflect.ownKeys(value); const v = value as Record<string, unknown>
-  if (keys.length !== 2 || !keys.includes('operation') || !keys.includes('properties') || v.operation !== 'set_properties' && v.operation !== 'disband' && v.operation !== 'create' && v.operation !== 'create_owner_only' || typeof v.properties !== 'number' || !Number.isSafeInteger(v.properties) || v.properties < 0 || v.properties > 128 || (v.operation === 'set_properties' ? v.properties === 0 : v.operation === 'create' || v.operation === 'create_owner_only' ? v.properties < 2 : v.properties !== 0)) return null
-  return { operation: v.operation, properties: v.properties }
+  const operation = v.operation
+  if (operation !== 'set_properties' && operation !== 'disband' && operation !== 'create' && operation !== 'create_owner_only' && operation !== 'create_mixed') return null
+  const creation = operation === 'create' || operation === 'create_owner_only' || operation === 'create_mixed'
+  if (keys.length !== 2 || !keys.includes('operation') || !keys.includes('properties') || typeof v.properties !== 'number' || !Number.isSafeInteger(v.properties) || v.properties < 0 || v.properties > 128 || (operation === 'set_properties' ? v.properties === 0 : creation ? v.properties < 2 : v.properties !== 0)) return null
+  return { operation, properties: v.properties }
 }
 export interface RelationHistoryRow { management?: GroupManagementSummary; id: number; nonceTag: string; targetKind: 'buddy' | 'group'; state: RelationState; additions: number; updates: number; removals: number; baseTime: string | null; updateTime: string | null }
 const fields = ['id', 'nonce_tag', 'target_kind', 'state', 'additions', 'updates', 'removals', 'base_time', 'update_time', 'updated_at', 'management']

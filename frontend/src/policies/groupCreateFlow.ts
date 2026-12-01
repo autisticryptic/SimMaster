@@ -1,11 +1,14 @@
 import { captureGroupCreateBody, groupCreateOutcome, type GroupCreateBody, type GroupCreateOutcome } from './groupCreate.ts'
 import { captureOwnerOnlyBody, type OwnerOnlyBody } from './groupOwnerOnly.ts'
+import { captureMixedGroupCreateBody, type MixedGroupCreateBody } from './groupMixedCreate.ts'
+import type { GroupCreationOperation } from './relationHistory.ts'
 import { relationNonceTags, relationSnapshot, relationSnapshotClear, relationMarkerResolved, type RelationLocalMarker } from './relationWrite.ts'
 import { loadRelationMarker, storeRelationMarker, clearMatchedRelationMarker, type RelationMarkerStore } from './relationWriteStorage.ts'
 import type { RelationAttemptResult } from './relationWriteFlow.ts'
 interface Ports<T> { storage: RelationMarkerStore; current(): boolean; read(): Promise<{ intents: unknown; writes: unknown }>; post(body: T): Promise<unknown> }
 export type CreatePorts = Ports<GroupCreateBody>
 export type OwnerOnlyPorts = Ports<OwnerOnlyBody>
+export type MixedCreatePorts = Ports<MixedGroupCreateBody>
 export type CreateAttemptResult = RelationAttemptResult & { create?: GroupCreateOutcome }
 // Shared original lock/key and durable server journal across all relation
 // operations. A property observation never proves a create WRITE terminal.
@@ -15,7 +18,10 @@ export function submitGroupCreateOnce(ports: CreatePorts, line: string, input: u
 export function submitOwnerOnlyOnce(ports: OwnerOnlyPorts, line: string, input: unknown): Promise<CreateAttemptResult> {
   return submitCaptured(ports, line, captureOwnerOnlyBody(input), 'create_owner_only')
 }
-async function submitCaptured<T extends OwnerOnlyBody | GroupCreateBody>(ports: Ports<T>, line: string, body: T | null, operation: 'create' | 'create_owner_only'): Promise<CreateAttemptResult> {
+export function submitMixedGroupOnce(ports: MixedCreatePorts, line: string, input: unknown): Promise<CreateAttemptResult> {
+  return submitCaptured(ports, line, captureMixedGroupCreateBody(input), 'create_mixed')
+}
+async function submitCaptured<T extends OwnerOnlyBody | GroupCreateBody | MixedGroupCreateBody>(ports: Ports<T>, line: string, body: T | null, operation: GroupCreationOperation): Promise<CreateAttemptResult> {
   if (!body) return { status: 'blocked' }
   if (!ports.current()) return { status: 'stale' }
   if (loadRelationMarker(ports.storage, line) !== null) return { status: 'blocked' }

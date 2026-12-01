@@ -416,6 +416,7 @@ export interface AppAccountView {
   group_creation_supported?: boolean
   group_creation_properties_supported?: boolean
   group_owner_only_supported?: boolean
+  group_mixed_write_supported?: boolean
   relation_events_supported?: boolean
   relation_roster_supported?: boolean
   buddy_relation_check_supported?: boolean
@@ -1174,6 +1175,9 @@ class SimAdminCurrentAPI {
   async getAppRelationIntents(lineId: string) {
     return request<ApiResponse<unknown>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/relation-intents?limit=128`, { cache: 'no-store', timeoutMs: 10000 })
   }
+  async createMixedGroup(lineId: string, body: import('../policies/groupMixedCreate').MixedGroupCreateBody) {
+    return request<ApiResponse<unknown>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/groups/create/mixed`, { method: 'POST', body: JSON.stringify(body), cache: 'no-store', timeoutMs: 10000, skipAuthRedirect: true })
+  },
   async createOwnerOnlyGroup(lineId: string, body: import('../policies/groupOwnerOnly').OwnerOnlyBody) {
     return request<ApiResponse<unknown>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/groups/create/owner-only`, { method: 'POST', body: JSON.stringify(body), cache: 'no-store', timeoutMs: 10000, skipAuthRedirect: true })
   }
