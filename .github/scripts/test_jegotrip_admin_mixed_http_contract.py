@@ -110,5 +110,6 @@ class AdminMixedContract(unittest.TestCase):
         self.assertIn('same-tag legacy history',browser);self.assertIn('await page.reload()',browser)
         self.assertIn('expect(posts).toBe(1)',browser);self.assertIn('group-mixed-unknown',browser)
         self.assertIn('lost mixed reply blocks another nonce',unit)
+        self.assertNotRegex(unit,r'\b(?:const|let|var)\s+private\b')
 
 if __name__=='__main__':unittest.main()
