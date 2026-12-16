@@ -18,6 +18,7 @@ export type EsimManagerSnapshot = {
   lpac: EsimLpacStatusResponse | null
   loading: boolean
   operation: 'switch' | 'delete' | 'rename' | 'download' | null
+  switchStage: string | null
   detected: boolean
   error: string | null
   success: string | null
@@ -28,7 +29,7 @@ export type EsimManagerSnapshot = {
 /** One store per line. Its lock survives closing/reopening the workbench and
  * reads/writes never migrate to a newly selected line. No unscoped cache reads. */
 export function createEsimManager(lineId: string, api: EsimManagerApi) {
-  let snapshot: EsimManagerSnapshot = { euicc: null, profiles: [], lpac: null, loading: false, operation: null, detected: false, error: null, success: null, needsRefresh: false }
+  let snapshot: EsimManagerSnapshot = { euicc: null, profiles: [], lpac: null, loading: false, operation: null, switchStage: null, detected: false, error: null, success: null, needsRefresh: false }
   const listeners = new Set<() => void>()
   const publish = (patch: Partial<EsimManagerSnapshot>) => {
     snapshot = { ...snapshot, ...patch }
@@ -39,6 +40,9 @@ export function createEsimManager(lineId: string, api: EsimManagerApi) {
   let warm = false
 
   const read = async (force: boolean) => {
+    if (snapshot.needsRefresh && (await api.progress(lineId)).running) {
+      throw new Error('线路仍在切换或恢复，完成后请刷新确认')
+    }
     const lpac = await api.status()
     publish({ lpac })
     if (!lpac.usable) {
@@ -54,7 +58,7 @@ export function createEsimManager(lineId: string, api: EsimManagerApi) {
   }
   const load = (force = false): Promise<void> => {
     if (loadingPromise) return loadingPromise
-    if (snapshot.operation || (!force && warm)) return Promise.resolve()
+    if (snapshot.operation || (!force && (warm || snapshot.needsRefresh))) return Promise.resolve()
     publish({ loading: true, error: null })
     loadingPromise = read(force).catch((err: unknown) => {
       warm = false
@@ -74,6 +78,9 @@ export function createEsimManager(lineId: string, api: EsimManagerApi) {
     try {
       await task(() => { submitted = true })
       publish({ success: message })
+      // switchEsimProfile already returned the post-recovery card readback.
+      // Re-running lpac info + list here held the dialog open for two more IOs.
+      if (operation === 'switch') { warm = true; return true }
       warm = false
       try { await read(true) } catch (err) { reportError(err); publish({ needsRefresh: true }) }
       return true
@@ -85,7 +92,7 @@ export function createEsimManager(lineId: string, api: EsimManagerApi) {
       if (submitted || operation === 'switch') publish({ needsRefresh: true })
       return false
     } finally {
-      publish({ operation: null })
+      publish({ operation: null, switchStage: null })
     }
   }
   const assertCommand = (response: Command, fallback: string) => {
@@ -133,7 +140,9 @@ export function createEsimManager(lineId: string, api: EsimManagerApi) {
     switch: (iccid: string) => mutate('switch', async () => {
       // This store remains bound to this line even after its UI unmounts. Keep
       // observing recovery, never optimistically enable and never resubmit.
-      const profiles = await switchEsimProfile(api, lineId, iccid, () => true)
+      const profiles = await switchEsimProfile(api, lineId, iccid, () => true, {
+        onStage: (switchStage) => publish({ switchStage }),
+      })
       publish({ profiles })
     }, '配置切换已确认'),
     download: (form: EsimDownloadRequest) => {

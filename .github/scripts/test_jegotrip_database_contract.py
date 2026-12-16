@@ -43,13 +43,14 @@ class JegotripDatabaseContractTests(unittest.TestCase):
 
     def test_frontend_uses_dedicated_routes_and_does_not_save_passwords_or_fake_ready(self):
         pane = (ROOT / 'frontend/src/pages/sim/AppAccountLoginPane.tsx').read_text()
-        panel = (ROOT / 'frontend/src/pages/sim/AppAccountsPanel.tsx').read_text()
+        inventory = (ROOT / 'frontend/src/hooks/useJegotripLines.ts').read_text()
         config = (ROOT / 'frontend/src/pages/sim/JegotripConfigurationDialog.tsx').read_text()
         for forbidden in ['localStorage', 'sessionStorage']:
             self.assertNotIn(forbidden, pane)
             self.assertNotIn(forbidden, config)
         self.assertIn('api.submitJegotripLogin', pane)
-        self.assertIn('api.getJegotripAccounts()', panel)
+        self.assertIn('api.getJegotripAccounts()', inventory)
+        self.assertIn('api.getAppAccounts()', inventory)
         self.assertIn('api.saveJegotripConfiguration', config)
         policy = (ROOT / 'frontend/src/policies/appLogin.ts').read_text()
         self.assertIn('const emptyDraft = emptyAppLoginDraft', pane)

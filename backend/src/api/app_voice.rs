@@ -17,18 +17,6 @@ use crate::{
 };
 
 const MAX_REQUEST_BYTES: usize = 256 * 1024;
-#[path="app_voice_relation_updates.rs"]
-mod relation_updates;
-#[path="app_voice_group_management.rs"]
-mod group_management;
-#[path="app_voice_group_create.rs"]
-mod group_creation;
-#[path="app_voice_group_owner_only.rs"]
-mod group_owner_only;
-#[path="app_voice_group_mixed.rs"]
-mod group_mixed;
-#[path="app_voice_session_alias.rs"]
-mod session_alias;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateAccountRequest { provider_id: String, config: AccountConfig }
@@ -83,17 +71,6 @@ impl Drop for ImReadStatusRecipientRequest{fn drop(&mut self){zeroize::Zeroize::
 #[serde(deny_unknown_fields)]
 pub struct UserEntryLookupRequest{expected_revision:u64,recipient:String,consent:bool}
 impl Drop for UserEntryLookupRequest{fn drop(&mut self){zeroize::Zeroize::zeroize(&mut self.recipient);}}
-#[derive(Clone,Copy,Deserialize)]
-#[serde(rename_all="snake_case")]
-pub enum DirectoryReadOperation{Relations,Properties}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DirectoryReadRequest{expected_revision:u64,operation:DirectoryReadOperation,group_id:Option<String>,since:String,consent:bool}
-impl Drop for DirectoryReadRequest{fn drop(&mut self){if let Some(id)=&mut self.group_id{zeroize::Zeroize::zeroize(id);}zeroize::Zeroize::zeroize(&mut self.since);}}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BuddyRelationCheckRequest{expected_revision:u64,target_uid:String,consent:bool}
-impl Drop for BuddyRelationCheckRequest{fn drop(&mut self){zeroize::Zeroize::zeroize(&mut self.target_uid);}}
 fn default_inbox_limit() -> usize { 50 }
 
 /// Merged into main's protected routes BEFORE its existing auth middleware.
@@ -130,19 +107,6 @@ pub fn routes() -> Router<AppState> {
         .route("/api/non-3gpp/accounts/{line_id}/im-user-reads",get(get_im_user_reads))
         .route("/api/non-3gpp/accounts/{line_id}/im-user-reads/{receipt_id}/reconcile",post(reconcile_im_user_read))
         .route("/api/non-3gpp/accounts/{line_id}/user-entry/lookup",post(lookup_user_entry))
-        .route("/api/non-3gpp/accounts/{line_id}/native-directory/read",post(read_native_directory))
-        .route("/api/non-3gpp/accounts/{line_id}/session-aliases/read", session_alias::route())
-        .route("/api/non-3gpp/accounts/{line_id}/buddy-relation/check",post(check_buddy_relation))
-        .route("/api/non-3gpp/accounts/{line_id}/relation-writes",get(relation_updates::relation_history).post(relation_updates::update_relations))
-        .route("/api/non-3gpp/accounts/{line_id}/group-management",post(group_management::write_group))
-        .route("/api/non-3gpp/accounts/{line_id}/groups/create",post(group_creation::create_group))
-        .route("/api/non-3gpp/accounts/{line_id}/groups/create/owner-only",post(group_owner_only::create))
-        .route("/api/non-3gpp/accounts/{line_id}/groups/create/mixed",group_mixed::route())
-        .route("/api/non-3gpp/accounts/{line_id}/relation-intents",get(relation_updates::intent_history))
-        .route("/api/non-3gpp/accounts/{line_id}/relation-events",get(relation_updates::event_history))
-        .route("/api/non-3gpp/accounts/{line_id}/org-relation-events",get(relation_updates::org_event_history))
-        .route("/api/non-3gpp/accounts/{line_id}/relation-roster",get(relation_roster_history))
-        .route("/api/non-3gpp/accounts/{line_id}/relation-roster/read",post(read_relation_roster))
         .route("/api/non-3gpp/accounts/{line_id}/im-messages/{message_id}/mark-read",post(mark_im_user_read))
         .route("/api/non-3gpp/accounts/{line_id}/im-messages/{message_id}/mark-read/recipient",post(mark_im_user_read_recipient))
         .route("/api/non-3gpp/accounts/{line_id}/im-messages/{message_id}", delete(delete_im_message))
@@ -208,43 +172,6 @@ fn error_status(code: &str) -> StatusCode {
         "app_account_user_entry_scope_invalid" | "app_account_user_entry_reference_unsupported" | "app_account_user_entry_transport_failed"
             | "app_account_user_entry_timeout" | "app_account_user_entry_reply_invalid" => StatusCode::SERVICE_UNAVAILABLE,
         "app_account_user_entry_ambiguous" | "app_account_user_entry_realm_mismatch" => StatusCode::CONFLICT,
-        "app_account_buddy_check_consent_required" | "app_account_buddy_check_not_installed" => StatusCode::FORBIDDEN,
-        "app_account_session_alias_auth_required" => StatusCode::UNAUTHORIZED,
-        "app_account_session_alias_consent_required" | "app_account_session_alias_not_installed" => StatusCode::FORBIDDEN,
-        "app_account_session_alias_request_invalid" => StatusCode::BAD_REQUEST,
-        "app_account_session_alias_request_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
-        "app_account_session_alias_capacity" => StatusCode::TOO_MANY_REQUESTS,
-        "app_account_session_alias_scope_invalid" | "app_account_session_alias_timeout" | "app_account_session_alias_reply_invalid" => StatusCode::SERVICE_UNAVAILABLE,
-        "app_account_buddy_check_request_invalid" => StatusCode::BAD_REQUEST,
-        "app_account_group_create_invalid" | "app_account_group_mixed_invalid" => StatusCode::BAD_REQUEST,
-        "app_account_group_mixed_auth_required" => StatusCode::UNAUTHORIZED,
-        "app_account_group_mixed_request_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
-        "app_account_group_mixed_consent_required" | "app_account_group_mixed_write_consent_required"
-            | "app_account_group_mixed_not_installed" | "app_account_group_mixed_write_not_installed" => StatusCode::FORBIDDEN,
-        "app_account_group_mixed_scope_invalid" | "app_account_group_mixed_timeout" => StatusCode::SERVICE_UNAVAILABLE,
-        "app_account_group_create_not_installed" | "app_account_group_owner_only_not_installed" => StatusCode::FORBIDDEN,
-        "app_account_group_create_owner_mismatch" => StatusCode::CONFLICT,
-        "app_account_group_management_invalid" => StatusCode::BAD_REQUEST,
-        "app_account_group_management_not_installed" => StatusCode::FORBIDDEN,
-        "app_account_relation_consent_required" | "app_account_relation_not_installed" => StatusCode::FORBIDDEN,
-        "app_account_relation_uncertain" | "app_account_relation_nonce_conflict" | "app_account_relation_preparing" | "app_account_relation_nonce_retired" | "app_account_relation_legacy_intent" => StatusCode::CONFLICT,
-        "app_account_relation_capacity" | "app_account_relation_full" => StatusCode::TOO_MANY_REQUESTS,
-        "app_account_relation_scope_invalid" | "app_account_relation_timeout" | "app_account_relation_entropy_failed" => StatusCode::SERVICE_UNAVAILABLE,
-        "app_account_relation_storage_failed" | "app_account_relation_event_storage_failed" => StatusCode::INTERNAL_SERVER_ERROR,
-        "app_account_relation_event_scope_invalid" => StatusCode::BAD_REQUEST,
-        "app_account_relation_event_conflict" => StatusCode::CONFLICT,
-        "app_account_relation_event_full" | "app_account_org_relation_full" => StatusCode::TOO_MANY_REQUESTS,
-        "app_account_org_relation_storage_failed" => StatusCode::INTERNAL_SERVER_ERROR,
-        "app_account_org_relation_scope_invalid" | "app_account_org_relation_invalid" => StatusCode::BAD_REQUEST,
-        "app_account_org_relation_conflict" => StatusCode::CONFLICT,
-        "app_account_relation_roster_storage_failed" => StatusCode::INTERNAL_SERVER_ERROR,
-        "app_account_relation_roster_scope_invalid" | "app_account_relation_roster_conflict" => StatusCode::CONFLICT,
-        "app_account_relation_roster_capacity" => StatusCode::TOO_MANY_REQUESTS,
-        "app_account_relation_roster_not_installed" => StatusCode::FORBIDDEN,
-        "app_account_directory_request_invalid" => StatusCode::BAD_REQUEST,
-        "app_account_directory_consent_required" | "app_account_directory_not_installed" => StatusCode::FORBIDDEN,
-        "app_account_directory_capacity" => StatusCode::TOO_MANY_REQUESTS,
-        "app_account_directory_scope_invalid" | "app_account_directory_timeout" | "app_account_directory_reply_invalid" => StatusCode::SERVICE_UNAVAILABLE,
         "app_account_im_user_read_operation_timeout" | "app_account_im_scope_invalid" => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::BAD_REQUEST,
     }
@@ -378,37 +305,6 @@ pub async fn get_notifications(State(manager):State<Arc<AccountManager>>,Path(li
     success(StatusCode::OK,manager.notification_status(&line_id,request.limit))
 }
 
-pub async fn check_buddy_relation(State(manager):State<Arc<AccountManager>>,Path(line):Path<String>,request:Result<Json<BuddyRelationCheckRequest>,JsonRejection>)->Response{
-    let Ok(Json(request))=request else{return failure("app_account_buddy_check_request_invalid");};
-    let prepared=manager.prepare_buddy_relation_check(&line,request.expected_revision,&request.target_uid,request.consent);drop(request);
-    match prepared{Ok(p)=>success(StatusCode::OK,manager.finish_buddy_relation_check(p).await),Err(e)=>failure(e)}
-}
-pub async fn read_native_directory(State(manager):State<Arc<AccountManager>>,Path(line_id):Path<String>,request:Result<Json<DirectoryReadRequest>,JsonRejection>)->Response{
-    let Ok(Json(request))=request else{return failure("app_account_directory_request_invalid");};
-    if request.since.is_empty()||request.since.len()>20||request.group_id.as_ref().is_some_and(|id|id.len()>508){return failure("app_account_directory_request_invalid");}
-    let Ok(since)=request.since.parse::<i64>()else{return failure("app_account_directory_request_invalid");};
-    if since< -1||since.to_string()!=request.since{return failure("app_account_directory_request_invalid");}
-    let prepared=manager.prepare_native_directory(&line_id,request.expected_revision,request.group_id.as_deref(),since,matches!(request.operation,DirectoryReadOperation::Properties),request.consent);
-    // Preparation reserved/captured the original native budget and query;
-    // destroy HTTP temporary fields before the first manager/network await.
-    drop(request);
-    let prepared=match prepared{Ok(value)=>value,Err(code)=>return failure(code)};
-    success(StatusCode::OK,manager.finish_native_directory(prepared).await)
-}
-pub async fn read_relation_roster(State(manager):State<Arc<AccountManager>>,Path(line):Path<String>,request:Result<Json<DirectoryReadRequest>,JsonRejection>)->Response{
-    let Ok(Json(request))=request else{return failure("app_account_directory_request_invalid");};
-    if !matches!(request.operation,DirectoryReadOperation::Relations)||request.since.is_empty()||request.since.len()>20{return failure("app_account_directory_request_invalid");}
-    let Ok(since)=request.since.parse::<i64>()else{return failure("app_account_directory_request_invalid");};if since< -1||since.to_string()!=request.since{return failure("app_account_directory_request_invalid");}
-    let prepared=manager.prepare_relation_roster(&line,request.expected_revision,request.group_id.as_deref(),since,request.consent);drop(request);
-    match prepared{Ok(p)=>success(StatusCode::OK,manager.finish_relation_roster(p).await),Err(code)=>failure(code)}
-}
-pub async fn relation_roster_history(State(manager):State<Arc<AccountManager>>,Path(line):Path<String>,query:Result<Query<InboxQuery>,QueryRejection>)->Response{
-    let Ok(Query(query))=query else{return failure("app_account_directory_request_invalid");};
-    // Reject malformed bounds before account lookup; a bad query is not an
-    // account scope conflict, including when the account does not exist.
-    if !(1..=128).contains(&query.limit){return failure("app_account_directory_request_invalid");}
-    success(StatusCode::OK,manager.relation_roster_history(&line,query.limit))
-}
 pub async fn get_im_messages(State(manager):State<Arc<AccountManager>>,Path(line_id):Path<String>,request:Result<Query<InboxQuery>,QueryRejection>)->Response{
     let Ok(Query(request))=request else{return failure("app_account_request_invalid");};
     if !(1..=128).contains(&request.limit){return failure("app_account_request_invalid");}

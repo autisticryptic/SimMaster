@@ -10,7 +10,7 @@ use tokio::net::TcpStream;
 use zeroize::Zeroizing;
 
 pub struct RouterAnchor<'a> { pub router_id: i32, pub host: &'a str, pub port: u16,
-    pub authority: &'a str, pub root: &'a str, pub enable_sni: bool }
+    pub authority: &'a str, pub root: &'a str, pub enable_sni: bool, pub tls_server_name: Option<&'a str> }
 impl fmt::Debug for RouterAnchor<'_> { fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result {f.write_str("RouterAnchor(<redacted>)")} }
 struct Target { router_id:i32, host:Zeroizing<String>, port:u16,
     authority:Zeroizing<String>, root:Zeroizing<String>, enable_sni:bool, identity:Arc<()> }
@@ -21,9 +21,7 @@ pub struct RouterPolicy { reference:Zeroizing<String>, targets:Vec<Target>, iden
     #[cfg(test)]test_connect_gate:Option<Arc<super::router_connect_detail_test_gate::RouterConnectTestGate>>,
 }
 pub(super) struct RouterPolicyIdentity(Arc<()>);
-impl RouterPolicyIdentity{pub fn matches(&self,policy:&RouterPolicy)->bool{Arc::ptr_eq(&self.0,&policy.identity)}
-    pub(super) fn same(&self,other:&Self)->bool{Arc::ptr_eq(&self.0,&other.0)}
-}
+impl RouterPolicyIdentity{pub fn matches(&self,policy:&RouterPolicy)->bool{Arc::ptr_eq(&self.0,&policy.identity)}}
 impl fmt::Debug for RouterPolicyIdentity{fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.write_str("RouterPolicyIdentity(<redacted>)")}}
 impl fmt::Debug for RouterPolicy {fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result {f.write_str("RouterPolicy(<redacted>)")} }
 impl RouterPolicy {
@@ -42,10 +40,19 @@ impl RouterPolicy {
             let (index,anchor)=matching[0];used[index]=true;
             validate_tls_anchor(anchor.authority,anchor.root)?;
             if !same_authority(host,anchor.authority) {return Err(ConnectError::UnsupportedProfile);}
+            // A service DNS name and a physical dial address can differ. Keep the
+            // original address binding above. rustls and exact SAN verification
+            // must use the same explicit identity, with no fallback on failure.
+            let tls_identity = match anchor.tls_server_name {
+                None => anchor.authority,
+                Some(name) if anchor.enable_sni && super::tls_engine::valid_authority(name)
+                    && tokio_rustls::rustls::pki_types::DnsName::try_from(name).is_ok() => name,
+                Some(_) => return Err(ConnectError::InvalidConfiguration),
+            };
             if targets.iter().any(|t:&Target|t.same_origin(anchor)) {continue;}
             if targets.len()==16 {return Err(ConnectError::ResourceLimit);}
             targets.push(Target{router_id:anchor.router_id,host:Zeroizing::new(host.to_owned()),port:anchor.port,
-                authority:Zeroizing::new(anchor.authority.to_owned()),root:Zeroizing::new(anchor.root.to_owned()),
+                authority:Zeroizing::new(tls_identity.to_owned()),root:Zeroizing::new(anchor.root.to_owned()),
                 enable_sni:anchor.enable_sni,identity:Arc::new(())});
         }}
         if targets.is_empty() || used.iter().any(|used|!*used) {return Err(ConnectError::InvalidConfiguration);}
@@ -99,6 +106,13 @@ pub(super) async fn poll_before<F:Future>(scope:&RpcConnectionScope,future:F,dea
     })).await?
 }
 pub struct RouterTcpConnector {timeout:Duration}
+// Reserve a share of the one startup budget for the other approved targets.
+// A fast refusal leaves its unused share available to the remaining candidates.
+fn share(end: std::time::Instant, remaining: usize) -> std::time::Instant {
+    let now = std::time::Instant::now();
+    if remaining <= 1 || now >= end { return end; }
+    now + end.duration_since(now) / remaining as u32
+}
 impl fmt::Debug for RouterTcpConnector {fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result {f.write_str("RouterTcpConnector(<redacted>)")} }
 impl RouterTcpConnector {
     pub(super) fn new(timeout:Duration)->Result<Self,ConnectError> {
@@ -110,25 +124,61 @@ impl RouterTcpConnector {
         let observation=super::connect_failure_detail::ConnectAttempt::original(owner,scope);
         let group=async {
             let mut attempted=Vec::<(i32,SocketAddr)>::new(); let mut resolved=0usize;
+            let mut last_timeout = None;
             for (index,target) in policy.targets.iter().enumerate() {
+                if !scope.is_open() {return Err(ConnectError::Scope);}
+                if std::time::Instant::now() >= deadline {return Err(ConnectError::Timeout);}
+                let target_end = share(deadline, policy.len() - index);
                 observation.entering(super::connect_failure_detail::ConnectFailureStep::Dns);
-                #[cfg(test)]if let Some(gate)=&policy.test_connect_gate{gate.pause(owner,scope,super::connect_failure_detail::ConnectFailureStep::Dns,deadline).await?;}
-                let lookup=prepare_socket_addrs(&target.host,target.port).map_err(|_|ConnectError::Io)?;
-                let addresses=poll_before(scope,lookup.resolve(),deadline).await?.map_err(|_|ConnectError::Io)?;
-                for address in addresses {
+                let dns = async {
+                    let deadline = target_end;
+                    #[cfg(test)]if let Some(gate)=policy.test_connect_gate.as_ref().filter(|_| index == 0){gate.pause(owner,scope,super::connect_failure_detail::ConnectFailureStep::Dns,deadline).await?;}
+                    let lookup=prepare_socket_addrs(&target.host,target.port).map_err(|_|ConnectError::Io)?;
+                    poll_before(scope,lookup.resolve(),deadline).await?.map_err(|e| match e.kind() {
+                        std::io::ErrorKind::TimedOut => ConnectError::Timeout,
+                        _ => ConnectError::Io,
+                    })
+                };
+                let addresses = match tokio::time::timeout_at(target_end.into(), dns).await {
+                    Ok(Ok(addrs)) => addrs,
+                    Err(_) | Ok(Err(ConnectError::Timeout)) => {
+                        last_timeout = Some(super::connect_failure_detail::ConnectFailureStep::Dns);
+                        continue;
+                    }
+                    Ok(Err(ConnectError::Io)) => continue,
+                    Ok(Err(e)) => return Err(e),
+                };
+                let count = addresses.len();
+                for (pos, address) in addresses.into_iter().enumerate() {
                     resolved+=1;if resolved>64 {return Err(ConnectError::ResourceLimit);}
                     // Do not merge equal OS targets under different original ri.
                     if attempted.contains(&(target.router_id,address)) {continue;}
                     if attempted.len()==16 {return Err(ConnectError::ResourceLimit);}attempted.push((target.router_id,address));
                     observation.entering(super::connect_failure_detail::ConnectFailureStep::Tcp);
-                    #[cfg(test)]if let Some(gate)=&policy.test_connect_gate{gate.pause(owner,scope,super::connect_failure_detail::ConnectFailureStep::Tcp,deadline).await?;}
-                    if let Ok(io)=poll_before(scope,TcpStream::connect(address),deadline).await? {
-                        io.set_nodelay(true).map_err(|_|ConnectError::Io)?;
-                        return ConnectedRouterIo::original(owner,scope,policy,index,io);
-                    }
+                    let address_end = share(target_end, (count - pos).min(17 - attempted.len()));
+                    let tcp = async {
+                        let deadline = address_end;
+                        #[cfg(test)]if let Some(gate)=policy.test_connect_gate.as_ref().filter(|_| index == 0){gate.pause(owner,scope,super::connect_failure_detail::ConnectFailureStep::Tcp,deadline).await?;}
+                        poll_before(scope,TcpStream::connect(address),deadline).await
+                    };
+                    let io = match tokio::time::timeout_at(address_end.into(), tcp).await {
+                        Ok(Ok(Ok(io))) => io,
+                        Err(_) | Ok(Err(ConnectError::Timeout)) => {
+                            last_timeout = Some(super::connect_failure_detail::ConnectFailureStep::Tcp);
+                            continue;
+                        }
+                        Ok(Ok(Err(_))) => continue,
+                        Ok(Err(e)) => return Err(e),
+                    };
+                    io.set_nodelay(true).map_err(|_|ConnectError::Io)?;
+                    return ConnectedRouterIo::original(owner,scope,policy,index,io);
                 }
             }
-            Err(ConnectError::Io)
+            if !scope.is_open() {return Err(ConnectError::Scope);}
+            if let Some(step) = last_timeout {
+                observation.entering(step);
+                Err(ConnectError::Timeout)
+            } else { Err(ConnectError::Io) }
         };
         let result=tokio::select! {biased; _=scope.closed()=>Err(ConnectError::Scope),
             result=tokio::time::timeout_at(deadline.into(),group)=>result.unwrap_or(Err(ConnectError::Timeout))};

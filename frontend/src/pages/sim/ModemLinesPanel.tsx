@@ -36,6 +36,9 @@ import TrunkProfileDialog from './TrunkProfileDialog'
 import VowifiLineDialog from './VowifiLineDialog'
 import VirtualSimDialog from './VirtualSimDialog'
 import AppAccountsPanel from './AppAccountsPanel'
+import { useJegotripLines } from '../../hooks/useJegotripLines'
+import JegotripConfigurationDialog from './JegotripConfigurationDialog'
+import { receiverStatus } from '../../policies/jegotripLines'
 import DataProxyDialog from './DataProxyDialog'
 import CellularImsProfileDialog from './CellularImsProfileDialog'
 import { LineActivityLog, LineTrunkDetails, LineCellularImsDetails, LineVowifiDetails } from './LineRuntimeDetails'
@@ -278,7 +281,8 @@ export default function ModemLinesPanel({ basicInfoForLine, workbench = false, w
   const [vowifiLines, setVowifiLines] = useState<VowifiLineConfigResponse[]>([])
   const [virtualSimOpen, setVirtualSimOpen] = useState(false)
   const [virtualSimAccess, setVirtualSimAccess] = useState<'five_codes' | 'app_voice'>('five_codes')
-  const [appAccountsRefresh, setAppAccountsRefresh] = useState(0)
+  const [appSettingsOpen, setAppSettingsOpen] = useState(false)
+  const [selectedAppKey, setSelectedAppKey] = useState('')
 
   const [vowifiEvents, setVowifiEvents] = useState<VowifiRuntimeEventEntry[]>([])
   const [activityMessages, setActivityMessages] = useState<SmsMessage[]>([])
@@ -296,8 +300,14 @@ export default function ModemLinesPanel({ basicInfoForLine, workbench = false, w
   const [error, setError] = useState<string | null>(null)
   const [success, setSuccess] = useState<string | null>(null)
   const [selectedLineId, setSelectedLineId] = useState('')
-  const [lineSearch, setLineSearch] = useState('')
+  const app = useJegotripLines(workbench && !loading && !lines.some(line => line.read_only), selectedAppKey)
+  const activeApp = app.lines.find(line => line.key === selectedAppKey)
   const [workbenchTab, setWorkbenchTab] = useState<WorkbenchTab>('overview')
+  const selectApp = (key: string) => {
+    setWorkbenchTab('overview')
+    setSelectedAppKey(key)
+  }
+  const [lineSearch, setLineSearch] = useState('')
   const [basebandRestartLine, setBasebandRestartLine] = useState<string | null>(null)
   const loadVersion = useRef(0)
   const pendingLoadMode = useRef<'background' | 'foreground' | null>(null)
@@ -415,6 +425,11 @@ export default function ModemLinesPanel({ basicInfoForLine, workbench = false, w
     })
   }, [lines])
 
+  const firstAppKey = app.lines[0]?.key
+  useEffect(() => {
+    if (!lines.length && !activeApp && firstAppKey) setSelectedAppKey(firstAppKey)
+  }, [activeApp, firstAppKey, lines.length])
+
   useEffect(() => {
     void load()
     const timer = window.setInterval(() => void load(true), 10_000)
@@ -437,8 +452,8 @@ export default function ModemLinesPanel({ basicInfoForLine, workbench = false, w
   ), [networkControls])
 
   const selectedLine = useMemo(
-    () => lines.find((line) => line.modem.line_id === selectedLineId) ?? null,
-    [lines, selectedLineId],
+    () => activeApp ? null : lines.find((line) => line.modem.line_id === selectedLineId) ?? null,
+    [lines, selectedLineId, activeApp],
   )
 
   useEffect(() => {
@@ -773,11 +788,13 @@ export default function ModemLinesPanel({ basicInfoForLine, workbench = false, w
     return <Box display="flex" justifyContent="center" alignItems="center" minHeight="35vh"><CircularProgress /></Box>
   }
 
+  const filteredApps = app.lines.filter(line => ['无忧行', line.number, line.summary?.masked_login_name, line.receiver?.line_id]
+    .some(value => value?.toLocaleLowerCase().includes(lineSearch.trim().toLocaleLowerCase())))
   const renderLineList = () => (
     <Card sx={{ height: '100%', minHeight: { xs: 360, md: 560 }, maxHeight: { xs: 560, md: 'none' }, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
       <CardHeader
         title="线路"
-        subheader={`${lines.length} 条已发现 · ${presentCount} 条在线`}
+        subheader={`${lines.length + app.lines.length} 条已发现 · ${presentCount + (app.error ? 0 : app.lines.filter(l => l.receiver?.phase === 'hosted').length)} 条在线`}
         titleTypographyProps={{ variant: 'subtitle1', fontWeight: 700 }}
         action={
           <Stack direction="row" spacing={0.5} alignItems="center">
@@ -786,7 +803,7 @@ export default function ModemLinesPanel({ basicInfoForLine, workbench = false, w
                 <Add />
               </IconButton>
             </Tooltip>
-            <Tooltip title="刷新线路状态"><IconButton onClick={() => void load()} disabled={savingKey !== null}><Refresh /></IconButton></Tooltip>
+            <Tooltip title="刷新线路状态"><IconButton onClick={() => { app.refresh(); void load() }} disabled={savingKey !== null}><Refresh /></IconButton></Tooltip>
           </Stack>
         }
         sx={{ pb: 1.25, flexShrink: 0 }}
@@ -816,7 +833,7 @@ export default function ModemLinesPanel({ basicInfoForLine, workbench = false, w
         />
         <Stack spacing={0.75}>
           {filteredLines.map((line, index) => {
-            const isSelected = line.modem.line_id === selectedLineId
+            const isSelected = !activeApp && line.modem.line_id === selectedLineId
             const vowifi = line.read_only ? undefined : vowifiByLineId.get(line.modem.line_id)
             const active = line.runtime.registered || Boolean(vowifi?.runtime_registered)
             return (
@@ -824,7 +841,7 @@ export default function ModemLinesPanel({ basicInfoForLine, workbench = false, w
                 key={line.modem.line_id}
                 component="button"
                 type="button"
-                onClick={() => setSelectedLineId(line.modem.line_id)}
+                onClick={() => { setSelectedAppKey(''); setSelectedLineId(line.modem.line_id) }}
                 sx={{
                   appearance: 'none',
                   width: '100%',
@@ -856,13 +873,28 @@ export default function ModemLinesPanel({ basicInfoForLine, workbench = false, w
               </Box>
             )
           })}
-          {filteredLines.length === 0 && <Typography variant="body2" color="text.secondary" sx={{ p: 1 }}>未找到匹配线路</Typography>}
+          {filteredApps.map(line => {
+            const selected = activeApp?.key === line.key
+            const status = receiverStatus(line.receiver)
+            return <Box key={line.key} component="button" type="button" aria-pressed={selected} onClick={() => selectApp(line.key)}
+              sx={{ width: '100%', textAlign: 'left', cursor: 'pointer', p: 1.25, border: 1, borderRadius: 1.25, color: 'inherit',
+                borderColor: selected ? 'primary.main' : 'divider', bgcolor: selected ? 'action.selected' : 'transparent', '&:hover': { bgcolor: 'action.hover' } }}>
+              <Stack direction="row" alignItems="center" justifyContent="space-between" gap={1}>
+                <Typography variant="body2" fontWeight={700}>无忧行</Typography>
+                <Chip size="small" label={app.error ? '状态待更新' : status.label} color={!app.error && status.stage === 3 ? 'success' : 'default'} sx={{ height: 19, fontSize: 10 }} />
+              </Stack>
+              <Typography variant="caption" color="text.secondary" display="block" noWrap>{line.number}</Typography>
+              <Typography variant="caption" color="text.disabled" display="block" noWrap>{line.summary?.masked_login_name || '独立接收器'}</Typography>
+            </Box>
+          })}
+          {app.error && !!app.lines.length && <Alert severity="warning">无忧行线路状态暂时无法更新</Alert>}
+          {!filteredLines.length && !filteredApps.length && <Typography variant="body2" color="text.secondary" sx={{ p: 1 }}>未找到匹配线路</Typography>}
         </Stack>
       </CardContent>
     </Card>
   )
 
-  const lineContent = (
+  const lineContent = activeApp ? null : (
     <>
       {lines.length === 0 ? (
         <Alert severity="warning">当前没有发现基带或独立 SIM 读卡器。请检查设备连接和服务状态。</Alert>
@@ -1312,15 +1344,14 @@ export default function ModemLinesPanel({ basicInfoForLine, workbench = false, w
         }}>
           <Box minWidth={0} minHeight={0}>{renderLineList()}</Box>
           <Stack spacing={2} minWidth={0}>
-            {lineContent}
+            {activeApp ? <AppAccountsPanel key={activeApp.key} line={activeApp} state={app}
+              onLogin={() => { setVirtualSimAccess('app_voice'); setVirtualSimOpen(true) }}
+              onSettings={() => setAppSettingsOpen(true)} /> : lineContent}
           </Stack>
         </Box>
       ) : lineContent}
 
-      <AppAccountsPanel refreshKey={appAccountsRefresh} onLogin={() => {
-        setVirtualSimAccess('app_voice')
-        setVirtualSimOpen(true)
-      }} />
+      <JegotripConfigurationDialog open={appSettingsOpen} onClose={() => setAppSettingsOpen(false)} onSaved={app.refresh} />
 
       <TrunkProfileDialog
         open={editingTrunkLine !== null}
@@ -1341,7 +1372,7 @@ export default function ModemLinesPanel({ basicInfoForLine, workbench = false, w
       <VirtualSimDialog
         open={virtualSimOpen}
         initialAccess={virtualSimAccess}
-        onAppSaved={() => setAppAccountsRefresh((value) => value + 1)}
+        onAppSaved={app.refresh}
         onClose={() => setVirtualSimOpen(false)}
         onSaved={() => {
           void load(true)

@@ -31,7 +31,7 @@ fn policy() -> RouterPolicy {
     let root = ROOT.get_or_init(|| n::tls_engine::tests::Certificates::generate("IP:127.0.0.1").root.clone());
     RouterPolicy::supplied("Router:tls -h 127.0.0.1 -p 12345 -ri 12001;", &[
         RouterAnchor { router_id: 12001, host: "127.0.0.1", port: 12345,
-            authority: "127.0.0.1", root, enable_sni: false },
+            authority: "127.0.0.1", root, enable_sni: false, tls_server_name: None },
     ]).unwrap()
 }
 

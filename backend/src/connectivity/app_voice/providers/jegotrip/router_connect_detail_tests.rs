@@ -2,6 +2,31 @@
 use super::*;
 use crate::connectivity::app_voice::providers::jegotrip::connect_failure_detail::ConnectFailureStep as Step;
 use std::{sync::Arc,time::Instant};
+
+#[tokio::test]
+async fn stalled_first_router_leaves_time_for_an_approved_alternative() {
+    let cert = Certificates::generate("IP:127.0.0.1");
+    for step in [Step::Dns, Step::Tcp] {
+        let first = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,0)).await.unwrap();
+        let second = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,0)).await.unwrap();
+        let a = first.local_addr().unwrap().port();
+        let b = second.local_addr().unwrap().port();
+        let mut p = RouterPolicy::supplied(
+            &format!("Router:tls -h 127.0.0.1 -p {a} -ri 12001;tls -h 127.0.0.1 -p {b} -ri 12002;"),
+            &[anchor(&cert.root, a), RouterAnchor {router_id:12002, ..anchor(&cert.root, b)}],
+        ).unwrap();
+        let gate = p.connect_detail_test_gate(step);
+        let scope = RpcConnectionScope::fresh();
+        let who = owner();
+        let connected = RouterTcpConnector::new(Duration::from_secs(1)).unwrap().connect(&who,&scope,&p).await.unwrap();
+        assert!(gate.original_scope().is_some());
+        let (index, _io) = connected.into_original(&who,&scope,&p).unwrap();
+        assert_eq!(p.router_id(index).unwrap(), 12002);
+        assert_eq!(scope.connect_timeout_for(&who), None);
+        assert!(tokio::time::timeout(Duration::from_millis(20), first.accept()).await.is_err());
+        scope.close();
+    }
+}
 async fn held_timeout(step:Step){
     let cert=Certificates::generate("IP:127.0.0.1");let listener=tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,0)).await.unwrap();let mut p=policy(&cert.root,listener.local_addr().unwrap().port());let gate=p.connect_detail_test_gate(step);let who=owner();let scope=RpcConnectionScope::fresh();
     let connector=RouterTcpConnector::new(Duration::from_millis(60)).unwrap();let start=Instant::now();let future=connector.connect(&who,&scope,&p);tokio::pin!(future);

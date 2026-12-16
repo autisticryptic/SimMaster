@@ -23,9 +23,6 @@ use super::{
 };
 use std::{collections::BTreeMap, fmt, time::Instant};
 use super::direct_history::{self, DirectHistory};
-#[path="arc_ue_preempt.rs"]
-mod ue_preempt;
-use ue_preempt::PreemptState;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProtocolError { Rpc(CodecError), Transport(TransportError), Batch(BatchError) }
@@ -34,16 +31,12 @@ impl From<CodecError> for ProtocolError { fn from(error: CodecError) -> Self { S
 impl From<TransportError> for ProtocolError { fn from(error: TransportError) -> Self { Self::Transport(error) } }
 impl From<BatchError> for ProtocolError { fn from(error: BatchError) -> Self { Self::Batch(error) } }
 
-pub struct OwnedCallPackets { pub call_id: i32, pub packets: Vec<TransportBytes>, _send_budget:Option<std::sync::Arc<super::rpc_im_send::ImSendRpcRequest>>,_client_holders:Vec<std::sync::Arc<super::user_entry_client::ClientUserEntryRequest>>,_client_packet_budget:Option<std::sync::Arc<super::native_rpc_budget::NativeRpcReservation>>,_client_only:bool,_has_business_work:bool,_alias_sequence:Option<i32>,_multi_sequence:Option<i32> }
+pub struct OwnedCallPackets { pub call_id: i32, pub packets: Vec<TransportBytes>, _send_budget:Option<std::sync::Arc<super::rpc_im_send::ImSendRpcRequest>>,_client_holders:Vec<std::sync::Arc<super::user_entry_client::ClientUserEntryRequest>>,_client_packet_budget:Option<std::sync::Arc<super::native_rpc_budget::NativeRpcReservation>>,_client_only:bool,_has_business_work:bool }
 impl OwnedCallPackets{
-    fn uncharged(call_id:i32,packets:Vec<TransportBytes>)->Self{Self{call_id,packets,_send_budget:None,_client_holders:Vec::new(),_client_packet_budget:None,_client_only:false,_has_business_work:true,_alias_sequence:None,_multi_sequence:None}}
+    fn uncharged(call_id:i32,packets:Vec<TransportBytes>)->Self{Self{call_id,packets,_send_budget:None,_client_holders:Vec::new(),_client_packet_budget:None,_client_only:false,_has_business_work:true}}
     pub(super) fn has_business_work(&self)->bool{self._has_business_work}
     pub(super) fn client_only(&self)->bool{self._client_only}
-    /// A fully sent alias-only outer waits under its own READ deadline. Any
-    /// hosting/result WRITE or another Client request keeps existing handling.
-    pub(super) fn alias_only(&self)->bool{self._client_only&&self._alias_sequence.is_some()&&self._client_holders.is_empty()}
-    pub(super) fn multi_only(&self)->bool{self._client_only&&self._multi_sequence.is_some()&&self._client_holders.is_empty()}
-    pub(super) fn client_sequences(&self)->Vec<i32>{self._client_holders.iter().map(|request|request.sequence()).chain(self._alias_sequence).chain(self._multi_sequence).collect()}
+    pub(super) fn client_sequences(&self)->Vec<i32>{self._client_holders.iter().map(|request|request.sequence()).collect()}
 }
 
 impl fmt::Debug for OwnedCallPackets {
@@ -61,7 +54,6 @@ pub enum ProtocolEvent<'a> {
     InviteNotification(Box<super::native_invite_notifications::IncomingInviteNotification>),
     Im(Box<super::im_delivery::IncomingImDelivery>),
     ImStatus(Box<super::im_status_delivery::IncomingImStatus>),
-    GroupEvent(Box<super::group_event_delivery::IncomingGroupEvent>),
     OfflineHint(super::rpc_offline::IncomingOfflineHint),
     ClientEx { reply: OwnedCallPackets, notice: Option<super::rpc_client_ex::OwnedClientExNotice> },
     OutgoingReply(OwnedCallPackets),
@@ -105,7 +97,7 @@ impl fmt::Debug for IncomingProtocolMessage {
 
 #[derive(Clone,Copy)]
 enum DirectResponse{Message,OfflineHint,Call{kind:CallNoticeKind,native_id:NativeCallId},
-    Invite{notification_id:u64,fingerprint:[u8;32],deadline:Instant},Im{fingerprint:[u8;32],deadline:Instant},ImStatus{fingerprint:[u8;32],deadline:Instant},GroupEvent{fingerprint:[u8;32],deadline:Instant}}
+    Invite{notification_id:u64,fingerprint:[u8;32],deadline:Instant},Im{fingerprint:[u8;32],deadline:Instant},ImStatus{fingerprint:[u8;32],deadline:Instant}}
 struct PendingDirect { magic: Vec<u8>, response:DirectResponse }
 
 /// Private protocol replay boundary, NOT a server ACK, channel or new owner.
@@ -123,15 +115,12 @@ impl fmt::Debug for DirectReplayFrontier {
 }
 
 pub struct ArcProtocol {
-    preempt: Box<PreemptState>,
     rpc: ArcRpcSession, assembler: CallAssembler, incoming: Option<IncomingDispatcher>,
     call_incoming:Option<CallDispatcher>,
     client_ex: Option<super::rpc_client_ex::ClientExDispatcher>,
     client_ex_registration: Option<super::rpc_client_ex::ClientExRegistration>,
     native_receivers: Option<std::sync::Arc<super::native_receiver::NativeReceiverSetup>>,
     im_binding: Option<std::sync::Arc<super::im_delivery::ImBinding>>,
-    relation_events_policy:Option<super::group_events::NativeRelationEventsConfig>,
-    relation_events:Option<std::sync::Arc<super::group_event_delivery::RelationEventBinding>>,
     direct_pending: BTreeMap<i32, PendingDirect>, direct_seen: DirectHistory, direct_last_id: i32,
 }
 
@@ -141,7 +130,7 @@ impl fmt::Debug for ArcProtocol {
 
 impl ArcProtocol {
     pub fn new(owner: AttemptOwner) -> Self {
-        Self { preempt: Box::default(), rpc: ArcRpcSession::new(owner), assembler: CallAssembler::default(), incoming: None, call_incoming:None, client_ex: None, client_ex_registration: None, native_receivers: None, im_binding: None,relation_events_policy:None,relation_events:None,
+        Self { rpc: ArcRpcSession::new(owner), assembler: CallAssembler::default(), incoming: None, call_incoming:None, client_ex: None, client_ex_registration: None, native_receivers: None, im_binding: None,
             direct_pending: BTreeMap::new(), direct_seen: DirectHistory::new(Instant::now()), direct_last_id: 0 }
     }
 
@@ -154,7 +143,6 @@ impl ArcProtocol {
     pub fn take_tls_engine(&mut self, route: PacketRoute<'_>, parameters: TlsParameters<'_>, now: std::time::Instant)
         -> Result<TlsEngine, TlsError> { self.rpc.take_tls_engine(route, parameters, now) }
     pub(super) fn claim_common_transport(&mut self)->Result<(),ProtocolError>{Ok(self.rpc.claim_common_transport()?)}
-    pub(super) fn initial_common_object_is(&self, entry: &[u8]) -> bool { self.rpc.initial_common_object_is(entry) }
     pub(super) fn bind_common_identity(&mut self,identity:&[u8])->Result<(),ProtocolError>{Ok(self.rpc.bind_common_identity(identity)?)}
     pub fn take_hosting_tracker(&mut self) -> Result<HostingRpcTracker, ProtocolError> {
         Ok(self.rpc.take_hosting_tracker()?)
@@ -164,8 +152,7 @@ impl ArcProtocol {
         if self.rpc.phase() == ArcPhase::Closed { self.assembler.close(); }
     }
     pub fn close(&mut self) {
-        self.preempt.clear();
-        self.native_receivers = None; self.im_binding = None;self.relation_events=None;self.relation_events_policy=None;
+        self.native_receivers = None; self.im_binding = None;
         self.rpc.close(); self.assembler.close(); self.incoming = None; self.call_incoming=None; self.client_ex=None; self.client_ex_registration=None; self.direct_pending.clear(); self.direct_seen.clear();
     }
 
@@ -193,14 +180,6 @@ impl ArcProtocol {
         }
         self.native_receivers = Some(setup); Ok(())
     }
-    pub(super) fn arm_relation_events(&mut self,config:super::group_events::NativeRelationEventsConfig)->Result<(),ProtocolError>{
-        config.validate().map_err(|_|CodecError::InvalidField)?;
-        if !self.rpc.can_arm_native_receivers()||self.relation_events_policy.is_some()||self.native_receivers.as_ref().is_none_or(|s|!s.client_ex||s.policy.im_messages().is_none()){return Err(CodecError::InvalidField.into());}
-        self.relation_events_policy=Some(config);Ok(())
-    }
-    pub(super) fn captured_relation_event_binding(&self)->Option<std::sync::Arc<super::group_event_delivery::RelationEventBinding>>{
-        (self.phase()==ArcPhase::Authenticated).then(||self.relation_events.clone()).flatten()
-    }
     pub(super) fn native_setup(&self) -> Option<std::sync::Arc<super::native_receiver::NativeReceiverSetup>> {
         self.rpc.native_receiver_scope().then(|| self.native_receivers.clone()).flatten()
     }
@@ -215,10 +194,8 @@ impl ArcProtocol {
     fn activate_native_receivers(&mut self) -> Result<(), ProtocolError> {
         let Some(setup) = self.native_setup() else { return Ok(()); };
         self.incoming = Some(self.rpc.incoming_native_dispatcher(setup.policy.clone())?);
-        self.activate_preempt()?;
         self.call_incoming = Some(self.rpc.native_call_dispatcher(setup.policy.clone())?);
         self.im_binding = self.rpc.native_im_binding(setup.policy.clone())?;
-        if let Some(config)=self.relation_events_policy{let im=self.im_binding.as_ref().cloned().ok_or(CodecError::InvalidField)?;self.relation_events=Some(super::group_event_delivery::RelationEventBinding::original(im,self.rpc.relation_identity()?,config)?);}
         if setup.client_ex { self.client_ex = Some(self.rpc.native_client_ex_dispatcher(setup.policy.clone())?.with_im(self.im_binding.clone())?); }
         if setup.native_call_control { self.rpc.configure_native_call_control()?; }
         else if let Some(routing) = setup.control() { self.rpc.configure_call_control(&routing)?; }
@@ -240,22 +217,8 @@ impl ArcProtocol {
         self.client_ex = Some(self.rpc.client_ex_dispatcher(binding)?); Ok(())
     }
     pub(super) fn capture_client_user_entry_auth(&self,query:&std::sync::Arc<super::user_entry_client::ClientUserEntryQuery>)->Result<(Box<super::arc_session::UserEntryAuth>,std::sync::Arc<super::native_rpc_budget::NativeRpcReservation>),super::user_entry_rpc::UserEntryError>{self.rpc.capture_client_user_entry_auth(query)}
-    pub(super) fn capture_multi_aid_auth(&self,query:&std::sync::Arc<super::ue_batch_query::BatchQuery>)->Result<(Box<super::arc_session::UserEntryAuth>,std::sync::Arc<super::native_rpc_budget::NativeRpcReservation>),super::user_entry_rpc::UserEntryError>{self.rpc.capture_multi_aid_auth(query)}
     pub(super) fn captured_user_entry_auth(&self)->Result<Box<super::arc_session::UserEntryAuth>,CodecError>{self.rpc.user_entry_auth()}
     pub(super) fn captured_send_identity(&self)->Result<std::sync::Arc<super::arc_session::ImSendIdentity>,CodecError>{self.rpc.send_identity()}
-    pub(super) fn captured_relation_identity(&self)->Result<std::sync::Arc<super::arc_session::RelationIdentity>,CodecError>{
-        let binding=self.im_binding.as_ref().ok_or(CodecError::InvalidField)?;let identity=self.rpc.relation_identity()?;
-        if !identity.authenticates(binding){return Err(CodecError::InvalidField);}Ok(identity)
-    }
-    pub(super) fn prepare_relation_update(&mut self,permit:std::sync::Arc<super::relation_journal::RelationPermit>,deadline:std::time::Instant)->Result<OwnedCallPackets,ProtocolError>{
-        let binding=self.im_binding.clone().ok_or(CodecError::InvalidField)?;let(id,bytes)=self.rpc.prepare_relation_update(binding,permit,deadline)?;
-        let original=self.rpc.pending_relation_update(id).ok_or(CodecError::InvalidField)?;let creation=original.permit().management_operation().is_some_and(|op|op.is_create());
-        let mut packets=match self.packets(id,bytes.expose_to_transport()){Ok(p)=>p,Err(e)=>{if creation{self.rpc.retire_relation_update(id);}return Err(e);}};
-        let guard=if original.permit().management_operation().is_some(){match super::group_event_packets::GroupEventPackets::capture_management(&self.rpc.connection_scope(),original.clone()){Ok(g)=>Some(g),Err(e)=>{if creation{self.rpc.retire_relation_update(id);}return Err(e.into());}}}else{None};
-        for packet in &mut packets.packets{packet.retain_relation_packet(original.clone());if let Some(guard)=&guard{packet.retain_group_event_packet(guard.clone());}}Ok(packets)
-    }
-    pub(super) fn take_relation_replies(&mut self)->Vec<super::rpc_relation_update::OwnedRelationReply>{self.rpc.take_relation_replies()}
-    pub(super) fn retire_relation_update(&mut self,id:i32){self.rpc.retire_relation_update(id);}
     pub(super) fn prepare_im_send(&mut self,permit:std::sync::Arc<super::im_inbox::ImSendPermit>,deadline:std::time::Instant)->Result<OwnedCallPackets,ProtocolError>{let binding=self.im_binding.clone().ok_or(CodecError::InvalidField)?;let(id,bytes)=self.rpc.prepare_im_send(binding,permit,deadline)?;let original=self.rpc.pending_im_send(id).ok_or(CodecError::InvalidField)?;let mut packets=self.packets(id,bytes.expose_to_transport())?;packets._send_budget=Some(original);Ok(packets)}
     pub(super) fn take_im_send_replies(&mut self)->Vec<super::rpc_im_send::OwnedImSendReply>{self.rpc.take_im_send_replies()}
     pub(super) fn retire_im_send(&mut self,id:i32){self.rpc.retire_im_send(id);}
@@ -280,10 +243,10 @@ impl ArcProtocol {
         let (id, bytes) = self.rpc.prepare_scheduled_swap(batch, routing)?;
         let mut packets=self.packets(id, bytes.expose_to_transport())?;
         if let Some(budget)=&charge{
-            let actual=super::client_packet_retention::ClientPacketRetention::original(holders.clone(),budget.clone(),batch.alias_holder(),batch.multi_holder());
+            let actual=super::client_packet_retention::ClientPacketRetention::original(holders.clone(),budget.clone());
             for packet in &mut packets.packets{packet.retain_client_packet(actual.clone());}
         }
-        packets._multi_sequence=batch.multi_sequence();packets._alias_sequence=batch.alias_sequence();packets._client_holders=holders;packets._client_packet_budget=charge;packets._client_only=batch.client_only();packets._has_business_work=batch.has_business_work();Ok(packets)
+        packets._client_holders=holders;packets._client_packet_budget=charge;packets._client_only=batch.client_only();packets._has_business_work=batch.has_business_work();Ok(packets)
     }
 
     fn packets(&mut self, id: i32, bytes: &[u8]) -> Result<OwnedCallPackets, ProtocolError> {
@@ -299,10 +262,6 @@ impl ArcProtocol {
         self.packets(id, bytes.expose_to_transport())
     }
 
-    pub(super) fn prepare_alias_bound_login(&mut self, source: &std::sync::Arc<super::batch_scheduler::AliasOrigin>, inputs: ArcLoginInputs<'_>, routing: &[RpcProperty<'_>]) -> Result<OwnedCallPackets,ProtocolError> {
-        let (id,bytes)=self.rpc.prepare_alias_bound_login(source,inputs,routing)?;
-        self.packets(id,bytes.expose_to_transport())
-    }
     pub fn prepare_login(&mut self, inputs: ArcLoginInputs<'_>, routing: &[RpcProperty<'_>])
         -> Result<OwnedCallPackets, ProtocolError> {
         let (id, bytes) = self.rpc.prepare_login(inputs, routing)?;
@@ -311,17 +270,13 @@ impl ArcProtocol {
 
     pub fn prepare_logout(&mut self, routing: &[RpcProperty<'_>]) -> Result<OwnedCallPackets, ProtocolError> {
         let (id, bytes) = self.rpc.prepare_logout(routing)?;
-        self.preempt.clear();
         self.native_receivers = None;
         self.incoming = None; self.call_incoming=None; self.client_ex=None; self.client_ex_registration=None; self.direct_pending.clear(); self.direct_seen.clear();
         self.packets(id, bytes.expose_to_transport())
     }
 
     pub(super) fn prepare_im_read(&mut self,query:std::sync::Arc<super::rpc_im::ImQuery>,gate:std::sync::Arc<super::im_inbox::ImReceiptGate>,deadline:Instant)->Result<OwnedCallPackets,ProtocolError>{
-        let binding=self.im_binding.as_ref().ok_or(CodecError::InvalidField)?.clone();let(id,bytes)=self.rpc.prepare_im_read(binding,query,gate,deadline)?;
-        let created=self.rpc.pending_created_properties(id);let mut packets=match self.packets(id,bytes.expose_to_transport()){Ok(p)=>p,Err(e)=>{if created.is_some(){self.rpc.retire_im_read(id);}return Err(e);}};
-        if let Some(original)=created{let guard=match super::group_event_packets::GroupEventPackets::capture_created_read(&self.rpc.connection_scope(),original.clone()){Ok(g)=>g,Err(e)=>{self.rpc.retire_im_read(id);return Err(e.into());}};for packet in &mut packets.packets{packet.retain_created_properties_packet(original.clone());packet.retain_group_event_packet(guard.clone());}}
-        if let Some(original)=self.rpc.pending_buddy_check(id){let guard=super::group_event_packets::GroupEventPackets::capture_buddy_check(&self.rpc.connection_scope(),original.clone())?;for packet in &mut packets.packets{packet.retain_buddy_check_packet(original.clone());packet.retain_group_event_packet(guard.clone());}}Ok(packets)
+        let binding=self.im_binding.as_ref().ok_or(CodecError::InvalidField)?.clone();let(id,bytes)=self.rpc.prepare_im_read(binding,query,gate,deadline)?;self.packets(id,bytes.expose_to_transport())
     }
     pub(super) fn take_im_replies(&mut self)->Vec<super::rpc_im::OwnedImReply>{self.rpc.take_im_replies()}
     pub(super) fn retire_im_read(&mut self,id:i32){self.rpc.retire_im_read(id);}
@@ -488,15 +443,6 @@ impl ArcProtocol {
             }
             return Ok(true);
         }
-        if let Some(reply)=self.direct_preempt(owner,scope,&request,magic)? {
-            deliver(ProtocolEvent::OutgoingReply(reply));return Ok(true);
-        }
-        if let Some(binding)=&self.relation_events{if let Some(notice)=super::group_event_delivery::direct(binding,owner,scope,&request)?{
-            let ticket=DirectReplyTicket{owner:self.rpc.owner().clone(),connection:self.rpc.connection_scope(),call_id:request.call_id};
-            let event=super::group_event_delivery::IncomingGroupEvent::direct(notice,ticket)?;
-            self.direct_last_id=request.call_id;self.direct_pending.insert(request.call_id,PendingDirect{magic:magic.to_vec(),response:DirectResponse::GroupEvent{fingerprint:*event.ticket().fingerprint(),deadline:event.ticket().deadline()}});
-            deliver(ProtocolEvent::GroupEvent(Box::new(event)));return Ok(true);
-        }}
         if let Some(binding)=&self.im_binding {
             if let Some(notice)=super::im_delivery::direct_message(binding,owner,scope,&request)? {
                 let incoming=self.capture_im(notice,request.call_id,magic)?;
@@ -539,26 +485,12 @@ impl ArcProtocol {
         let Some(pending)=self.direct_pending.get(&inner.call_id)else{return Ok(None);};
         let DirectResponse::Im{fingerprint,deadline}=pending.response else{return Err(CodecError::InvalidField.into());};
         if &fingerprint!=ticket.fingerprint()||deadline!=ticket.deadline()||proof.is_some_and(|proof|!proof.authorizes(ticket,Instant::now())){return Err(CodecError::InvalidField.into());}
-        let retained=super::group_event_packets::GroupEventPackets::capture_with_org(&scope,std::iter::empty(),proof.into_iter().map(|p|(ticket,p)))?;
-        let reply=if retained.is_some(){super::group_event_packets::direct_reply(inner.call_id,true)?}else{let result=encode_online_message_result(proof.is_some())?;encode_reply(inner.call_id,0,result.expose_to_transport())?};
-        let mut packets=encode_call_packets(CallKind::Reply,reply.expose_to_transport(),TLS_FRAGMENT_THRESHOLD)?;
-        if let Some(retained)=retained{for packet in &mut packets{packet.retain_group_event_packet(retained.clone());}}
+        let result=encode_online_message_result(proof.is_some())?;let reply=encode_reply(inner.call_id,0,result.expose_to_transport())?;
+        let packets=encode_call_packets(CallKind::Reply,reply.expose_to_transport(),TLS_FRAGMENT_THRESHOLD)?;
         let pending=self.direct_pending.remove(&inner.call_id).ok_or(CodecError::InvalidField)?;self.record_direct(inner.call_id,pending.magic);
         Ok(Some(OwnedCallPackets::uncharged(inner.call_id,packets)))
     }
 
-    pub(super) fn complete_group_event(&mut self,ticket:&super::group_event_delivery::GroupEventTicket,proof:Option<&super::group_event_inbox::CommittedGroupEvent>)->Result<Option<OwnedCallPackets>,ProtocolError>{
-        let scope=self.rpc.connection_scope();if self.phase()!=ArcPhase::Authenticated||!ticket.matches(self.rpc.owner(),&scope){return Ok(None);}
-        let super::im_delivery::ImReplySource::Direct(inner)=ticket.source()else{return Err(CodecError::InvalidField.into());};
-        let id=inner.request_id();let Some(pending)=self.direct_pending.get(&id)else{return Ok(None);};
-        let DirectResponse::GroupEvent{fingerprint,deadline}=pending.response else{return Err(CodecError::InvalidField.into());};
-        if &fingerprint!=ticket.fingerprint()||deadline!=ticket.deadline()||proof.is_some_and(|p|!p.authorizes(ticket,Instant::now())){return Err(CodecError::InvalidField.into());}
-        let retained=super::group_event_packets::GroupEventPackets::capture(&scope,std::iter::once((ticket,proof)))?;
-        let reply=super::group_event_packets::direct_reply(id,proof.is_some())?;
-        let mut packets=encode_call_packets(CallKind::Reply,reply.expose_to_transport(),TLS_FRAGMENT_THRESHOLD)?;
-        for packet in &mut packets{packet.retain_group_event_packet(retained.clone());}
-        let pending=self.direct_pending.remove(&id).ok_or(CodecError::InvalidField)?;self.record_direct(id,pending.magic);Ok(Some(OwnedCallPackets::uncharged(id,packets)))
-    }
     fn capture_im_status(&mut self,notice:super::im_status_delivery::ImStatusNotice,id:i32,magic:&[u8])->Result<super::im_status_delivery::IncomingImStatus,ProtocolError>{
         let ticket=DirectReplyTicket{owner:self.rpc.owner().clone(),connection:self.rpc.connection_scope(),call_id:id};
         let incoming=super::im_status_delivery::IncomingImStatus::direct(notice,ticket)?;

@@ -10,20 +10,28 @@ use std::{fmt,sync::Arc,time::{Duration,Instant}};
 use zeroize::Zeroizing;
 
 #[derive(Clone,Copy,Deserialize,Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from="StoredImConfig")]
 pub struct NativeImConfig{
     pub notification_timeout_ms:u64,
     /// Independent explicit Info DATA consumption opt-in; never an ACK/WRITE,
     /// SMS/media/SDK grant. Missing/false preserves the original Text behavior.
     #[serde(default,skip_serializing_if="no_info")]
     pub receive_info:bool,
-    /// Independent original Group/Buddy directory READ opt-in. No reception
-    /// position, user WRITE, SDK readiness or cached relationship grants it.
-    #[serde(default,skip_serializing_if="no_directory")]
-    pub directory_queries:bool,
+}
+// The removed directory opt-in may occur in a stored receiver. Never emit it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredImConfig {
+    notification_timeout_ms: u64,
+    #[serde(default)] receive_info: bool,
+    #[serde(default, rename="directory_queries")] _directory: bool,
+}
+impl From<StoredImConfig> for NativeImConfig {
+    fn from(config: StoredImConfig) -> Self {
+        Self { notification_timeout_ms: config.notification_timeout_ms, receive_info: config.receive_info }
+    }
 }
 fn no_info(value:&bool)->bool{!*value}
-fn no_directory(value:&bool)->bool{!*value}
 impl fmt::Debug for NativeImConfig{fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.write_str("NativeImConfig(<redacted>)")}}
 impl NativeImConfig{
     pub(super) fn timeout(self)->Result<Duration,CodecError>{
@@ -58,7 +66,6 @@ impl ImBinding{
     pub(super) fn deadline(&self,now:Instant)->Result<Instant,CodecError>{now.checked_add(self.config.timeout()?).ok_or(CodecError::InvalidField)}
     pub(super) fn policy(&self)->&Arc<NativeReceiverPolicy>{self.native.policy()}
     pub(super) fn receives_info(&self)->bool{self.config.receive_info}
-    pub(super) fn directory_queries(&self)->bool{self.config.directory_queries}
 }
 
 pub(super) struct ImKey{box_id:Zeroizing<Vec<u8>>,index:i64,digest:[u8;32]}
@@ -75,28 +82,24 @@ impl ImKey{
 }
 
 pub(super) enum ImPayload{Message{raw:Zeroizing<Vec<u8>>,fingerprint:[u8;32]},Notification{notification_id:u64}}
-pub(super) struct ImNotice{binding:Arc<ImBinding>,key:Arc<ImKey>,payload:ImPayload,deadline:Instant,_org_budget:Option<Arc<super::native_rpc_budget::NativeRpcReservation>>}
+pub(super) struct ImNotice{binding:Arc<ImBinding>,key:Arc<ImKey>,payload:ImPayload,deadline:Instant}
 impl fmt::Debug for ImNotice{fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.write_str("ImNotice(<redacted>)")}}
 impl ImNotice{
     pub(super) fn more(binding:Arc<ImBinding>,kind:&[u8],properties:&[RpcProperty<'_>],body:&[u8],now:Instant)->Result<Option<Self>,CodecError>{
         if !binding.matches(binding.owner(),&binding.scope()){return Ok(None);}
         if body.len()>MAX_FIELD_BYTES{return Err(CodecError::TooLarge);}
-        let org_budget=if binding.policy().org_relation_sync()&&kind==im_data::MORE_MESSAGE_KIND{
-            let headers=super::org_relation_sync::message_scratch(body)?;let peak=body.len().checked_mul(2).and_then(|n|n.checked_add(headers+std::mem::size_of::<Self>()+256)).ok_or(CodecError::TooLarge)?;
-            Some(binding.scope().reserve_native_rpc(peak)?)
-        }else{None};
         let Some(decoded)=im_data::decode_more_message(kind,properties,body)? else{return Ok(None);};
         let key=ImKey::capture(&binding,decoded.box_id,decoded.message.index);
-        let canonical=if org_budget.is_some(){decoded.message.encode_measured(body.len())?}else{decoded.message.encode()?};let raw=Zeroizing::new(canonical.expose_to_transport().to_vec());
+        let canonical=decoded.message.encode()?;let raw=Zeroizing::new(canonical.expose_to_transport().to_vec());
         let fingerprint=key.message_fingerprint(&raw);
         let deadline=now.checked_add(binding.config.timeout()?).ok_or(CodecError::InvalidField)?;
-        Ok(Some(Self{binding,key,payload:ImPayload::Message{raw,fingerprint},deadline,_org_budget:org_budget}))
+        Ok(Some(Self{binding,key,payload:ImPayload::Message{raw,fingerprint},deadline}))
     }
     pub(super) fn notification(binding:Arc<ImBinding>,notification_id:u64,properties:&[RpcProperty<'_>],now:Instant)->Result<Self,CodecError>{
         if !binding.matches(binding.owner(),&binding.scope())||notification_id==0||notification_id==i64::MAX as u64{return Err(CodecError::InvalidField);}
         let decoded=MessageKey::notification(properties)?;let key=ImKey::capture(&binding,decoded.box_id,decoded.index);
         let deadline=now.checked_add(binding.config.timeout()?).ok_or(CodecError::InvalidField)?;
-        Ok(Self{binding,key,payload:ImPayload::Notification{notification_id},deadline,_org_budget:None})
+        Ok(Self{binding,key,payload:ImPayload::Notification{notification_id},deadline})
     }
     pub(super) fn binding(&self)->&Arc<ImBinding>{&self.binding}
     pub(super) fn key(&self)->&Arc<ImKey>{&self.key}

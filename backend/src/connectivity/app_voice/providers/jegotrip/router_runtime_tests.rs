@@ -8,8 +8,35 @@ use crate::connectivity::app_voice::providers::jegotrip::{router_connector::Rout
 use tokio::net::TcpListener;
 fn owner()->AttemptOwner{let mut s=HostingSession::new("fixture-router-runtime".into());s.import(imported(),100).unwrap();s.begin_login(100).unwrap()}
 fn policy(root:&str,port:u16)->RouterPolicy{RouterPolicy::supplied(&format!("Router:tls -h 127.0.0.1 -p {port} -ri 12001;"),&[
- RouterAnchor{router_id:12001,host:"127.0.0.1",port,authority:"127.0.0.1",root,enable_sni:false}]).unwrap()}
+ RouterAnchor{router_id:12001,host:"127.0.0.1",port,authority:"127.0.0.1",root,enable_sni:false, tls_server_name: None }]).unwrap()}
 fn timeouts()->RouterTimeouts{RouterTimeouts{connect:Duration::from_secs(2),handshake:Duration::from_secs(3),partial:Duration::from_secs(1),io:Duration::from_secs(2),startup:Duration::from_secs(5)}}
+#[tokio::test]
+async fn physical_router_uses_only_the_configured_service_name_for_sni_and_san() {
+    for valid in [true, false] {
+        let cert = Certificates::generate(if valid {"DNS:service.invalid"} else {"IP:127.0.0.1"});
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let policy = RouterPolicy::supplied(&format!("Router:tls -h 127.0.0.1 -p {port} -ri 12001;"),
+            &[RouterAnchor { router_id:12001,host:"127.0.0.1",port,authority:"127.0.0.1",root:&cert.root,
+                enable_sni:true,tls_server_name:Some("service.invalid") }]).unwrap();
+        let server = cert.server_config(&tokio_rustls::rustls::version::TLS12);
+        let peer = tokio::spawn(async move {
+            let (tcp,_) = listener.accept().await.unwrap();
+            let result = tokio_rustls::TlsAcceptor::from(server).accept(tcp).await;
+            if !valid {assert!(result.is_err());return;}
+            let mut tls = result.unwrap();
+            assert_eq!(tls.get_ref().1.server_name(), Some("service.invalid"));
+            let _request = packet(&mut tls).await;
+            tls.write_all(&reply()).await.unwrap();
+            tls.flush().await.unwrap();
+            let _ = tls.read(&mut [0;1]).await;
+        });
+        let result = RouterPath::open(owner(),RpcConnectionScope::fresh(),&policy,&[],timeouts()).await;
+        if valid {assert_eq!(result.unwrap().ids(),Some((12001,12345)));}
+        else {assert!(matches!(result,Err(RouterIoError::Tls(TlsError::HandshakeFailed))));}
+        tokio::time::timeout(Duration::from_secs(5),peer).await.unwrap().unwrap();
+    }
+}
 async fn packet<S:tokio::io::AsyncRead+Unpin>(io:&mut S)->Vec<u8>{let n=io.read_u32().await.unwrap() as usize;assert!((1..16384).contains(&n));let mut v=vec![0;n];io.read_exact(&mut v).await.unwrap();v}
 fn reply()->Vec<u8>{
  let mut result=Writer::new();result.boolean(true).unwrap();result.u32(12345).unwrap();result.bytes(b"").unwrap();let result=result.finish();let rpc=encode_reply(1,0,result.expose_to_transport()).unwrap();

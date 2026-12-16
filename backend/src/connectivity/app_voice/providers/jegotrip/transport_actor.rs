@@ -33,24 +33,12 @@ use user_read::{UserReadWork,UserReadPending};
 #[path="im_send_actor.rs"]
 mod im_sends;
 use im_sends::{ImSendWork,ImSendPending};
-#[path="relation_actor.rs"]
-mod relations;
-use relations::{RelationWork,RelationPending};
-pub(super) use relations::RelationActorState;
-#[path="group_event_actor.rs"]
-mod group_event_commands;
 #[path="user_entry_actor.rs"]
 mod user_entry;
 #[path="client_user_entry_actor.rs"]
 mod client_user_entry;
 use client_user_entry::{ClientReadWork,ClientReadPending};
 pub(super) use client_user_entry::ClientReadState;
-#[path="ue_alias_actor.rs"]
-mod ue_alias;
-use ue_alias::{AliasLoginWork,AliasReadWork};
-#[path="ue_batch_actor.rs"]
-mod ue_batch;
-use ue_batch::MultiWork;
 use std::{fmt, future::poll_fn, io, pin::Pin, sync::Arc, task::Poll, time::{Duration, Instant}};
 use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWrite}, sync::{mpsc, oneshot}, task::JoinHandle};
 use zeroize::{Zeroize, Zeroizing};
@@ -173,21 +161,16 @@ impl Gateway {
 }
 
 enum Operation {
-    AliasLogin(Box<AliasLoginWork>), ReadAliases(Box<AliasReadWork>), MultiAid(Box<MultiWork>),
     Login(Login, Vec<Property>), Bootstrap(Zeroizing<Vec<u8>>, Vec<Property>), Configure(u32, Option<Binding>), ArmClientEx(Binding), ConfigureClientEx, ConfigureCalls(CallBinding), Logout(Vec<Property>),
     Swap(Vec<Property>, Option<Gateway>), CompleteBatch(ServerRequestTicket, bool), CompleteDirect(DirectReplyTicket, bool), CompleteCall(CallReplyTicket,bool,Vec<Property>),
     CompleteInvite(super::native_invite_notifications::InviteReplyTicket, bool),
     CompleteIm(Box<(super::im_delivery::ImReplyTicket,Option<super::im_inbox::CommittedIm>)>),
     CompleteImStatus(Box<(super::im_status_delivery::ImStatusTicket,Option<super::im_inbox::CommittedImStatus>)>),
-    ArmRelationEvents(super::group_events::NativeRelationEventsConfig),
-    CompleteGroupEvent(Box<(super::group_event_delivery::GroupEventTicket,Option<super::group_event_inbox::CommittedGroupEvent>)>),
     ImRead(Box<ImReadWork>),
     WriteReceived(Box<ReceivedWork>),
     GetImBinding(oneshot::Sender<Option<Arc<super::im_delivery::ImBinding>>>),
     GetImSendIdentity(oneshot::Sender<Option<Arc<super::arc_session::ImSendIdentity>>>),
     ImSend(Box<ImSendWork>),
-    GetRelationIdentity(oneshot::Sender<Option<Arc<super::arc_session::RelationIdentity>>>),
-    RelationUpdate(Box<RelationWork>),
     GetUserEntryAuth(oneshot::Sender<Option<Box<super::arc_session::UserEntryAuth>>>),
     ClientUserEntry(Box<ClientReadWork>),
     UserMarkRead(Box<UserReadWork>),
@@ -201,7 +184,6 @@ impl Operation {
             Self::Login(login, routing) => [&login.identity, &login.domain, &login.selector, &login.phone, &login.key,
                 &login.domain_id, &login.application_id, &login.cc].iter().map(|v| v.len()).sum::<usize>()
                 + login.properties.iter().chain(routing).map(|p| p.key.len() + p.value.len()).sum::<usize>(),
-            Self::AliasLogin(work)=>work.bytes(), Self::ReadAliases(work)=>work.bytes(), Self::MultiAid(work)=>work.bytes(),
             Self::Bootstrap(key, routing) => key.len() + routing.iter().map(|p| p.key.len() + p.value.len()).sum::<usize>(),
             Self::Logout(routing) | Self::GetOffline(_, routing) => routing.iter().map(|p| p.key.len() + p.value.len()).sum(),
             Self::Configure(_, incoming) => incoming.as_ref().map_or(0, |b| b.object.len() + b.domain.len() + b.receiver.len()),
@@ -210,16 +192,14 @@ impl Operation {
                     + g.metadata.iter().map(|p| p.key.len() + p.value.len()).sum::<usize>()),
             Self::ConfigureClientEx | Self::CompleteBatch(_, _) | Self::CompleteDirect(_, _) | Self::CompleteOfflineHint(_, _) | Self::CompleteInvite(_, _) | Self::CompleteIm(_) | Self::CompleteImStatus(_) => 0,
             Self::ConfigureCalls(binding)=>binding.object.len()+binding.domain.len(),
-            Self::ArmRelationEvents(_)|Self::CompleteGroupEvent(_)=>0,
             Self::ConfigureNativeReceivers(_) => 0,
             Self::ArmNativeReceivers(setup) => setup.retained_bytes(),
             Self::ImRead(work)=>work.query.retained_bytes(),
             Self::WriteReceived(work)=>work.permit.query().retained_bytes(),
-            Self::GetImBinding(_)|Self::GetUserEntryAuth(_)|Self::GetImSendIdentity(_)|Self::GetRelationIdentity(_)=>0,
+            Self::GetImBinding(_)|Self::GetUserEntryAuth(_)|Self::GetImSendIdentity(_)=>0,
             Self::ClientUserEntry(work)=>work.query.retained_bytes()+work.routing.iter().map(|p|p.key.len()+p.value.len()).sum::<usize>(),
             Self::UserMarkRead(work)=>work.permit.label().len()+96,
             Self::ImSend(work)=>work.permit.retained_bytes(),
-            Self::RelationUpdate(work)=>work.permit.retained_bytes(),
             Self::ArmClientEx(binding)=>binding.object.len()+binding.domain.len()+binding.receiver.len(),
             Self::CompleteCall(_,_,properties)|Self::ConfigureCallControl(properties)|Self::Call(_,_,properties,_)=>properties.iter().map(|p|p.key.len()+p.value.len()).sum(),
         }
@@ -629,9 +609,7 @@ impl<I> Actor<I> where I: AsyncRead + AsyncWrite + Unpin + Send + 'static {
         let result = if result==RuntimeError::Closed{self.user_write_close_reason().unwrap_or(result)}else{result};
         let result = if result==RuntimeError::Closed{self.received_write_close_reason().unwrap_or(result)}else{result};
         let result = if result==RuntimeError::Closed{self.im_send_close_reason().unwrap_or(result)}else{result};
-        let result = if result==RuntimeError::Closed{self.relation_close_reason().unwrap_or(result)}else{result};
         let result = if self.scope.session_revoked() { RuntimeError::SessionRevoked } else { result };
-        self.backend.relation_actor_state_mut().finish(result);
         self.scope.close(); self.backend.close(); if let Some(tls)=&mut self.tls{tls.close();}
         if let Some(common)=&mut self.common{common.close();}self.common=None;self.io = None; self.commands.close();
         while let Ok(command) = self.commands.try_recv() { let _ = command.completion.send(Err(RuntimeError::Closed)); }
@@ -642,7 +620,6 @@ impl<I> Actor<I> where I: AsyncRead + AsyncWrite + Unpin + Send + 'static {
         self.retire_received_writes(now);
         self.retire_user_read_writes(now);
         self.retire_im_sends(now);
-        self.retire_relation_updates(now);
         let retired=self.im_pending.iter().filter_map(|(&id,p)|{
             if p.interest.is_retired()||p.reply.is_closed()||!p.gate.live(){Some((id,RuntimeError::Cancelled))}
             else if now>=p.deadline{Some((id,RuntimeError::Timeout))}else{None}
@@ -728,7 +705,6 @@ impl<I> Actor<I> where I: AsyncRead + AsyncWrite + Unpin + Send + 'static {
         self.deliver_received_replies(outcome)?;
         self.deliver_user_read_replies(outcome)?;
         self.deliver_im_send_replies(outcome)?;
-        self.deliver_relation_replies(outcome)?;
         // Keep the original wait (and its deadline) installed while every
         // outgoing reply and visible event from this delivery can still fail.
         // A semantic true followed by an IO/queue error is not an open-IO
@@ -745,7 +721,6 @@ impl<I> Actor<I> where I: AsyncRead + AsyncWrite + Unpin + Send + 'static {
                 if let Some(error) = error { return Err(error); }
             }
         }
-        self.finish_alias_delivery(outcome);self.finish_multi(outcome);
         outcome
     }
     async fn deliver_events(&mut self, events: Vec<OfflineEvent>, unhosting_accepted: &mut bool,call_replies:&mut Vec<OwnedCallOperationReply>) -> Result<(), RuntimeError> {
@@ -815,11 +790,10 @@ impl<I> Actor<I> where I: AsyncRead + AsyncWrite + Unpin + Send + 'static {
         if self.unhosting_pending.is_some() && matches!(&command.operation,Operation::CompleteImStatus(data) if data.1.is_some()){
             let _=command.completion.send(Err(RuntimeError::Closed));return Ok(());
         }
-        if self.unhosting_pending.is_some()&&matches!(&command.operation,Operation::CompleteGroupEvent(data)if data.1.is_some()){let _=command.completion.send(Err(RuntimeError::Closed));return Ok(());}
-        if self.logout_pending.is_some() || self.unhosting_pending.is_some() && !matches!(&command.operation, Operation::CompleteGroupEvent(_)|Operation::Swap(_, None) | Operation::CompleteBatch(_, _) | Operation::CompleteDirect(_, _) | Operation::CompleteCall(_,_,_) | Operation::CompleteOfflineHint(_, _) | Operation::CompleteInvite(_, _) | Operation::CompleteIm(_) | Operation::CompleteImStatus(_)) {
+        if self.logout_pending.is_some() || self.unhosting_pending.is_some() && !matches!(&command.operation, Operation::Swap(_, None) | Operation::CompleteBatch(_, _) | Operation::CompleteDirect(_, _) | Operation::CompleteCall(_,_,_) | Operation::CompleteOfflineHint(_, _) | Operation::CompleteInvite(_, _) | Operation::CompleteIm(_) | Operation::CompleteImStatus(_)) {
             let _ = command.completion.send(Err(RuntimeError::Closed)); return Ok(());
         }
-        if !matches!(&command.operation, Operation::ArmClientEx(_) | Operation::ArmNativeReceivers(_) | Operation::ArmRelationEvents(_)) && self.common.is_none() && self.tls.as_ref().is_none_or(|tls|tls.phase()!=TlsPhase::Verified) {
+        if !matches!(&command.operation, Operation::ArmClientEx(_) | Operation::ArmNativeReceivers(_)) && self.common.is_none() && self.tls.as_ref().is_none_or(|tls|tls.phase()!=TlsPhase::Verified) {
             let _ = command.completion.send(Err(RuntimeError::Tls(TlsError::NotReady))); return Ok(());
         }
         let mut invite_claims = match &command.operation { Operation::CompleteInvite(ticket, true) => {
@@ -836,26 +810,14 @@ impl<I> Actor<I> where I: AsyncRead + AsyncWrite + Unpin + Send + 'static {
             if !proof.authorizes(&data.0,now){let _=command.completion.send(Err(RuntimeError::Scope));return Ok(());}
             im_gates.push(proof.gate());let end=data.0.deadline();invite_deadline=Some(invite_deadline.map_or(end,|original|original.min(end)));
         }}
-        if let Operation::CompleteGroupEvent(data)=&command.operation{if let Some(proof)=&data.1{
-            if !proof.authorizes(&data.0,now){let _=command.completion.send(Err(RuntimeError::Scope));return Ok(());}
-            im_gates.push(proof.gate());let end=data.0.deadline();invite_deadline=Some(invite_deadline.map_or(end,|original|original.min(end)));
-        }}
-        if matches!(&command.operation, Operation::Swap(_, _) | Operation::ClientUserEntry(_) | Operation::ReadAliases(_) | Operation::MultiAid(_)) {
+        if matches!(&command.operation, Operation::Swap(_, _) | Operation::ClientUserEntry(_)) {
             let (gates,deadline)=self.backend.im_write_guard();im_gates.extend(gates);
             if let Some(deadline)=deadline{invite_deadline=Some(invite_deadline.map_or(deadline,|original|original.min(deadline)));}
             let (claims, deadline) = self.backend.invite_write_guard(); invite_claims.extend(claims);
             if let Some(deadline) = deadline { invite_deadline = Some(invite_deadline.map_or(deadline, |original| original.min(deadline))); }
         }
-        if let Operation::MultiAid(work)=&command.operation{
-            let end=command.admitted.checked_add(self.policy.rpc_timeout.min(Duration::from_secs(30))).ok_or(RuntimeError::Timeout)?.min(work.deadline());
-            if now>=end{if let Operation::MultiAid(work)=command.operation{work.reject(super::user_entry_rpc::UserEntryError::Timeout);}let _=command.completion.send(Err(RuntimeError::Timeout));return Ok(());}
-        }
-        if let Operation::ReadAliases(work)=&command.operation {
-            let end=command.admitted.checked_add(self.policy.rpc_timeout.min(Duration::from_secs(30))).ok_or(RuntimeError::Timeout)?.min(work.deadline());
-            if now>=end {if let Operation::ReadAliases(work)=command.operation{work.reject(RuntimeError::Timeout);}let _=command.completion.send(Err(RuntimeError::Timeout));return Ok(());}
-        }
         let native_deadline=if self.common.is_some(){
-            let wait=if matches!(&command.operation,Operation::Login(..)|Operation::AliasLogin(_)){Duration::from_secs(90)}else{self.policy.rpc_timeout};
+            let wait=if matches!(&command.operation,Operation::Login(..)){Duration::from_secs(90)}else{self.policy.rpc_timeout};
             let mut end=command.admitted.checked_add(wait).ok_or(RuntimeError::Timeout)?;
             if self.backend.phase()!=ArcPhase::Authenticated{if let Some(attempt)=self.native_attempt_end{end=end.min(attempt);}}
             if now>=end{let _=command.completion.send(Err(RuntimeError::Timeout));return Err(RuntimeError::Timeout);}Some(end)
@@ -863,32 +825,15 @@ impl<I> Actor<I> where I: AsyncRead + AsyncWrite + Unpin + Send + 'static {
         let native_deadline = match (native_deadline, invite_deadline) {
             (Some(original), Some(invite)) => Some(original.min(invite)), (None, Some(invite)) => Some(invite), (original, None) => original,
         };
-        // Directory preparation owns an earlier absolute deadline. Queuing or
-        // controller waits may clip it, never restart its timeout on admission.
-        let native_deadline=match &command.operation{Operation::ImRead(work)=>native_deadline.map(|end|work.query.clipped_deadline(end)),_=>native_deadline};
         if native_deadline.is_some_and(|deadline| now >= deadline) { let _ = command.completion.send(Err(RuntimeError::Timeout)); return Ok(()); }
-        if self.pending.len() >= MAX_PENDING_RPC && matches!(&command.operation, Operation::Login(_, _) | Operation::Bootstrap(_, _) | Operation::Swap(_, _) | Operation::Call(_,_,_,_) | Operation::GetOffline(_, _) | Operation::ImRead(_) | Operation::WriteReceived(_) | Operation::UserMarkRead(_) | Operation::ImSend(_) | Operation::ClientUserEntry(_) | Operation::ReadAliases(_) | Operation::AliasLogin(_) | Operation::MultiAid(_)) {
+        if self.pending.len() >= MAX_PENDING_RPC && matches!(&command.operation, Operation::Login(_, _) | Operation::Bootstrap(_, _) | Operation::Swap(_, _) | Operation::Call(_,_,_,_) | Operation::GetOffline(_, _) | Operation::ImRead(_) | Operation::WriteReceived(_) | Operation::UserMarkRead(_) | Operation::ImSend(_) | Operation::ClientUserEntry(_)) {
             let _ = command.completion.send(Err(RuntimeError::Backpressure)); return Ok(());
         }
-        let is_response = matches!(&command.operation, Operation::CompleteGroupEvent(_)|Operation::CompleteDirect(_, _) | Operation::CompleteCall(_,_,_) | Operation::CompleteOfflineHint(_, _) | Operation::CompleteInvite(_, _) | Operation::CompleteIm(_) | Operation::CompleteImStatus(_));
+        let is_response = matches!(&command.operation, Operation::CompleteDirect(_, _) | Operation::CompleteCall(_,_,_) | Operation::CompleteOfflineHint(_, _) | Operation::CompleteInvite(_, _) | Operation::CompleteIm(_) | Operation::CompleteImStatus(_));
         let is_logout = matches!(&command.operation, Operation::Logout(_));
-        let mut unhosting_sequence = None;let mut call_wait=None;let mut im_wait=None;let mut received_wait=None;let mut user_wait=None;let mut send_wait=None;let mut relation_wait=None;let mut client_wait=None;let mut alias_wait=None;let mut multi_wait=None;
+        let mut unhosting_sequence = None;let mut call_wait=None;let mut im_wait=None;let mut received_wait=None;let mut user_wait=None;let mut send_wait=None;let mut client_wait=None;
         let elapsed_ms = self.elapsed_ms(now);
         let prepared = match command.operation {
-            Operation::AliasLogin(work)=>self.prepare_alias_login(*work),
-            Operation::MultiAid(work)=>match Box::pin(self.prepare_multi(*work,native_deadline,elapsed_ms)).await{
-                Ok((packets,wait))=>{multi_wait=Some(wait);Ok(packets)},Err(e)=>{let _=command.completion.send(Err(e));return Ok(());}
-            },
-            Operation::ReadAliases(work)=>match Box::pin(self.prepare_alias_read(*work,native_deadline,elapsed_ms)).await{
-                Ok((packets,wait))=>{alias_wait=Some(wait);Ok(packets)},
-                Err(error)=>{let _=command.completion.send(Err(error));return Ok(());}
-            },
-            Operation::ArmRelationEvents(config)=>{let result=self.backend.arm_relation_events(config).map_err(|_|RuntimeError::InvalidConfiguration);if command.completion.send(result.map(|()|RuntimeReceipt::new(self.owner.clone(),self.scope.clone(),None))).is_err(){return Err(RuntimeError::Cancelled);}return Ok(());}
-            Operation::CompleteGroupEvent(data)=>{match self.backend.complete_group_event(&data.0,data.1.as_ref()){
-                Ok(Some(super::offline_backend::CallCompletion::Direct(p)))=>Ok(p),
-                Ok(Some(super::offline_backend::CallCompletion::BatchQueued))=>{if command.completion.send(Ok(RuntimeReceipt::new(self.owner.clone(),self.scope.clone(),None))).is_err(){return Err(RuntimeError::Cancelled);}return Ok(());},
-                _=>{let _=command.completion.send(Err(RuntimeError::Protocol));return Ok(());}
-            }}
             Operation::Configure(epoch, incoming) => {
                 let result = self.backend.configure(epoch, incoming.as_ref().map(Binding::borrowed)).map_err(|_| RuntimeError::Protocol);
                 let receipt = result.map(|()| RuntimeReceipt::new(self.owner.clone(), self.scope.clone(), None));
@@ -978,12 +923,6 @@ impl<I> Actor<I> where I: AsyncRead + AsyncWrite + Unpin + Send + 'static {
             }
             Operation::ImSend(work)=>{let deadline=native_deadline.ok_or(RuntimeError::Timeout)?.min(work.permit.deadline());if self.common.is_none()||!work.permit.matches(&self.owner,&self.scope)||work.reply.is_closed(){work.permit.cancel();let _=work.reply.send(Err(RuntimeError::Scope));let _=command.completion.send(Err(RuntimeError::Scope));return Ok(());}match self.backend.prepare_im_send(work.permit.clone(),deadline){Ok(p)=>{send_wait=Some(*work);Ok(p)},Err(_)=>{work.permit.cancel();let _=work.reply.send(Err(RuntimeError::InvalidConfiguration));let _=command.completion.send(Err(RuntimeError::InvalidConfiguration));return Ok(());}}}
             Operation::GetImSendIdentity(reply)=>{let identity=if self.common.is_some(){self.backend.captured_send_identity().ok()}else{None};let _=reply.send(identity);let _=command.completion.send(Ok(RuntimeReceipt::new(self.owner.clone(),self.scope.clone(),None)));return Ok(());}
-            Operation::GetRelationIdentity(reply)=>{let identity=if self.common.is_some(){self.backend.captured_relation_identity().ok()}else{None};let _=reply.send(identity);let _=command.completion.send(Ok(RuntimeReceipt::new(self.owner.clone(),self.scope.clone(),None)));return Ok(());}
-            Operation::RelationUpdate(work)=>{
-                let deadline=native_deadline.ok_or(RuntimeError::Timeout)?.min(work.permit.deadline());
-                if self.common.is_none()||!work.permit.matches(&self.owner,&self.scope)||work.reply.is_closed(){work.permit.cancel();let _=work.reply.send(Err(RuntimeError::Scope));let _=command.completion.send(Err(RuntimeError::Scope));return Ok(());}
-                match self.backend.prepare_relation_update(work.permit.clone(),deadline){Ok(p)=>{relation_wait=Some(*work);Ok(p)},Err(_)=>{work.permit.cancel();let _=work.reply.send(Err(RuntimeError::InvalidConfiguration));let _=command.completion.send(Err(RuntimeError::InvalidConfiguration));return Ok(());}}
-            }
             Operation::GetImBinding(reply)=>{
                 let binding=if self.common.is_some(){self.backend.captured_im_binding()}else{None};
                 let _=reply.send(binding);let _=command.completion.send(Ok(RuntimeReceipt::new(self.owner.clone(),self.scope.clone(),None)));return Ok(());
@@ -1085,7 +1024,7 @@ impl<I> Actor<I> where I: AsyncRead + AsyncWrite + Unpin + Send + 'static {
             Err(_) => { let _ = command.completion.send(Err(RuntimeError::Protocol)); return Ok(()); }
         };
         if let Some(work)=&im_wait{
-            if !work.query.buddy_context_current(&self.owner,&self.scope,&work.gate)||!work.query.created_context_current(&self.owner,&self.scope,&work.gate)||!work.interest.begin_write(&work.gate){self.backend.retire_im_read(packets.call_id);let _=command.completion.send(Err(RuntimeError::Cancelled));return Ok(());}
+            if !work.interest.begin_write(&work.gate){self.backend.retire_im_read(packets.call_id);let _=command.completion.send(Err(RuntimeError::Cancelled));return Ok(());}
             im_gates.push(work.gate.clone());
         }
         let read_interest=im_wait.as_ref().map(|work|work.interest.clone());
@@ -1101,30 +1040,16 @@ impl<I> Actor<I> where I: AsyncRead + AsyncWrite + Unpin + Send + 'static {
         let user_interest=user_wait.as_ref().map(|work|work.permit.clone());
         if let Some(work)=&send_wait{if !work.permit.begin_write(packets.call_id){work.permit.cancel();self.backend.retire_im_send(packets.call_id);let _=command.completion.send(Err(RuntimeError::Cancelled));return Ok(());}im_gates.push(work.permit.gate());im_gates.push(work.permit.parent_gate());}
         let send_interest=send_wait.as_ref().map(|work|work.permit.clone());
-        if let Some(work)=&relation_wait{
-            // Mixed starts only in the retained Router poll wrapper. Merely
-            // encoding a positive ID is not a possible physical write.
-            if !work.permit.mixed_physical_write()&&!work.permit.begin_write(packets.call_id){work.permit.cancel();self.backend.retire_relation_update(packets.call_id);let _=command.completion.send(Err(RuntimeError::Cancelled));return Ok(());}
-            im_gates.push(work.permit.gate());im_gates.push(work.permit.parent_gate());
-        }
-        let relation_interest=relation_wait.as_ref().map(|work|work.permit.clone());
-        let native_deadline=if let Some(work)=&relation_wait{Some(native_deadline.ok_or(RuntimeError::Timeout)?.min(work.permit.deadline()))}else if let Some(work)=&send_wait{Some(native_deadline.ok_or(RuntimeError::Timeout)?.min(work.permit.deadline()))}else if let Some(work)=&received_wait{Some(work.permit.effective_deadline(native_deadline.ok_or(RuntimeError::Timeout)?))}else if let Some(work)=&user_wait{Some(native_deadline.ok_or(RuntimeError::Timeout)?.min(work.permit.deadline()))}else{native_deadline};
+        let native_deadline=if let Some(work)=&send_wait{Some(native_deadline.ok_or(RuntimeError::Timeout)?.min(work.permit.deadline()))}else if let Some(work)=&received_wait{Some(work.permit.effective_deadline(native_deadline.ok_or(RuntimeError::Timeout)?))}else if let Some(work)=&user_wait{Some(native_deadline.ok_or(RuntimeError::Timeout)?.min(work.permit.deadline()))}else{native_deadline};
         if is_logout { self.pending.retain(|id, _| self.backend.is_pending(*id)); }
         // Keep one heap-owned transport future, not two large inline copies
         // in the new guarded/legacy branches. Standard test stack and all IO
         // deadlines/gates remain unchanged, including when Invite is absent.
-        let read_owned_frame=multi_wait.is_some()||client_wait.is_some()||alias_wait.is_some()||packets.client_only();
+        let read_owned_frame=client_wait.is_some()||packets.client_only();
         // This actor still owns and Joins the indivisible frame. READ waiter
         // retirement does not abort it; existing mixed WRITE gates still do.
         #[cfg(test)]
         if let Some((_,work))=&client_wait{if let Some(test)=work.query.action().client_io_test(){if test.is_prefix(){self.common.as_mut().ok_or(RuntimeError::Closed)?.gate_client_read_test(test);}}}
-        #[cfg(test)] if let Some(wait)=&alias_wait{self.alias_prefix_test(wait)?;}
-        #[cfg(test)] if let Some(wait)=&multi_wait{self.multi_prefix_test(wait)?;}
-        #[cfg(test)]
-        if let Some(test)=relation_wait.as_ref().and_then(|w|w.permit.mixed_prefix()){
-            test.after_admission(packets.call_id,&self.scope).await;
-            self.common.as_mut().ok_or(RuntimeError::Closed)?.gate_client_read_test(test);
-        }
         let completion=if read_owned_frame{None}else{Some(&mut command.completion)};
         let mut sending = Box::pin(self.send_packets(&packets.packets,completion,native_deadline));
         let sent = if !invite_claims.is_empty() || !im_gates.is_empty() {
@@ -1140,7 +1065,6 @@ impl<I> Actor<I> where I: AsyncRead + AsyncWrite + Unpin + Send + 'static {
                     _=async{if let Some(permit)=&received_interest{permit.cancelled().await;}else{std::future::pending::<()>().await;}},if received_interest.is_some()=>{},
                     _=async{if let Some(permit)=&user_interest{permit.cancelled().await;}else{std::future::pending::<()>().await;}},if user_interest.is_some()=>{},
                     _=async{if let Some(permit)=&send_interest{permit.cancelled().await;}else{std::future::pending::<()>().await;}},if send_interest.is_some()=>{},
-                    _=async{if let Some(permit)=&relation_interest{permit.cancelled().await;}else{std::future::pending::<()>().await;}},if relation_interest.is_some()=>{},
                 }
             };
             tokio::select! { biased;
@@ -1153,25 +1077,12 @@ impl<I> Actor<I> where I: AsyncRead + AsyncWrite + Unpin + Send + 'static {
             if let Some(work)=&received_wait{work.permit.cancel();}
             if let Some(work)=&user_wait{work.permit.cancel();}
             if let Some(work)=&send_wait{work.permit.cancel();}
-            if let Some(work)=&relation_wait{work.permit.cancel();}
             self.backend.retire_request(packets.call_id); let _ = command.completion.send(Err(error)); return Err(error);
         }
         let rpc_deadline=native_deadline.unwrap_or(Instant::now().checked_add(self.policy.rpc_timeout).ok_or(RuntimeError::Timeout)?);
-        if packets.client_only()||client_wait.is_some()&&!packets.has_business_work()||alias_wait.is_some()&&!packets.has_business_work(){
+        if packets.client_only()||client_wait.is_some()&&!packets.has_business_work(){
             let mut sequences=packets.client_sequences();if let Some((sequence,_))=&client_wait{if !sequences.contains(sequence){sequences.push(*sequence);}}
             self.backend.client_read_state_mut().client_read_outer.insert(packets.call_id,sequences);
-        }
-        if let Some(wait)=multi_wait{
-            if !packets.multi_only(){self.pending.insert(packets.call_id,rpc_deadline);}
-            self.retain_multi(wait);let _=command.completion.send(Ok(RuntimeReceipt::new(self.owner.clone(),self.scope.clone(),Some(packets.call_id))));self.retire_client_reads(Instant::now());return Ok(());
-        }
-        if let Some(wait)=alias_wait{
-            // READ-result timeout is independent after full physical submission;
-            // mixed work still owns the existing fatal outer/IO deadline.
-            if !packets.alias_only(){self.pending.insert(packets.call_id,rpc_deadline);}
-            self.retain_alias_pending(wait);
-            let _=command.completion.send(Ok(RuntimeReceipt::new(self.owner.clone(),self.scope.clone(),Some(packets.call_id))));
-            self.retire_client_reads(Instant::now());return Ok(());
         }
         if let Some((sequence,work))=client_wait{
             self.pending.insert(packets.call_id,rpc_deadline);
@@ -1209,12 +1120,7 @@ impl<I> Actor<I> where I: AsyncRead + AsyncWrite + Unpin + Send + 'static {
             if command.completion.send(Ok(RuntimeReceipt::new(self.owner.clone(),self.scope.clone(),Some(packets.call_id)))).is_err(){self.retire_user_read_writes(Instant::now());return Err(RuntimeError::Cancelled);}return Ok(());
         }
         if let Some(work)=send_wait{if !work.permit.submitted()||!work.permit.current(packets.call_id)||work.reply.is_closed(){work.permit.cancel();self.backend.retire_im_send(packets.call_id);let _=work.reply.send(Err(RuntimeError::Cancelled));let _=command.completion.send(Err(RuntimeError::Cancelled));return Err(RuntimeError::Cancelled);}self.pending.insert(packets.call_id,rpc_deadline);self.im_send_pending.insert(packets.call_id,ImSendPending{permit:work.permit,deadline:rpc_deadline,reply:work.reply});if command.completion.send(Ok(RuntimeReceipt::new(self.owner.clone(),self.scope.clone(),Some(packets.call_id)))).is_err(){self.retire_im_sends(Instant::now());return Err(RuntimeError::Cancelled);}return Ok(());}
-        if let Some(work)=relation_wait{
-            if !work.permit.submitted()||!work.permit.current(packets.call_id)||work.reply.is_closed(){work.permit.cancel();self.backend.retire_relation_update(packets.call_id);let _=work.reply.send(Err(RuntimeError::Cancelled));let _=command.completion.send(Err(RuntimeError::Cancelled));return Err(RuntimeError::Cancelled);}
-            self.pending.insert(packets.call_id,rpc_deadline);self.backend.relation_actor_state_mut().pending.insert(packets.call_id,RelationPending{permit:work.permit,deadline:rpc_deadline,reply:work.reply});
-            if command.completion.send(Ok(RuntimeReceipt::new(self.owner.clone(),self.scope.clone(),Some(packets.call_id)))).is_err(){self.retire_relation_updates(Instant::now());return Err(RuntimeError::Cancelled);}return Ok(());
-        }
-        if !is_response && !packets.alias_only() && !packets.multi_only() { self.pending.insert(packets.call_id,rpc_deadline); }
+        if !is_response { self.pending.insert(packets.call_id,rpc_deadline); }
         if let Some((ticket,operation,completion))=call_wait{
             self.call_pending.insert(packets.call_id,CallPending{ticket,operation,deadline:rpc_deadline,completion});
         }

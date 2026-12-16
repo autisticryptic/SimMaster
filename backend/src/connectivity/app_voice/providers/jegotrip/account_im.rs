@@ -6,9 +6,6 @@ use std::collections::BTreeMap;
 #[path="account_im_status.rs"]
 mod statuses;
 pub(super) use statuses::delivery as status_delivery;
-#[path="account_group_events.rs"]
-mod group_events;
-pub(super) use group_events::delivery as group_event_delivery;
 #[cfg(test)]
 pub(super) use statuses::test_entry_descriptors;
 const MAX_GROUPS:usize=64;
@@ -18,22 +15,16 @@ const MAX_EARLY:usize=16;
 const INVALID:&str="app_account_im_scope_invalid";
 const FULL:&str="app_account_im_backpressure";
 struct Group{fingerprint:[u8;32],key:[u8;32],deadline:Instant,context:ImInboxScope,pending:Option<ImPendingAssociation>,holders:VecDeque<Box<IncomingImDelivery>>,outcome:Option<Option<CommittedIm>>}
-pub(super) struct State{early:VecDeque<Box<IncomingImDelivery>>,early_status:VecDeque<Box<super::super::im_status_delivery::IncomingImStatus>>,early_group_events:VecDeque<Box<super::super::group_event_delivery::IncomingGroupEvent>>,early_bytes:usize,ordered:VecDeque<Box<IncomingImDelivery>>,received_spans:VecDeque<super::super::im_inbox::GapCommitted>,groups:BTreeMap<u64,Group>,holders:usize,bytes:usize}
-impl Default for State{fn default()->Self{Self{early:VecDeque::new(),early_status:VecDeque::new(),early_group_events:VecDeque::new(),early_bytes:0,ordered:VecDeque::new(),received_spans:VecDeque::new(),groups:BTreeMap::new(),holders:0,bytes:0}}}
-impl State{pub(super) fn clear(&mut self){self.early.clear();self.early_status.clear();self.early_group_events.clear();self.early_bytes=0;self.ordered.clear();self.received_spans.clear();self.groups.clear();self.holders=0;self.bytes=0;}
+pub(super) struct State{early:VecDeque<Box<IncomingImDelivery>>,early_status:VecDeque<Box<super::super::im_status_delivery::IncomingImStatus>>,early_bytes:usize,ordered:VecDeque<Box<IncomingImDelivery>>,received_spans:VecDeque<super::super::im_inbox::GapCommitted>,groups:BTreeMap<u64,Group>,holders:usize,bytes:usize}
+impl Default for State{fn default()->Self{Self{early:VecDeque::new(),early_status:VecDeque::new(),early_bytes:0,ordered:VecDeque::new(),received_spans:VecDeque::new(),groups:BTreeMap::new(),holders:0,bytes:0}}}
+impl State{pub(super) fn clear(&mut self){self.early.clear();self.early_status.clear();self.early_bytes=0;self.ordered.clear();self.received_spans.clear();self.groups.clear();self.holders=0;self.bytes=0;}
     pub(super) fn next_received_span(&mut self)->Option<super::super::im_inbox::GapCommitted>{self.received_spans.pop_front()}
     pub(super) fn clear_received_spans(&mut self){self.received_spans.clear();}
 }
 fn context(run:&ManagedRun,delivery:&IncomingImDelivery)->Result<ImInboxScope,&'static str>{
     if !run.accepting.load(Ordering::SeqCst)||!run.im_gate.live()||!run.backend.im_messages_enabled(){return Err(INVALID);}
     run.configuration_current()?;
-    ImInboxScope::original(run.run_token.clone(),delivery.notice().binding().clone(),run.im_gate.clone())?.with_org_context(org_context(run,delivery.notice().binding())?)
-}
-pub(super) fn org_context(run:&ManagedRun,binding:&Arc<super::super::im_delivery::ImBinding>)->Result<Option<Arc<super::super::org_relation_inbox::OrgContext>>,&'static str>{
-    if !binding.policy().org_relation_sync(){return Ok(None);}
-    if !run.backend.original_scope(binding.owner()).is_some_and(|s|s.matches(&binding.scope())){return Err(INVALID);}
-    let configuration=run.relation_configuration.clone().ok_or(INVALID)?;
-    super::super::org_relation_inbox::OrgContext::original(run.database.clone(),run.run_token.clone(),binding.clone(),run.im_gate.clone(),configuration).map(Some)
+    ImInboxScope::original(run.run_token.clone(),delivery.notice().binding().clone(),run.im_gate.clone())
 }
 async fn complete(run:&ManagedRun,delivery:&IncomingImDelivery,proof:Option<&CommittedIm>,deadline:Instant)->Result<(),&'static str>{
     if !run.accepting.load(Ordering::SeqCst)||!run.im_gate.live(){return Err(INVALID);}
@@ -126,7 +117,7 @@ pub(super) async fn delivery(run:&ManagedRun,phase:Phase,state:&mut State,delive
     if !run.accepting.load(Ordering::SeqCst)||!run.backend.im_messages_enabled(){return Err(INVALID);}
     if phase==Phase::HostingPending{
         let bytes=state.early_bytes.checked_add(delivery.bytes()).ok_or(FULL)?;
-        if state.early.len()+state.early_status.len()+state.early_group_events.len()>=MAX_EARLY||bytes>MAX_BYTES{return Err(FULL);}
+        if state.early.len()+state.early_status.len()>=MAX_EARLY||bytes>MAX_BYTES{return Err(FULL);}
         state.early.push_back(delivery);state.early_bytes=bytes;return Ok(());
     }
     if phase!=Phase::Hosted{return complete(run,&delivery,None,delivery.ticket().deadline()).await;}
@@ -139,7 +130,6 @@ pub(super) async fn drive(run:&ManagedRun,phase:Phase,state:&mut State)->Result<
         let bytes=delivery.bytes();consume(run,state,delivery).await?;state.early_bytes=state.early_bytes.checked_sub(bytes).ok_or(INVALID)?;
     }
     statuses::drive(run,state).await?;
-    group_events::drive(run,state).await?;
     drain(run,state).await
 }
 /// Read records settle only matching already-admitted original notifications.

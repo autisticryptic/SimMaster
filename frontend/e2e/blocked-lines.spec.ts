@@ -1,5 +1,43 @@
 import { test, expect } from '@playwright/test'
 
+test('Jegotrip occupies the selected line only and shows actual receiver progress', async ({ page }) => {
+  const mutations: string[] = []
+  const modem = { line_id: 'line-usb', line_kind: 'baseband', manufacturer: 'Phone fixture', model: 'Test',
+    slot_label: '物理卡槽', display_order: 1, uim_slot: 1, present: true, state: 'connected', sim_iccid: '' }
+  const hardware = { modem, profile: { enabled: true, vowifi: { enabled: false }, trunk: { enabled: false } },
+    runtime: { registered: false, connection_attempts: [], profile_attempt_results: [] } }
+  const receiver = { provider_id: 'app_voice', line_id: 'app-account-test', revision: 1, phase: 'hosted',
+    incoming_message_ready: true, incoming_call_ready: false, io_cleanup_required: true }
+  const summary = { account_id: 'fixture-A', masked_number: '***1234', masked_login_name: 'A***',
+    voice_line_id: receiver.line_id, last_authenticated_at: 1 }
+  await page.route('**/*', async route => {
+    const request = route.request(), url = new URL(request.url())
+    if (url.hostname !== '127.0.0.1') return route.abort()
+    if (!url.pathname.startsWith('/api/')) return route.continue()
+    if (request.method() !== 'GET') { mutations.push(url.pathname); return route.abort() }
+    const data = url.pathname === '/api/cellular-ims/lines' ? [hardware]
+      : url.pathname === '/api/jegotrip/accounts' ? [summary, { ...summary, account_id: 'fixture-B', masked_number: '***4321', voice_line_id: null }]
+        : url.pathname === '/api/non-3gpp/accounts' ? [receiver] : []
+    return route.fulfill({ json: { status: 'ok', data } })
+  })
+  await page.goto('/e2e/fixtures/lines.html')
+  await expect(page.getByTestId('original-basic-info')).toBeVisible()
+  const panel = page.getByTestId('jegotrip-line')
+  await expect(panel).toHaveCount(0)
+  await page.getByRole('button', { name: /无忧行.*1234/ }).click()
+  await expect(panel.getByText('无忧行 · ***1234')).toBeVisible()
+  await expect(panel.getByText('短信就绪')).toBeVisible()
+  await expect(panel.getByText('来电未就绪')).toBeVisible()
+  await expect(page.getByRole('tab', { name: 'IMS 与 Trunk' })).toHaveCount(0)
+  await page.getByRole('button', { name: /无忧行.*4321/ }).click()
+  await expect(panel.getByText(/尚未关联接收器/)).toBeVisible()
+  await expect(panel.getByText('短信就绪')).toHaveCount(0)
+  await page.getByRole('button', { name: /Phone fixture/ }).click()
+  await expect(page.getByTestId('original-basic-info')).toBeVisible()
+  await expect(panel).toHaveCount(0)
+  expect(mutations).toEqual([])
+})
+
 test('blocked hardware stays in the original selectable workbench with saved controls', async ({ page }, testInfo) => {
   const requests: Array<{ path: string; method: string }> = []
   page.on('pageerror', (error) => { void testInfo.attach('browser-error', { body: error.stack ?? error.message, contentType: 'text/plain' }) })

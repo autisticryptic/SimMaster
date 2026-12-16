@@ -92,6 +92,18 @@ void test('busy eSIM maintenance and missing target stop before mutation', async
   assert.equal(fixture.counts().enables, 0)
 })
 
+void test('temporary progress and lpac outages during recovery never resubmit the card switch', async () => {
+  const f = switchFixture()
+  let progressReads = 0
+  let profileReads = 0
+  const profiles = f.api.profiles
+  f.api.progress = () => ++progressReads === 2 ? Promise.reject(new Error('device offline')) : Promise.resolve({ running: false, steps: [] })
+  f.api.profiles = line => ++profileReads === 2 ? Promise.reject(new Error('card resetting')) : profiles(line)
+  const after = await switchEsimProfile(f.api, 'line-test', targetProfile.iccid, () => true)
+  assert.equal(after[1].state, 'enabled')
+  assert.equal(f.counts().enables, 1)
+})
+
 void test('flight-mode row stays compact and never reports unknown RF as off', () => {
   assert.equal(airplaneControlLabel(undefined, true, false, false), '状态未知')
   assert.equal(airplaneControlLabel(undefined, false, false, false), '设备离线')

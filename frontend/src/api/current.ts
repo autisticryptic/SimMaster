@@ -1,4 +1,3 @@
-import type { RelationWriteBody } from '../policies/relationWrite'
 import type {
   ApiResponse,
   AutomationConfig,
@@ -411,19 +410,8 @@ export interface AppAccountView {
   im_user_read_recipient_supported?: boolean
   im_read_status_supported?: boolean
   im_read_status_recipient_supported?: boolean
-  relation_updates_supported?: boolean
-  group_management_supported?: boolean
-  group_creation_supported?: boolean
-  group_creation_properties_supported?: boolean
-  group_owner_only_supported?: boolean
-  group_mixed_write_supported?: boolean
-  relation_events_supported?: boolean
-  relation_roster_supported?: boolean
-  buddy_relation_check_supported?: boolean
-  session_alias_read_installed?: boolean
   im_send_supported?: boolean
   im_reconciliation_supported?: boolean
-  directory_queries_supported?: boolean
   user_entry_supported?: boolean
   user_entry_uid_local_supported?: boolean
 }
@@ -633,7 +621,8 @@ class SimAdminCurrentAPI {
     return request<ApiResponse<EsimCommandResponse>>(modemLinePath(lineId, `/esim/profiles/${encodeURIComponent(iccid)}/enable`), {
       method: 'POST',
       body: JSON.stringify({}),
-      timeoutMs: 10000,
+      // The handler must drain IMS and VoWiFi before accepting the background job.
+      timeoutMs: 45000,
     })
   }
 
@@ -1085,7 +1074,7 @@ class SimAdminCurrentAPI {
   }
 
   async getJegotripAccounts() {
-    return request<ApiResponse<JegotripAccountView[]>>('/jegotrip/accounts')
+    return request<ApiResponse<JegotripAccountView[]>>('/jegotrip/accounts', { timeoutMs: 10000 })
   }
 
   async getJegotripAppVersion() {
@@ -1139,7 +1128,7 @@ class SimAdminCurrentAPI {
   }
 
   async getJegotripLoginAttempts() {
-    return request<ApiResponse<AppLoginAttempt[]>>('/jegotrip/login/attempts')
+    return request<ApiResponse<AppLoginAttempt[]>>('/jegotrip/login/attempts', { timeoutMs: 10000 })
   }
 
   async getAppLoginSetup() {
@@ -1160,51 +1149,6 @@ class SimAdminCurrentAPI {
     return request<ApiResponse<AppLoginAttempt[]>>('/non-3gpp/app-login/attempts')
   }
 
-  async readAppSessionAliasCount(lineId: string, body: import('../policies/sessionAliasRead').SessionAliasReadBody, signal: AbortSignal) {
-    return request<unknown>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/session-aliases/read`, {
-      method: 'POST', body: JSON.stringify({ expected_revision: body.expected_revision, read_consent: body.read_consent }),
-      cache: 'no-store', redirect: 'error', skipAuthRedirect: true, signal,
-    })
-  }
-  async checkAppBuddyRelation(lineId: string, body: { expected_revision: number; target_uid: string; consent: true }) {
-    return request<ApiResponse<unknown>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/buddy-relation/check`, { method: 'POST', body: JSON.stringify(body), cache: 'no-store', timeoutMs: 10000, skipAuthRedirect: true })
-  }
-  async readAppNativeDirectory(lineId: string, body: { expected_revision: number; operation: 'relations' | 'properties'; group_id?: string; since: string; consent: true }) {
-    return request<ApiResponse<unknown>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/native-directory/read`, { method: 'POST', body: JSON.stringify(body), cache: 'no-store', timeoutMs: 35000 })
-  }
-  async getAppRelationIntents(lineId: string) {
-    return request<ApiResponse<unknown>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/relation-intents?limit=128`, { cache: 'no-store', timeoutMs: 10000 })
-  }
-  async createMixedGroup(lineId: string, body: import('../policies/groupMixedCreate').MixedGroupCreateBody) {
-    return request<ApiResponse<unknown>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/groups/create/mixed`, { method: 'POST', body: JSON.stringify(body), cache: 'no-store', timeoutMs: 10000, skipAuthRedirect: true })
-  }
-  async createOwnerOnlyGroup(lineId: string, body: import('../policies/groupOwnerOnly').OwnerOnlyBody) {
-    return request<ApiResponse<unknown>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/groups/create/owner-only`, { method: 'POST', body: JSON.stringify(body), cache: 'no-store', timeoutMs: 10000, skipAuthRedirect: true })
-  }
-  async createAppGroup(lineId: string, body: import('../policies/groupCreate').GroupCreateBody) {
-    return request<ApiResponse<unknown>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/groups/create`, { method: 'POST', body: JSON.stringify(body), cache: 'no-store', timeoutMs: 10000, skipAuthRedirect: true })
-  }
-  async writeAppGroupManagement(lineId: string, body: import('../policies/groupManagement').GroupManagementBody) {
-    return request<ApiResponse<unknown>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/group-management`, { method: 'POST', body: JSON.stringify(body), cache: 'no-store', timeoutMs: 10000, skipAuthRedirect: true })
-  }
-  async updateAppRelations(lineId: string, body: RelationWriteBody) {
-    return request<ApiResponse<unknown>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/relation-writes`, { method: 'POST', body: JSON.stringify(body), cache: 'no-store', timeoutMs: 10000 })
-  }
-  async getAppRelationHistory(lineId: string) {
-    return request<ApiResponse<unknown>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/relation-writes?limit=128`, { cache: 'no-store', timeoutMs: 10000 })
-  }
-  async getAppRelationEvents(lineId: string) {
-    return request<ApiResponse<unknown>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/relation-events?limit=128`, { method: 'GET', cache: 'no-store', timeoutMs: 10000, skipAuthRedirect: true })
-  }
-  async getAppOrgRelationEvents(lineId: string) {
-    return request<ApiResponse<unknown>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/org-relation-events?limit=128`, { method: 'GET', cache: 'no-store', timeoutMs: 10000, skipAuthRedirect: true })
-  }
-  async getAppRelationRosters(lineId: string) {
-    return request<ApiResponse<unknown>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/relation-roster?limit=128`, { method: 'GET', cache: 'no-store', timeoutMs: 10000, skipAuthRedirect: true })
-  }
-  async readAppRelationRoster(lineId: string, body: { expected_revision: number; operation: 'relations'; group_id: string | null; since: string; consent: boolean }) {
-    return request<ApiResponse<unknown>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/relation-roster/read`, { method: 'POST', body: JSON.stringify(body), cache: 'no-store', timeoutMs: 10000, skipAuthRedirect: true })
-  }
   async getAppImMessages(lineId: string) {
     return request<ApiResponse<unknown>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/im-messages?limit=16`, { cache: 'no-store', timeoutMs: 10000 })
   }
@@ -1260,7 +1204,7 @@ class SimAdminCurrentAPI {
     return request<ApiResponse<AppCallNotificationStatus[]>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/call-notifications?limit=16`)
   }
   async getAppAccounts() {
-    return request<ApiResponse<AppAccountView[]>>('/non-3gpp/accounts')
+    return request<ApiResponse<AppAccountView[]>>('/non-3gpp/accounts', { timeoutMs: 10000 })
   }
 
   async setAppAccountRunning(lineId: string, revision: number, running: boolean) {

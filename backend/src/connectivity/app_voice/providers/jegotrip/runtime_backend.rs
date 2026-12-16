@@ -39,10 +39,6 @@ mod user_read;
 mod read_status;
 #[path="runtime_im_send.rs"]
 mod im_send;
-#[path="runtime_relation_updates.rs"]
-mod relation_updates;
-#[path="runtime_relation_events.rs"]
-mod relation_events;
 #[path="runtime_read_status_recipient.rs"]
 mod read_status_recipient;
 #[path="runtime_user_read_recipient.rs"]
@@ -53,11 +49,6 @@ mod reconciliation;
 mod user_entry;
 #[path="runtime_client_user_entry.rs"]
 mod client_user_entry;
-#[path="runtime_multi_aid.rs"]
-mod multi_aid;
-pub(super) use multi_aid::multi_error;
-#[path="runtime_session_alias.rs"]
-mod session_alias;
 use std::{fmt, sync::{Arc, Mutex, MutexGuard}, time::{Duration, Instant}};
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use zeroize::{Zeroize, Zeroizing};
@@ -238,13 +229,6 @@ pub struct RuntimeProfile {
     im_user_read:Option<super::im_user_read_policy::NativeUserReadConfig>,
     im_read_status:Option<super::im_read_status_policy::NativeReadStatusConfig>,
     im_send:Option<super::im_send_policy::NativeImSendConfig>,
-    relation_updates:Option<super::relation_update_policy::NativeRelationUpdateConfig>,
-    group_management:Option<super::group_management::NativeGroupManagementConfig>,
-    group_creation:Option<super::group_create::NativeGroupCreateConfig>,
-    group_owner_only:bool,
-    group_mixed_write:bool,
-    session_alias_read:bool, session_alias_preempt:bool,
-    relation_events:Option<super::group_events::NativeRelationEventsConfig>,
     io_timeout: Duration, rpc_timeout: Duration, bootstrap:Option<BootstrapProfile>, common:Option<CommonProfile>, common_bootstrap:Option<CommonBootstrapProfile>, call_incoming:Option<CallBinding>,call_control:Option<Vec<Property>>,native_call_control:bool,byte_length:usize,
 }
 impl fmt::Debug for RuntimeProfile {
@@ -316,47 +300,6 @@ impl RuntimeProfile {
         add_bytes(&mut self.byte_length,16)?;self.im_sync=Some(*config);Ok(self)
     }
     pub(super) fn with_im_send(mut self,config:Option<&super::im_send_policy::NativeImSendConfig>)->Result<Self,ProfileError>{let Some(config)=config else{return Ok(self);};config.validate().map_err(|_|ProfileError::InvalidConfiguration)?;if self.im_send.is_some()||self.common.is_none()||!self.client_ex||self.native_receivers.as_ref().is_none_or(|p|p.im_messages().is_none()){return Err(ProfileError::InvalidConfiguration);}add_bytes(&mut self.byte_length,64+config.auth_country_code.as_ref().map_or(0,String::len))?;self.im_send=Some(config.clone());Ok(self)}
-    pub(super) fn with_group_creation(mut self,config:Option<super::group_create::NativeGroupCreateConfig>)->Result<Self,ProfileError>{
-        let Some(config)=config else{return Ok(self);};config.validate().map_err(|_|ProfileError::InvalidConfiguration)?;
-        if self.group_creation.is_some()||self.common.is_none()||!self.client_ex{return Err(ProfileError::InvalidConfiguration);}
-        let native=self.native_receivers.as_ref().ok_or(ProfileError::InvalidConfiguration)?;let installed=native.with_creation_properties(config).map_err(|_|ProfileError::InvalidConfiguration)?;
-        add_bytes(&mut self.byte_length,std::mem::size_of_val(&config))?;self.group_creation=Some(config);self.native_receivers=Some(installed);Ok(self)
-    }
-    pub(super) fn with_group_owner_only(mut self,config:Option<super::group_owner_only::GroupOwnerOnlyConfig>)->Result<Self,ProfileError>{
-        let Some(config)=config else{return Ok(self);};
-        if self.group_owner_only||!config.from_session||self.group_creation.is_none()||self.common_bootstrap.is_none()||self.gateway_uri.is_some(){return Err(ProfileError::InvalidConfiguration);}
-        add_bytes(&mut self.byte_length,std::mem::size_of_val(&config))?;self.group_owner_only=true;Ok(self)
-    }
-    pub(super) fn with_group_management(mut self,config:Option<super::group_management::NativeGroupManagementConfig>)->Result<Self,ProfileError>{
-        let Some(config)=config else{return Ok(self);};config.validate().map_err(|_|ProfileError::InvalidConfiguration)?;
-        if self.group_management.is_some()||self.common.is_none()||!self.client_ex||self.native_receivers.as_ref().is_none_or(|p|p.im_messages().is_none()){return Err(ProfileError::InvalidConfiguration);}
-        add_bytes(&mut self.byte_length,std::mem::size_of_val(&config))?;self.group_management=Some(config);Ok(self)
-    }
-    pub(super) fn with_relation_updates(mut self,config:Option<super::relation_update_policy::NativeRelationUpdateConfig>)->Result<Self,ProfileError>{
-        let Some(config)=config else{return Ok(self);};
-        config.validate().map_err(|_|ProfileError::InvalidConfiguration)?;
-        if self.relation_updates.is_some()||self.common.is_none()||!self.client_ex||self.native_receivers.as_ref().is_none_or(|p|p.im_messages().is_none()){return Err(ProfileError::InvalidConfiguration);}
-        add_bytes(&mut self.byte_length,std::mem::size_of_val(&config))?;self.relation_updates=Some(config);Ok(self)
-    }
-    pub(super) fn with_buddy_relation_check(mut self,config:Option<super::buddy_relation_check::NativeBuddyRelationCheckConfig>)->Result<Self,ProfileError>{
-        let Some(config)=config else{return Ok(self);};if self.common.is_none()||!self.client_ex{return Err(ProfileError::InvalidConfiguration);}
-        let native=self.native_receivers.as_ref().ok_or(ProfileError::InvalidConfiguration)?;let installed=native.with_buddy_relation_check(config).map_err(|_|ProfileError::InvalidConfiguration)?;
-        add_bytes(&mut self.byte_length,std::mem::size_of_val(&config))?;self.native_receivers=Some(installed);Ok(self)
-    }
-    pub(super) fn with_relation_roster(mut self,config:Option<super::relation_roster::NativeRelationRosterConfig>)->Result<Self,ProfileError>{
-        let Some(config)=config else{return Ok(self);};if self.common.is_none()||!self.client_ex||self.relation_events.is_none(){return Err(ProfileError::InvalidConfiguration);}
-        let native=self.native_receivers.as_ref().ok_or(ProfileError::InvalidConfiguration)?;if !native.org_relation_sync(){return Err(ProfileError::InvalidConfiguration);}let installed=native.with_relation_roster(config).map_err(|_|ProfileError::InvalidConfiguration)?;add_bytes(&mut self.byte_length,std::mem::size_of_val(&config))?;self.native_receivers=Some(installed);Ok(self)
-    }
-    pub(super) fn with_org_relation_sync(mut self,config:Option<super::org_relation_sync::NativeOrgRelationSyncConfig>)->Result<Self,ProfileError>{
-        let Some(config)=config else{return Ok(self);};if self.common.is_none()||!self.client_ex{return Err(ProfileError::InvalidConfiguration);}
-        let native=self.native_receivers.as_ref().ok_or(ProfileError::InvalidConfiguration)?;let installed=native.with_org_relation_sync(config).map_err(|_|ProfileError::InvalidConfiguration)?;
-        add_bytes(&mut self.byte_length,std::mem::size_of_val(&config))?;self.native_receivers=Some(installed);Ok(self)
-    }
-    pub(super) fn with_relation_events(mut self,config:Option<super::group_events::NativeRelationEventsConfig>)->Result<Self,ProfileError>{
-        let Some(config)=config else{return Ok(self);};config.validate().map_err(|_|ProfileError::InvalidConfiguration)?;
-        if self.relation_events.is_some()||self.common.is_none()||!self.client_ex||self.native_receivers.as_ref().is_none_or(|p|p.im_messages().is_none()){return Err(ProfileError::InvalidConfiguration);}
-        add_bytes(&mut self.byte_length,std::mem::size_of_val(&config))?;self.relation_events=Some(config);Ok(self)
-    }
     pub(super) fn with_im_read_status(mut self,config:Option<&super::im_read_status_policy::NativeReadStatusConfig>)->Result<Self,ProfileError>{
         let Some(config)=config else{return Ok(self);};config.validate().map_err(|_|ProfileError::InvalidConfiguration)?;
         if self.im_read_status.is_some()||self.common.is_none()||!self.client_ex||self.im_sync.is_none()||self.native_receivers.as_ref().is_none_or(|p|p.im_messages().is_none()){return Err(ProfileError::InvalidConfiguration);}
@@ -482,7 +425,7 @@ impl RuntimeProfile {
             poll_routing, logout_routing, incoming, offline_reception: false, client_ex: false, reference_decode_key: input.reference_decode_key,
             native_receivers: None,
             handshake_timeout: input.handshake_timeout, partial_timeout: input.partial_timeout,
-            account_alive:None,im_sync:None,im_receipts:None,im_user_read:None,im_read_status:None,im_send:None,relation_updates:None,group_management:None,group_creation:None,group_owner_only:false,group_mixed_write:false,session_alias_read:false,session_alias_preempt:false,relation_events:None,io_timeout: input.io_timeout, rpc_timeout: input.rpc_timeout, bootstrap, common, common_bootstrap, call_incoming:None,call_control:None,native_call_control:false,byte_length:total,
+            account_alive:None,im_sync:None,im_receipts:None,im_user_read:None,im_read_status:None,im_send:None,io_timeout: input.io_timeout, rpc_timeout: input.rpc_timeout, bootstrap, common, common_bootstrap, call_incoming:None,call_control:None,native_call_control:false,byte_length:total,
         })
     }
 }
@@ -562,7 +505,6 @@ pub enum BackendEventPayload {
     InviteNotification(Box<super::native_invite_notifications::IncomingInviteNotification>),
     Im(Box<super::im_delivery::IncomingImDelivery>),
     ImStatus(Box<super::im_status_delivery::IncomingImStatus>),
-    GroupEvent(Box<super::group_event_delivery::IncomingGroupEvent>),
     Terminal(BackendFailure),
 }
 impl BackendEvent {
@@ -641,7 +583,6 @@ impl Drop for Retirement { fn drop(&mut self) { if self.armed { self.attempt.ret
 struct BackendState { slot: Option<Arc<Attempt>>, owners: Vec<AttemptOwner>, incarnations: Vec<u32> }
 
 pub struct NativeHostingBackend {
-    alias_account: std::sync::OnceLock<Arc<std::sync::OnceLock<super::account_runtime::AliasAccount>>>,
     profile: Arc<RuntimeProfile>, connector: Arc<dyn RuntimeConnector>, events: mpsc::Sender<BackendEvent>, state: Mutex<BackendState>,
 }
 impl fmt::Debug for NativeHostingBackend {
@@ -652,7 +593,7 @@ impl NativeHostingBackend {
     /// availability. No global provider/descriptor is altered by this factory.
     pub fn new(profile: RuntimeProfile, connector: Arc<dyn RuntimeConnector>) -> (Arc<Self>, mpsc::Receiver<BackendEvent>) {
         let (events, receiver) = mpsc::channel(EVENT_CAPACITY);
-        (Arc::new(Self { alias_account: std::sync::OnceLock::new(), profile: Arc::new(profile), connector, events,
+        (Arc::new(Self { profile: Arc::new(profile), connector, events,
             state: Mutex::new(BackendState { slot: None, owners: Vec::new(), incarnations: Vec::new() }) }), receiver)
     }
     /// The trusted account wrapper owns this backend exclusively. Cancellation
@@ -751,7 +692,6 @@ impl NativeHostingBackend {
             }.map_err(|_| BackendFailure::Unavailable)?;
             let receipt = commands.arm_native_receivers(&attempt.owner, &attempt.scope, setup).await.map_err(|_| BackendFailure::Disconnected)?;
             if !receipt.matches(&attempt.owner, &attempt.scope) { return Err(BackendFailure::Disconnected); }
-            if let Some(config)=self.profile.relation_events{let receipt=commands.arm_relation_events(&attempt.owner,&attempt.scope,config).await.map_err(|_|BackendFailure::Disconnected)?;if !receipt.matches(&attempt.owner,&attempt.scope){return Err(BackendFailure::Disconnected);}}
             return Ok(());
         }
         if !self.profile.client_ex { return Ok(()); }
@@ -785,44 +725,6 @@ impl NativeHostingBackend {
         self.profile.client_ex&&self.profile.native_receivers.as_ref().is_some_and(|policy|policy.im_messages().is_some())
     }
     pub(super) fn im_sync_enabled(&self)->bool{self.profile.im_sync.is_some()&&self.im_messages_enabled()}
-    pub(super) fn relation_roster_enabled(&self)->bool{self.directory_queries_enabled()&&self.profile.native_receivers.as_ref().is_some_and(|p|p.relation_roster())}
-    pub(super) async fn roster_binding(&self,owner:&AttemptOwner,scope:&RpcConnectionScope)->Result<Arc<super::im_delivery::ImBinding>,RuntimeError>{
-        if !self.relation_roster_enabled(){return Err(RuntimeError::InvalidConfiguration);}let attempt=self.original(owner).map_err(|_|RuntimeError::Scope)?;attempt.commands(owner,scope)?.original_im_binding(owner,scope).await
-    }
-    pub(super) fn buddy_relation_check_enabled(&self)->bool{self.im_messages_enabled()&&self.profile.native_receivers.as_ref().is_some_and(|p|p.buddy_relation_check())}
-    pub(super) fn reserve_buddy_relation_check(&self,uid:&[u8],deadline:Instant)->Result<(AttemptOwner,RpcConnectionScope,Arc<super::rpc_im::ImQuery>),RuntimeError>{
-        if !self.buddy_relation_check_enabled(){return Err(RuntimeError::InvalidConfiguration);}super::buddy_relation_check::validate_uid(uid).map_err(|_|RuntimeError::InvalidConfiguration)?;
-        let attempt=lock(&self.state).slot.clone().ok_or(RuntimeError::Scope)?;let state=lock(&attempt.state);
-        if !state.configured||state.retired||state.logout_started||state.unregister_started||!attempt.scope.is_open()||attempt.scope.session_revoked(){return Err(RuntimeError::Scope);}
-        let input=attempt.scope.reserve_native_rpc(super::buddy_relation_check::input_size(uid).map_err(|_|RuntimeError::InvalidConfiguration)?).map_err(|_|RuntimeError::Backpressure)?;
-        let query=super::rpc_im::ImQuery::buddy_check(uid,input,deadline).map_err(|_|RuntimeError::InvalidConfiguration)?;
-        Ok((attempt.owner.clone(),attempt.scope.clone(),Arc::new(query)))
-    }
-    pub(super) async fn check_buddy_relation(&self,owner:&AttemptOwner,scope:&RpcConnectionScope,query:Arc<super::rpc_im::ImQuery>,gate:Arc<super::im_inbox::ImReceiptGate>)->Result<super::rpc_im::OwnedImReply,RuntimeError>{
-        if !query.buddy_check_query()||!self.buddy_relation_check_enabled(){return Err(RuntimeError::InvalidConfiguration);}let attempt=self.original(owner).map_err(|_|RuntimeError::Scope)?;
-        {let state=lock(&attempt.state);if !state.configured||state.retired||state.logout_started||state.unregister_started{return Err(RuntimeError::Closed);}}
-        attempt.commands(owner,scope)?.read_im(owner,scope,query,gate).await
-    }
-    pub(super) fn directory_queries_enabled(&self)->bool{self.im_messages_enabled()&&self.profile.native_receivers.as_ref().and_then(|p|p.im_messages()).is_some_and(|config|config.directory_queries)}
-    pub(super) fn directory_query_timeout(&self)->std::time::Duration{self.profile.native_receivers.as_ref().and_then(|p|p.im_messages()).and_then(|config|config.timeout().ok()).unwrap_or(std::time::Duration::ZERO)}
-    pub(super) fn reserve_directory_query(&self,group:Option<&[u8]>,since:i64,properties:bool,deadline:Instant)->Result<(AttemptOwner,RpcConnectionScope,Arc<super::rpc_im::ImQuery>),RuntimeError>{
-        if !self.directory_queries_enabled()||group.is_some_and(|id|id.len()>508)||properties&&group.is_none(){return Err(RuntimeError::InvalidConfiguration);}
-        let attempt=lock(&self.state).slot.clone().ok_or(RuntimeError::Scope)?;let state=lock(&attempt.state);
-        if !state.configured||state.retired||state.logout_started||state.unregister_started||!attempt.scope.is_open()||attempt.scope.session_revoked(){return Err(RuntimeError::Scope);}
-        // Same original native budget, before copying caller group bytes or
-        // waiting for the controller. Last query/reply holder keeps this charge.
-        let input=attempt.scope.reserve_native_rpc(group.map_or(0,|id|id.len())+64).map_err(|_|RuntimeError::Backpressure)?;
-        let query=if properties{super::rpc_im::ImQuery::group_properties(super::group_directory_data::GroupId::parse(group.ok_or(RuntimeError::InvalidConfiguration)?).map_err(|_|RuntimeError::InvalidConfiguration)?)}
-            else{let id=group.map(super::group_directory_data::GroupId::parse).transpose().map_err(|_|RuntimeError::InvalidConfiguration)?;super::rpc_im::ImQuery::relations(id,since)}.map_err(|_|RuntimeError::InvalidConfiguration)?;
-        let query=query.attach_directory_input(input).and_then(|query|query.fix_directory_deadline(deadline)).map_err(|_|RuntimeError::InvalidConfiguration)?;
-        Ok((attempt.owner.clone(),attempt.scope.clone(),Arc::new(query)))
-    }
-    pub(super) async fn read_directory(&self,owner:&AttemptOwner,scope:&RpcConnectionScope,query:Arc<super::rpc_im::ImQuery>,gate:Arc<super::im_inbox::ImReceiptGate>)->Result<super::rpc_im::OwnedImReply,RuntimeError>{
-        if !query.directory_query()||!self.directory_queries_enabled(){return Err(RuntimeError::InvalidConfiguration);}
-        let attempt=self.original(owner).map_err(|_|RuntimeError::Scope)?;
-        {let state=lock(&attempt.state);if !state.configured||state.retired||state.logout_started||state.unregister_started{return Err(RuntimeError::Closed);}}
-        attempt.commands(owner,scope)?.read_im(owner,scope,query,gate).await
-    }
     pub(super) fn im_send_enabled(&self)->bool{self.profile.im_send.is_some()&&self.im_messages_enabled()}
     pub(super) fn im_read_status_enabled(&self)->bool{self.profile.im_read_status.is_some()&&self.im_messages_enabled()}
     pub(super) fn im_receipt_policy(&self)->Option<super::im_receipt_policy::NativeImReceiptConfig>{self.profile.im_receipts.filter(|_|self.im_sync_enabled())}
@@ -956,11 +858,7 @@ impl NativeHostingBackend {
                     domain_id:fields.domain_id,application_id:fields.application_id,device_info_cc:fields.device_info_cc,client_properties:&client},
                 None=>captured.login(&self.profile,&client)};
             self.arm_original_client_ex(&attempt, &commands).await?;
-            let submitted = if self.profile.session_alias_read {
-                Box::pin(self.login_with_account_alias(&attempt, &commands, plan.as_ref(), login(), &routing)).await?
-            } else {
-                commands.login(&attempt.owner,&attempt.scope,login(),&routing).await.map_err(|_|BackendFailure::Disconnected)?
-            };
+            let submitted=commands.login(&attempt.owner,&attempt.scope,login(),&routing).await.map_err(|_|BackendFailure::Disconnected)?;
             if !submitted.submitted_on(&attempt.owner,&attempt.scope){return Err(BackendFailure::Disconnected);}Ok(())
         };
         let deadline=match &self.profile.common_bootstrap{Some(bootstrap)=>begin.checked_add(bootstrap.handoff_timeout).ok_or(BackendFailure::Unavailable)?.min(end),None=>end};
@@ -1473,12 +1371,6 @@ async fn event_pump(attempt: Arc<Attempt>, profile: Arc<RuntimeProfile>, sender:
                                 terminal(&sender,&attempt,BackendFailure::Disconnected);return;
                             }
                             BackendEventPayload::ImStatus(delivery)
-                        }
-                        OfflineEvent::GroupEvent(delivery)=>{
-                            if !delivery.matches(&attempt.owner,&attempt.scope)||profile.relation_events.is_none()||!profile.client_ex||profile.native_receivers.as_ref().is_none_or(|p|p.im_messages().is_none()){
-                                terminal(&sender,&attempt,BackendFailure::Disconnected);return;
-                            }
-                            BackendEventPayload::GroupEvent(delivery)
                         }
                         OfflineEvent::InviteNotification(invite) => {
                             if !invite.matches(&attempt.owner, &attempt.scope) || !profile.native_call_control
