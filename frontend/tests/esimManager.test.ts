@@ -154,6 +154,41 @@ void test('failed or externally busy switches do not optimistically activate and
   assert.equal(f.calls.includes('delete'), false)
 })
 
+void test('a lost switch response recovers by readback only, without another lpac info or enable', async () => {
+  const f = fixture()
+  await f.manager.load()
+  const stages = new Set<string | null>()
+  const unsubscribe = f.manager.subscribe(() => stages.add(f.manager.getSnapshot().switchStage))
+  const enable = f.api.enable
+  f.api.enable = async (line, target) => {
+    await enable(line, target)
+    throw new Error('Request timed out after 45000ms')
+  }
+  assert.equal(await f.manager.switch('2'), true)
+  unsubscribe()
+  assert.equal(f.calls.filter(c => c === 'enable').length, 1)
+  assert.equal(f.calls.filter(c => c === 'euicc').length, 1)
+  assert.equal(f.calls.filter(c => c === 'profiles').length, 3)
+  assert.equal(f.manager.getSnapshot().profiles[1].state, 'enabled')
+  assert.ok(stages.has('未收到提交回执，正在核对设备状态'))
+  assert.equal(f.manager.getSnapshot().switchStage, null)
+})
+
+void test('idle unchanged card stops after three readbacks and a busy refresh cannot unlock writes', async () => {
+  const f = fixture()
+  await f.manager.load()
+  let writes = 0
+  f.api.enable = () => { writes++; return Promise.resolve(ok) }
+  assert.equal(await f.manager.switch('2'), false)
+  assert.equal(f.calls.filter(c => c === 'profiles').length, 5)
+  assert.match(f.manager.getSnapshot().error || '', /尚未确认/)
+  f.api.progress = () => Promise.resolve({ running: true, steps: [] })
+  await f.manager.load(true)
+  assert.equal(f.manager.getSnapshot().needsRefresh, true)
+  assert.equal(await f.manager.switch('2'), false)
+  assert.equal(writes, 1)
+})
+
 void test('download trims all fields, translates refusal and never logs EID', async () => {
   const f = fixture()
   await f.manager.load()

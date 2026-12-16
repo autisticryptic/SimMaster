@@ -25,38 +25,78 @@ export async function switchEsimProfile(
   lineId: string,
   iccid: string,
   isCurrent: () => boolean,
-  options: { maxPolls?: number; now?: () => number } = {},
+  options: { maxPolls?: number; now?: () => number; onStage?: (label: string) => void } = {},
 ): Promise<EsimProfile[]> {
   const ensureCurrent = () => { if (!isCurrent()) throw new Error('线路已变化，停止界面等待；已提交的切换可能仍在后台执行') }
   const now = options.now ?? Date.now
-  const deadline = now() + 180_000
   ensureCurrent()
+  options.onStage?.('正在读取卡内配置')
   const before = await api.profiles(lineId)
   ensureCurrent()
   const target = before.find((profile) => profile.iccid === iccid)
   if (!target) throw new Error('未找到此配置，请刷新列表')
   const blocked = esimSwitchBlockReason(target, before)
   if (blocked) throw new Error(blocked)
+  options.onStage?.('正在检查线路是否空闲')
   const idle = await api.progress(lineId)
   ensureCurrent()
   if (idle.running) throw new Error('当前线路正在切换或恢复，请等待完成')
-  const accepted = await api.enable(lineId, iccid)
+  options.onStage?.('正在等待线路释放并提交切换')
+  let accepted: EsimCommandResponse | undefined
+  try {
+    accepted = await api.enable(lineId, iccid)
+  } catch (error) {
+    // Losing the HTTP reply can coincide with modem recovery. Only observe
+    // the same line from here. A definite rejection must be reported as-is.
+    if (!(error instanceof TypeError) && !(error instanceof Error && /timed out|timeout|network error|connection lost/i.test(error.message))) throw error
+    options.onStage?.('未收到提交回执，正在核对设备状态')
+  }
   ensureCurrent()
-  if (accepted.code !== 0 || !['', 'ok', 'success'].includes(accepted.status.toLowerCase())) {
+  if (accepted && (accepted.code !== 0 || !['', 'ok', 'success'].includes(accepted.status.toLowerCase()))) {
     throw new Error(accepted.msg || '切换请求未被接受')
   }
+  const deadline = now() + 180_000
+  let observedRunning = false
+  let idleReads = 0
+  let readErrors = 0
+  const uncertain = '切换尚未确认，后台可能仍在执行；请刷新查看，不要重复提交'
   for (let count = 0; count < (options.maxPolls ?? 90) && now() < deadline; count++) {
     ensureCurrent()
-    const progress = await api.progress(lineId)
-    ensureCurrent()
-    const failure = progress.steps.find((step) => step.status === 'error')
-    if (failure) throw new Error(failure.detail || `${failure.step}失败，请刷新确认当前配置`)
-    if (!progress.running) {
-      const profiles = await api.profiles(lineId)
+    let progress: BasebandRestartResponse
+    try { progress = await api.progress(lineId) }
+    catch {
       ensureCurrent()
+      if (++readErrors >= 3) throw new Error(uncertain)
+      options.onStage?.('设备暂时不可达，正在等待状态恢复')
+      await api.delay(2000)
+      continue
+    }
+    ensureCurrent()
+    observedRunning ||= progress.running
+    const failure = progress.steps.find((step) => step.status === 'error')
+    if (failure && (accepted || observedRunning)) throw new Error(failure.detail || `${failure.step}失败，请刷新确认当前配置`)
+    if (progress.running) {
+      readErrors = idleReads = 0
+      options.onStage?.(progress.steps.some(step => step.step === '启用 eSIM Profile' && step.status === 'ok')
+        ? '配置已写入，正在恢复基带与网络' : '设备正在切换配置')
+    } else {
+      options.onStage?.('正在回读当前启用的配置')
+      let profiles: EsimProfile[]
+      try { profiles = await api.profiles(lineId) }
+      catch {
+        ensureCurrent()
+        if (++readErrors >= 3) throw new Error(uncertain)
+        options.onStage?.('读卡通道恢复中，正在等待回读')
+        await api.delay(2000)
+        continue
+      }
+      ensureCurrent()
+      readErrors = 0
       if (profiles.some((profile) => profile.iccid === iccid && esimProfileActive(profile))) return profiles
+      // Do not hammer lpac for three minutes when the modem is already idle.
+      if (++idleReads >= 3) throw new Error(uncertain)
     }
     await api.delay(Math.max(0, Math.min(2000, deadline - now())))
   }
-  throw new Error('切换尚未确认，后台可能仍在执行；请刷新查看，不要重复提交')
+  throw new Error(uncertain)
 }

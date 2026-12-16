@@ -87,6 +87,7 @@ export default function AppAccountLoginPane({ open, onCreated }: { open: boolean
       if (scope.active) {
         if (!response.data) throw new Error('missing attempt')
         setAttempt(response.data)
+        if (response.data.completed && (response.data.line_id || response.data.account_id)) onCreated?.()
       }
     } catch (failure) {
       // A lost response is not permission to repeat login or a business write.

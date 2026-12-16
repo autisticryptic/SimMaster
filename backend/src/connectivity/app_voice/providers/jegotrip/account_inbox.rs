@@ -342,12 +342,32 @@ pub(super) fn delete_private_for_account(conn:&Connection,line:&str)->Result<(),
     }
     super::offline_inbox::delete_account(conn, line)?;
     super::im_inbox::delete_account(conn, line)?;
-    super::relation_journal::delete_account(conn, line)?;
-    super::group_event_inbox::delete_account(conn, line)?;
-    super::org_relation_inbox::delete_account(conn, line)?;
-    super::relation_roster::delete_account(conn, line)?;
+    delete_legacy_social_rows(conn, line)?;
     account_notifications::cancel_account(conn,line)?;
     account_runs::delete_account_state(conn,line)?;
+    Ok(())
+}
+
+// Some installations still have opt-in social tables. Only a user-initiated
+// account deletion removes that line's old data, inside the original transaction.
+fn delete_legacy_social_rows(conn: &Connection, line: &str) -> Result<(), &'static str> {
+    if account_store::metadata(conn, line)?.is_some() { return Err(STORAGE); }
+    let exists = |name: &str| -> Result<bool, &'static str> {
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [name], |row| row.get(0)).map_err(|_| STORAGE)
+    };
+    if exists("app_voice_relation_roster_members")? {
+        conn.execute("DELETE FROM app_voice_relation_roster_members WHERE roster_id IN
+            (SELECT id FROM app_voice_relation_rosters WHERE line_id=?1)", [line]).map_err(|_| STORAGE)?;
+    }
+    for table in ["app_voice_relation_rosters", "app_voice_relation_events", "app_voice_relation_event_heads",
+        "app_voice_org_relation_members", "app_voice_org_relation_heads", "app_voice_org_relation_messages",
+        "app_voice_relation_writes", "app_voice_relation_intents", "app_voice_group_write_operations",
+        "app_voice_group_creations"] {
+        if exists(table)? {
+            conn.execute(&format!("DELETE FROM {table} WHERE line_id=?1"), [line]).map_err(|_| STORAGE)?;
+        }
+    }
     Ok(())
 }
 

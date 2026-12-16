@@ -4,6 +4,38 @@ use super::*;
 use super::super::{tests::imported, tls_engine::tests::Certificates};
 
 #[test]
+fn explicit_router_service_identity_is_private_and_requires_dns_and_sni() {
+    let cert = Certificates::generate("DNS:service.invalid");
+    let mut config = native_fixture(&cert.root, "127.0.0.1", 443);
+    for (name, sni) in [("127.0.0.1",true), ("*.invalid",true), ("",true), ("service.invalid",false), ("service.invalid",true)] {
+        let ProfileRoute::RouterCommon(route) = &mut config.profile.route else {panic!()};
+        route.anchors[0].tls_server_name = Some(Secret::from_owned(name.to_owned()));
+        route.anchors[0].enable_sni = sni;
+        assert_eq!(config.validate(100).is_ok(), name == "service.invalid" && sni);
+    }
+    let bytes = config.encode_private().unwrap();
+    let loaded = AccountConfig::decode_private(&bytes).unwrap();
+    let ProfileRoute::RouterCommon(route) = &loaded.profile.route else {panic!()};
+    assert_eq!(route.anchors[0].tls_server_name.as_ref().unwrap().expose_to_backend(),"service.invalid");
+    assert!(!format!("{:?}",route.anchors[0]).contains("service.invalid"));
+}
+
+#[test]
+fn retired_social_settings_are_consumed_but_never_reinstalled() {
+    let cert = Certificates::generate("DNS:fixture.invalid");
+    let original = fixture(&cert.root).encode_private().unwrap();
+    let mut stored: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    stored["config"]["profile"]["group_creation"] = serde_json::json!({"create":true});
+    stored["config"]["profile"]["relation_events"] = serde_json::json!({"group_updates":true});
+    let migrated = AccountConfig::decode_private(&serde_json::to_vec(&stored).unwrap()).unwrap();
+    assert_eq!(migrated.encode_private().unwrap().as_slice(),original.as_slice());
+    stored["config"]["profile"]["unknown_switch"] = serde_json::json!(true);
+    assert!(AccountConfig::decode_private(&serde_json::to_vec(&stored).unwrap()).is_err());
+    let im:super::super::im_delivery::NativeImConfig = serde_json::from_str(r#"{"notification_timeout_ms":3000,"directory_queries":true}"#).unwrap();
+    assert!(serde_json::to_value(im).unwrap().get("directory_queries").is_none());
+}
+
+#[test]
 fn cleanup_policy_defaults_to_manual_and_explicit_opt_in_survives_private_roundtrip() {
     let cert = Certificates::generate("DNS:fixture.invalid"); let config = fixture(&cert.root);
     let mut json: serde_json::Value = serde_json::from_str(&public_json(&config)).unwrap();
@@ -89,7 +121,9 @@ fn fixture(root: &str) -> AccountConfig {
         client_ex: false,
         native_receivers: None,
         bootstrap_via_router: None,
-        call_incoming:None,call_control:None,native_call_control:false,account_alive:None,im_sync:None,im_receipts:None,im_user_read:None,im_read_status:None,im_send:None,relation_updates:None,group_management:None,group_creation:None,group_owner_only:None,group_mixed_write:None,session_alias_read:None,session_alias_preempt:None,relation_events:None,org_relation_sync:None,relation_roster:None,buddy_relation_check:None,
+        call_incoming:None,call_control:None,native_call_control:false,account_alive:None,im_sync:None,im_receipts:None,im_user_read:None,im_read_status:None,im_send:None,
+        _relations:None,_management:None,_creation:None,_owner:None,_mixed:None,_alias:None,
+        _preempt:None,_events:None,_sync:None,_roster:None,_buddy:None,
         connect_timeout_ms: 1000, handshake_timeout_ms: 3000, partial_timeout_ms: 300,
         io_timeout_ms: 2000, rpc_timeout_ms: 2000,
     } }
@@ -470,7 +504,7 @@ pub(crate) fn native_fixture(root:&str,host:&str,port:u16)->AccountConfig{
     config.profile.authority=Secret::from_owned(String::new());config.profile.enable_sni=false;
     config.profile.route=ProfileRoute::RouterCommon(Box::new(RouterProfileConfig{
         reference:Secret::from_owned(format!("Router:tls -h {host} -p {port} -ri 12001;")),
-        anchors:vec![RouterProfileAnchor{router_id:12001,host:Secret::from_owned(host.to_owned()),port,authority:Secret::from_owned(host.to_owned()),root_der_base64:Secret::from_owned(root.to_owned()),enable_sni:false}],
+        anchors:vec![RouterProfileAnchor{router_id:12001,host:Secret::from_owned(host.to_owned()),port,authority:Secret::from_owned(host.to_owned()),root_der_base64:Secret::from_owned(root.to_owned()),enable_sni:false, tls_server_name: None }],
         access:vec![],endpoint_index:0,resolved_host_index:0,startup_timeout_ms:5000,attempt_timeout_ms:8000,compress_above:None,
     }));config
 }

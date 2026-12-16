@@ -2,6 +2,23 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { appLoginInput, canSubmitAppLogin, jegotripLoginInput, canSubmitJegotripLogin, emptyAppLoginDraft, validJegotripDeviceId, validPhoneAppUuid, deviceTrustQueryLabel, deviceSyncLabel, callForwardingQueryLabel, localReceiverTaskLabel, appLoginError, appBusinessLabel, appLoginPhase, appLoginNeedsPolling, type AppLoginDraft } from '../src/policies/appLogin.ts'
 import type { AppLoginAttempt } from '../src/api/current.ts'
+import { jegotripLines, receiverStatus } from '../src/policies/jegotripLines.ts'
+
+void test('matching masked numbers never merge accounts or assign readiness to an unrelated SIM', () => {
+  const summary = { masked_number: '***42', masked_login_name: 'A', last_authenticated_at: 1, configuration_revision: 1 }
+  const receiver = { line_id: 'receiver', provider_id: 'app_voice', phase: 'hosted', revision: 1, io_cleanup_required: true,
+    incoming_message_ready: true, incoming_call_ready: false, outbound_authorized: false }
+  const lines = jegotripLines([
+    { ...summary, account_id: 'a', voice_line_id: null },
+    { ...summary, account_id: 'b', voice_line_id: 'receiver' },
+  ], [{ ...receiver, line_id: 'hardware', provider_id: 'baseband' }, receiver], [])
+  assert.equal(lines.length, 2)
+  assert.equal(lines[0].receiver, undefined)
+  assert.equal(lines[1].receiver?.line_id, 'receiver')
+  assert.equal(receiverStatus(lines[1].receiver).stage, 2)
+  assert.equal(receiverStatus({ ...receiver, incoming_call_ready: true }).stage, 3)
+  assert.equal(receiverStatus({ ...receiver, phase: 'stopped', incoming_call_ready: true }).stage, 0)
+})
 
 const id = '0123456789abcdef0123456789abcdef'
 const draft: AppLoginDraft = { mode: 'account', username: ' user@example.invalid ', password: ' p@ss ', country: '44', consent: true, startReceiver: true }

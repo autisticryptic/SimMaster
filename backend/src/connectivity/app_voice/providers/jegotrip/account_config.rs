@@ -73,6 +73,10 @@ impl fmt::Debug for ProfileRoute {
 #[serde(deny_unknown_fields)]
 pub struct RouterProfileAnchor{
     pub router_id:i32,pub host:Secret,pub port:u16,pub authority:Secret,pub root_der_base64:Secret,pub enable_sni:bool,
+    /// Optional, installation-supplied DNS identity for this exact physical Router.
+    /// Never derived from DNS results, the peer's certificate or a remote redirect.
+    #[serde(default)]
+    pub tls_server_name: Option<Secret>,
 }
 impl fmt::Debug for RouterProfileAnchor{fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.write_str("RouterProfileAnchor(<redacted>)")}}
 #[derive(Clone,Deserialize)]
@@ -136,16 +140,6 @@ impl fmt::Debug for RouterBootstrapConfig {
     fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.write_str("RouterBootstrapConfig(<redacted>)")}
 }
 
-/// Local policy for an explicit READ of the current session only. It carries
-/// no object name, identity, realm, routing, or group permission.
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionAliasReadConfig { pub current_session: bool }
-/// Independent inbound invalidation opt-in; never a READ or WRITE grant.
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionAliasPreemptConfig { pub current_session: bool }
-
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileConfig {
@@ -205,31 +199,19 @@ pub struct ProfileConfig {
     /// Separately consented original IM sends, never automatic business IO.
     #[serde(default)]
     pub im_send:Option<super::im_send_policy::NativeImSendConfig>,
-    /// Independent relation-changing rights; absent preserves every legacy field.
-    #[serde(default)]
-    pub relation_updates:Option<super::relation_update_policy::NativeRelationUpdateConfig>,
-    #[serde(default)]
-    pub group_management:Option<super::group_management::NativeGroupManagementConfig>,
-    #[serde(default)]
-    pub group_creation:Option<super::group_create::NativeGroupCreateConfig>,
-    #[serde(default)]
-    pub group_owner_only:Option<super::group_owner_only::GroupOwnerOnlyConfig>,
-    #[serde(default)]
-    pub group_mixed_write:Option<super::group_create::GroupMixedWriteConfig>,
-    #[serde(default)]
-    pub session_alias_read: Option<SessionAliasReadConfig>,
-    #[serde(default)]
-    pub session_alias_preempt: Option<SessionAliasPreemptConfig>,
-    /// Independent incoming Group event opt-in, never a relation WRITE grant.
-    #[serde(default)]
-    pub relation_events:Option<super::group_events::NativeRelationEventsConfig>,
-    #[serde(default)]
-    pub org_relation_sync:Option<super::org_relation_sync::NativeOrgRelationSyncConfig>,
-    #[serde(default)]
-    pub relation_roster:Option<super::relation_roster::NativeRelationRosterConfig>,
-    /// Explicit UID relationship inspection, independent of directory/WRITE.
-    #[serde(default)]
-    pub buddy_relation_check:Option<super::buddy_relation_check::NativeBuddyRelationCheckConfig>,
+    // Read legacy installation profiles without restoring social features. The
+    // private serializer deliberately omits these fields on the next explicit save.
+    #[serde(default, rename="relation_updates")] pub _relations: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename="group_management")] pub _management: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename="group_creation")] pub _creation: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename="group_owner_only")] pub _owner: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename="group_mixed_write")] pub _mixed: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename="session_alias_read")] pub _alias: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename="session_alias_preempt")] pub _preempt: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename="relation_events")] pub _events: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename="org_relation_sync")] pub _sync: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename="relation_roster")] pub _roster: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename="buddy_relation_check")] pub _buddy: Option<serde::de::IgnoredAny>,
     pub connect_timeout_ms: u64,
     pub handshake_timeout_ms: u64,
     pub partial_timeout_ms: u64,
@@ -335,7 +317,8 @@ impl AccountConfig {
         let profile=if let ProfileRoute::RouterCommon(native)=&p.route{
             if native.anchors.is_empty()||native.anchors.len()>16{return Err(INVALID);}
             let anchors:Vec<_>=native.anchors.iter().map(|a|super::router_connector::RouterAnchor{router_id:a.router_id,host:a.host.expose_to_backend(),port:a.port,
-                authority:a.authority.expose_to_backend(),root:a.root_der_base64.expose_to_backend(),enable_sni:a.enable_sni}).collect();
+                authority:a.authority.expose_to_backend(),root:a.root_der_base64.expose_to_backend(),enable_sni:a.enable_sni,
+                tls_server_name:a.tls_server_name.as_ref().map(Secret::expose_to_backend)}).collect();
             let router=super::router_connector::RouterPolicy::supplied(native.reference.expose_to_backend(),&anchors).map_err(|_|INVALID)?;
             let access=borrowed(&native.access)?;
             if let Some(bootstrap)=&p.bootstrap_via_router{
@@ -376,17 +359,6 @@ impl AccountConfig {
             .and_then(|profile|profile.with_user_read(p.im_user_read.as_ref()).map_err(|_|INVALID))
             .and_then(|profile|profile.with_im_read_status(p.im_read_status.as_ref()).map_err(|_|INVALID))
             .and_then(|profile|profile.with_im_send(p.im_send.as_ref()).map_err(|_|INVALID))
-            .and_then(|profile|profile.with_relation_updates(p.relation_updates).map_err(|_|INVALID))
-            .and_then(|profile|profile.with_group_management(p.group_management).map_err(|_|INVALID))
-            .and_then(|profile|profile.with_group_creation(p.group_creation).map_err(|_|INVALID))
-            .and_then(|profile|profile.with_group_owner_only(p.group_owner_only).map_err(|_|INVALID))
-            .and_then(|profile|profile.with_session_alias_read(p.session_alias_read).map_err(|_|INVALID))
-            .and_then(|profile|profile.with_session_alias_preempt(p.session_alias_preempt).map_err(|_|INVALID))
-            .and_then(|profile|profile.with_group_mixed_write(p.group_mixed_write).map_err(|_|INVALID))
-            .and_then(|profile|profile.with_buddy_relation_check(p.buddy_relation_check).map_err(|_|INVALID))
-            .and_then(|profile|profile.with_relation_events(p.relation_events).map_err(|_|INVALID))
-            .and_then(|profile|profile.with_org_relation_sync(p.org_relation_sync).map_err(|_|INVALID))
-            .and_then(|profile|profile.with_relation_roster(p.relation_roster).map_err(|_|INVALID))
     }
 
     pub(super) fn runtime_calls(&self) -> Result<Option<super::call_settings::CallSettings>, &'static str> {
@@ -561,13 +533,16 @@ enum PrivateProfileRoute<'a>{DirectTlsCarrier,RouterCommon(PrivateRouterProfile<
 struct PrivateRouterProfile<'a>{reference:&'a str,anchors:PrivateRouterAnchors<'a>,access:PrivateProperties<'a>,
     endpoint_index:usize,resolved_host_index:usize,startup_timeout_ms:u64,attempt_timeout_ms:u64,compress_above:Option<usize>}
 #[derive(Serialize)]
-struct PrivateRouterAnchor<'a>{router_id:i32,host:&'a str,port:u16,authority:&'a str,root_der_base64:&'a str,enable_sni:bool}
+struct PrivateRouterAnchor<'a>{router_id:i32,host:&'a str,port:u16,authority:&'a str,root_der_base64:&'a str,enable_sni:bool,
+    #[serde(skip_serializing_if="Option::is_none")]
+    tls_server_name:Option<&'a str>}
 struct PrivateRouterAnchors<'a>(&'a [RouterProfileAnchor]);
 impl Serialize for PrivateRouterAnchors<'_>{
     fn serialize<S:Serializer>(&self,serializer:S)->Result<S::Ok,S::Error>{
         let mut seq=serializer.serialize_seq(Some(self.0.len()))?;
         for a in self.0{seq.serialize_element(&PrivateRouterAnchor{router_id:a.router_id,host:a.host.expose_to_backend(),port:a.port,
-            authority:a.authority.expose_to_backend(),root_der_base64:a.root_der_base64.expose_to_backend(),enable_sni:a.enable_sni})?;}seq.end()
+            authority:a.authority.expose_to_backend(),root_der_base64:a.root_der_base64.expose_to_backend(),enable_sni:a.enable_sni,
+            tls_server_name:a.tls_server_name.as_ref().map(Secret::expose_to_backend)})?;}seq.end()
     }
 }
 fn private_route(route:&ProfileRoute)->PrivateProfileRoute<'_>{match route{
@@ -624,28 +599,6 @@ pub(super) struct PrivateProfileRef<'a> {
     im_read_status:Option<&'a super::im_read_status_policy::NativeReadStatusConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     im_send:Option<&'a super::im_send_policy::NativeImSendConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    relation_updates:Option<super::relation_update_policy::NativeRelationUpdateConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    group_management:Option<super::group_management::NativeGroupManagementConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    group_creation:Option<super::group_create::NativeGroupCreateConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    group_owner_only:Option<super::group_owner_only::GroupOwnerOnlyConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    group_mixed_write:Option<super::group_create::GroupMixedWriteConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    session_alias_read: Option<SessionAliasReadConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    session_alias_preempt: Option<SessionAliasPreemptConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    relation_events:Option<super::group_events::NativeRelationEventsConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    org_relation_sync:Option<super::org_relation_sync::NativeOrgRelationSyncConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    relation_roster:Option<super::relation_roster::NativeRelationRosterConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    buddy_relation_check:Option<super::buddy_relation_check::NativeBuddyRelationCheckConfig>,
     connect_timeout_ms: u64, handshake_timeout_ms: u64, partial_timeout_ms: u64,
     io_timeout_ms: u64, rpc_timeout_ms: u64,
 }
@@ -691,8 +644,7 @@ impl<'a> PrivateConfigRef<'a> {
                 bootstrap_via_router: private_router_bootstrap(&p.bootstrap_via_router),
                 call_incoming:p.call_incoming.as_ref().map(|binding|PrivateCallIncomingRef{object_id:&binding.object_id,domain:&binding.domain}),
                 call_control:p.call_control.as_ref().map(|properties|PrivateProperties(properties)),
-                native_call_control:p.native_call_control,account_alive:p.account_alive.as_ref(),im_sync:p.im_sync.as_ref(),im_receipts:p.im_receipts.as_ref(),im_user_read:p.im_user_read.as_ref(),im_read_status:p.im_read_status.as_ref(),im_send:p.im_send.as_ref(),relation_updates:p.relation_updates,group_management:p.group_management,group_creation:p.group_creation,relation_events:p.relation_events,org_relation_sync:p.org_relation_sync,relation_roster:p.relation_roster,buddy_relation_check:p.buddy_relation_check,
-                group_owner_only:p.group_owner_only, group_mixed_write:p.group_mixed_write, session_alias_read:p.session_alias_read, session_alias_preempt:p.session_alias_preempt,
+                native_call_control:p.native_call_control,account_alive:p.account_alive.as_ref(),im_sync:p.im_sync.as_ref(),im_receipts:p.im_receipts.as_ref(),im_user_read:p.im_user_read.as_ref(),im_read_status:p.im_read_status.as_ref(),im_send:p.im_send.as_ref(),
                 connect_timeout_ms: p.connect_timeout_ms, handshake_timeout_ms: p.handshake_timeout_ms,
                 partial_timeout_ms: p.partial_timeout_ms, io_timeout_ms: p.io_timeout_ms, rpc_timeout_ms: p.rpc_timeout_ms,
             },
@@ -730,8 +682,7 @@ pub(super) fn private_profile_ref(p: &ProfileConfig) -> PrivateProfileRef<'_> {
         bootstrap_via_router: private_router_bootstrap(&p.bootstrap_via_router),
         call_incoming: p.call_incoming.as_ref().map(|b| PrivateCallIncomingRef { object_id: &b.object_id, domain: &b.domain }),
         call_control: p.call_control.as_deref().map(private_properties),
-        native_call_control:p.native_call_control,account_alive:p.account_alive.as_ref(),im_sync:p.im_sync.as_ref(),im_receipts:p.im_receipts.as_ref(),im_user_read:p.im_user_read.as_ref(),im_read_status:p.im_read_status.as_ref(),im_send:p.im_send.as_ref(),relation_updates:p.relation_updates,group_management:p.group_management,group_creation:p.group_creation,relation_events:p.relation_events,org_relation_sync:p.org_relation_sync,relation_roster:p.relation_roster,buddy_relation_check:p.buddy_relation_check,
-        group_owner_only:p.group_owner_only, group_mixed_write:p.group_mixed_write, session_alias_read:p.session_alias_read, session_alias_preempt:p.session_alias_preempt,
+        native_call_control:p.native_call_control,account_alive:p.account_alive.as_ref(),im_sync:p.im_sync.as_ref(),im_receipts:p.im_receipts.as_ref(),im_user_read:p.im_user_read.as_ref(),im_read_status:p.im_read_status.as_ref(),im_send:p.im_send.as_ref(),
         connect_timeout_ms: p.connect_timeout_ms, handshake_timeout_ms: p.handshake_timeout_ms,
         partial_timeout_ms: p.partial_timeout_ms, io_timeout_ms: p.io_timeout_ms, rpc_timeout_ms: p.rpc_timeout_ms,
     }

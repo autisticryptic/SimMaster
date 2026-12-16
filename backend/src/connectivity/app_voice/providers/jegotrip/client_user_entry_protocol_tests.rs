@@ -1,6 +1,4 @@
 //! Actions-only Client READ protocol/retention regressions, no original SDK execution.
-#[path="ue_alias_protocol_tests.rs"]
-mod ue_alias;
 use super::*;
 use crate::connectivity::app_voice::providers::jegotrip as n;
 use n::{user_entry_action::UserEntryAction,user_entry_client::ClientUserEntryQuery,user_entry_client_target::NewClientTarget,
@@ -8,7 +6,7 @@ use n::{user_entry_action::UserEntryAction,user_entry_client::ClientUserEntryQue
     rpc_envelope::{encode_reply,decode_request},rpc_stream::{Writer,Reader},router_connector::{RouterPolicy,RouterAnchor},session::{HostingSession,STATUS_REGISTER,STATUS_UNREGISTER}};
 use std::sync::{Arc,OnceLock};
 fn who()->AttemptOwner{let mut s=HostingSession::new("fixture-client-read".into());s.import(n::tests::imported(),100).unwrap();s.begin_login(100).unwrap()}
-fn router()->RouterPolicy{static ROOT:OnceLock<String>=OnceLock::new();let root=ROOT.get_or_init(||n::tls_engine::tests::Certificates::generate("IP:127.0.0.1").root.clone());RouterPolicy::supplied("Router:tls -h 127.0.0.1 -p 12345 -ri 12001;",&[RouterAnchor{router_id:12001,host:"127.0.0.1",port:12345,authority:"127.0.0.1",root,enable_sni:false}]).unwrap()}
+fn router()->RouterPolicy{static ROOT:OnceLock<String>=OnceLock::new();let root=ROOT.get_or_init(||n::tls_engine::tests::Certificates::generate("IP:127.0.0.1").root.clone());RouterPolicy::supplied("Router:tls -h 127.0.0.1 -p 12345 -ri 12001;",&[RouterAnchor{router_id:12001,host:"127.0.0.1",port:12345,authority:"127.0.0.1",root,enable_sni:false, tls_server_name: None }]).unwrap()}
 fn packet(id:i32,code:u32,result:&[u8])->Vec<u8>{let rpc=encode_reply(id,code,result).unwrap();let mut p=vec![1];p.extend_from_slice(rpc.expose_to_transport());p}
 fn body(reference:&[u8])->Vec<u8>{let mut w=Writer::new();w.boolean(true).unwrap();w.properties(&[]).unwrap();w.bytes(b"DestEntry:sarc -h 42.7 -p 98;").unwrap();w.bytes(b"").unwrap();w.bytes(reference).unwrap();w.bytes(b"").unwrap();w.finish().expose_to_transport().to_vec()}
 fn source(owner:&AttemptOwner,reference:&[u8])->(ArcRpcSession,RpcConnectionScope,OwnedBootstrapReply){let mut rpc=ArcRpcSession::new(owner.clone());let scope=rpc.connection_scope();let(id,_)=rpc.prepare_bootstrap(b"fixture",&[]).unwrap();let bytes=packet(id,0,&body(reference));let reply=match rpc.on_reply(owner,&scope,&bytes[1..]).unwrap().unwrap(){ArcReply::Bootstrap(value)=>value,_=>panic!("bootstrap")};(rpc,scope,reply)}

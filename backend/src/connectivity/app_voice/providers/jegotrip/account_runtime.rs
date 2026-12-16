@@ -27,27 +27,12 @@ use tokio::sync::{mpsc, Mutex as AsyncMutex};
 mod reconciliation;
 #[path="account_user_entry.rs"]
 mod user_entry;
-#[path="account_session_alias.rs"]
-mod session_alias;
-pub(super) use session_alias::AliasAccount;
-#[path="account_multi_aid.rs"]
-mod multi_aid;
-#[path="account_mixed_group.rs"]
-mod mixed_group;
-pub(super) use mixed_group::{MixedGroupWrite,MixedWriteApproval};
-#[cfg(test)] pub(super) use mixed_group::MixedWireTest;
 #[path="account_user_read_recipient.rs"]
 mod user_read_recipient;
 #[path="account_read_status.rs"]
 mod read_status;
 #[path="account_im_send.rs"]
 mod im_send;
-#[path="account_directory.rs"]
-mod directory;
-pub use directory::{DirectoryReadView,PreparedDirectoryRead,PreparedRosterRead,PreparedBuddyRelationCheck,BuddyRelationCheckView};
-#[path="account_relation_updates.rs"]
-mod relations;
-pub(crate) use relations::{PreparedRelationUpdate,PreparedGroupCreate,GroupCreateView};
 
 pub trait AccountBackendFactory: Send + Sync {
     /// Construction only. Network work remains inside the original-owned
@@ -106,29 +91,6 @@ pub struct AccountView {
     /// Separate finite DNS/TCP timeout step, never a TLS cause or retry grant.
     #[serde(skip_serializing_if="Option::is_none")]
     pub startup_connect_detail:Option<super::startup_diagnostics::StartupConnectDetail>,
-    /// Installed independent relation operation, not a WRITE/current SDK grant.
-    #[serde(skip_serializing_if="Option::is_none")]
-    pub relation_updates_supported:Option<bool>,
-    #[serde(skip_serializing_if="Option::is_none")]
-    pub group_management_supported:Option<bool>,
-    #[serde(skip_serializing_if="Option::is_none")]
-    pub group_creation_supported:Option<bool>,
-    #[serde(skip_serializing_if="Option::is_none")]
-    pub group_creation_properties_supported:Option<bool>,
-    #[serde(skip_serializing_if="Option::is_none")]
-    pub group_owner_only_supported:Option<bool>,
-    /// Installed admin mixed mode, not a web session or a write grant.
-    #[serde(skip_serializing_if="Option::is_none")]
-    pub group_mixed_write_supported:Option<bool>,
-    #[serde(skip_serializing_if="Option::is_none")]
-    pub buddy_relation_check_supported:Option<bool>,
-    /// Installation hint only; neither a cached count nor a READ/WRITE grant.
-    #[serde(skip_serializing_if="Option::is_none")]
-    pub session_alias_read_installed:Option<bool>,
-    #[serde(skip_serializing_if="Option::is_none")]
-    pub relation_events_supported:Option<bool>,
-    #[serde(skip_serializing_if="Option::is_none")]
-    pub relation_roster_supported:Option<bool>,
     /// Installed runtime operation only, not a user-read or SDK authorization.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub im_user_read_supported:Option<bool>,
@@ -143,9 +105,6 @@ pub struct AccountView {
     /// Installed original Group READ support, not a WRITE or runtime grant.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub im_reconciliation_supported:Option<bool>,
-    /// Installed directory READ policy, not current SDK/relationship permission.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub directory_queries_supported:Option<bool>,
     /// Current original auxiliary reference support, never authentication/readiness.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_entry_supported:Option<bool>,
@@ -161,7 +120,7 @@ fn view(metadata: AccountMetadata, phase: Phase, cleanup: bool, error: Option<&'
         // A hosted SDK acknowledgement is not verified SMS/call/media support.
         incoming_call_ready: false, incoming_message_ready: false, outbound_authorized: false,
         provider_availability: "unsupported", manual_start_required: true, cleanup_on_disconnect: None, cleanup_error: None,
-        reconnect_attempt: None, reconnect_state: None, reconnect_error: None, account_alive_state:None, startup_failure:None, startup_tls_detail:None, startup_connect_detail:None, relation_updates_supported:None,group_management_supported:None,group_creation_supported:None,group_creation_properties_supported:None,group_owner_only_supported:None,group_mixed_write_supported:None,buddy_relation_check_supported:None,session_alias_read_installed:None,relation_events_supported:None,relation_roster_supported:None, im_user_read_supported:None, im_user_read_recipient_supported:None, im_read_status_supported:None, im_read_status_recipient_supported:None, im_send_supported:None, im_reconciliation_supported:None, directory_queries_supported:None, user_entry_supported:None, user_entry_uid_local_supported:None, last_error: error }
+        reconnect_attempt: None, reconnect_state: None, reconnect_error: None, account_alive_state:None, startup_failure:None, startup_tls_detail:None, startup_connect_detail:None, im_user_read_supported:None, im_user_read_recipient_supported:None, im_read_status_supported:None, im_read_status_recipient_supported:None, im_send_supported:None, im_reconciliation_supported:None, user_entry_supported:None, user_entry_uid_local_supported:None, last_error: error }
 }
 fn phase_name(phase: Phase) -> &'static str {
     match phase {
@@ -220,7 +179,6 @@ struct ManagedRun {
     revision: u64,
     inbox_nonce: String,
     run_token: Arc<RunToken>,
-    relation_configuration:Option<Arc<super::relation_journal::RelationConfiguration>>,
     finalized: AtomicBool,
     notifications: Option<Arc<dyn NoticePlanner>>,
     sms_supported: bool,
@@ -463,7 +421,6 @@ impl AccountManager {
         snapshot.im_read_status_supported=Some(run.backend.im_read_status_enabled());
         snapshot.im_send_supported=Some(run.backend.im_send_enabled());
         snapshot.im_reconciliation_supported=Some(run.backend.im_reconciliation_enabled());
-        snapshot.directory_queries_supported=Some(run.backend.directory_queries_enabled());
         snapshot.cleanup_error = *lock(&run.cleanup_error);
         if let Some(owner)=controller.resource_owner() {
             snapshot.im_user_read_recipient_supported=Some(run.backend.user_read_enabled()&&run.backend.user_entry_supported(&owner));
@@ -474,21 +431,6 @@ impl AccountManager {
             snapshot.startup_failure=run.backend.startup_failure_observation(&owner);
             snapshot.startup_tls_detail=run.backend.startup_tls_detail_observation(&owner);
             snapshot.startup_connect_detail=run.backend.startup_connect_detail_observation(&owner);
-            snapshot.relation_updates_supported=Some(run.backend.relation_updates_enabled());
-            snapshot.group_management_supported=Some(run.backend.group_management_enabled());
-            snapshot.group_creation_supported=Some(run.backend.group_creation_enabled());
-            snapshot.group_creation_properties_supported=Some(run.backend.group_creation_properties_enabled());
-            if run.backend.owner_only_installed(){snapshot.group_owner_only_supported=Some(run.backend.owner_only_supported(&owner));}
-            if observed_phase==Phase::Hosted&&run.backend.group_mixed_write_enabled()
-                &&run.database.with_conn(super::group_create_store::admin_mixed_installed).unwrap_or(false){
-                snapshot.group_mixed_write_supported=Some(true);
-            }
-            snapshot.buddy_relation_check_supported=Some(run.backend.buddy_relation_check_enabled());
-            if run.backend.session_alias_installed() && run.accepting.load(Ordering::SeqCst) && !run.stopping.load(Ordering::SeqCst) && run.im_gate.live() {
-                snapshot.session_alias_read_installed = Some(true);
-            }
-            snapshot.relation_events_supported=Some(run.backend.relation_events_enabled());
-            snapshot.relation_roster_supported=Some(run.backend.relation_roster_enabled());
         }
         if run.reconnect.is_some() {
             snapshot.reconnect_attempt = Some(run.reconnect_attempt);
@@ -720,7 +662,7 @@ impl AccountManager {
         }
         let metadata = self.check_revision(line_id, expected_revision)?;
         self.require_released(line_id,&slot).await?;
-        let (StoredAccount { metadata: stored, config },relation_configuration) = self.database.with_conn(|conn| relations::load_original_account(conn,line_id))?
+        let StoredAccount { metadata: stored, config } = self.database.with_conn(|conn| account_store::load(conn, line_id))?
             .ok_or("app_account_not_found")?;
         if stored.revision != metadata.revision { return Err("app_account_revision_conflict"); }
         config.validate(now)?;
@@ -733,9 +675,6 @@ impl AccountManager {
         let reconnect_attempt = previous.map_or(1, |(_, attempt)| attempt);
         let call_settings = config.runtime_calls()?;
         let (backend, events) = self.factory.build(&config)?;
-        let alias_opt_in = config.profile.session_alias_read.is_some_and(|p| p.current_session);
-        if alias_opt_in != backend.session_alias_installed() { return Err("app_account_configuration_invalid"); }
-        let alias_binding = if alias_opt_in { Some(backend.reserve_alias_binding()?) } else { None };
         let mut controller = HostingController::new(line_id.to_owned(), Some(backend.clone()));
         controller.import(config.credentials, now).map_err(controller_error)?;
         let holder = lock(&self.claim).as_ref().map(|claim| claim.instance.clone());
@@ -744,7 +683,7 @@ impl AccountManager {
         let im_gate=super::im_inbox::ImReceiptGate::fresh();
         let read_status_targets=backend.im_read_status_enabled().then(||super::im_inbox::ReadStatusTargets::original(self.database.clone(),run_token.clone(),im_gate.clone(),self.read_status_budget.clone()));
         let run = Arc::new(ManagedRun { line_id: line_id.to_owned(), database: self.database.clone(), revision: metadata.revision,
-            inbox_nonce, run_token, relation_configuration, finalized: AtomicBool::new(false), notifications:self.notifications.clone(),
+            inbox_nonce, run_token, finalized: AtomicBool::new(false), notifications:self.notifications.clone(),
             sms_supported, credential_expiry, cleanup_on_disconnect,
             reconnect, reconnect_attempt, hosted_once: AtomicBool::new(false), supervisor: lock(&self.supervisor).clone(),
             reconnect_task: Mutex::new(None), reconnect_state: Mutex::new(None), reconnect_error: Mutex::new(None),
@@ -759,10 +698,6 @@ impl AccountManager {
             accepting: AtomicBool::new(true), stopping: AtomicBool::new(false), error: Mutex::new(None), task: AsyncMutex::new(None) });
         // Retain the owning backend BEFORE any await that can create IO. A
         // cancelled HTTP future leaves this same run available for stop/retry.
-        if let Some(binding) = alias_binding {
-            // Only this start owns the initializer of the previously empty cell.
-            assert!(binding.set(AliasAccount::original(&run)).is_ok());
-        }
         *lock(&slot.run) = Some(run.clone());
         let mut retirement = Retirement::new(run.clone());
         let weak = Arc::downgrade(&run);
@@ -1104,10 +1039,6 @@ async fn consume_events(run: std::sync::Weak<ManagedRun>, mut events: mpsc::Rece
                         if let Err(code)=im::delivery(&run,controller.phase(),&mut im,delivery).await{*lock(&run.error)=Some(code);run.retire();}
                         if let Err(code)=im_sync.drive(&run,&controller,&mut im).await{*lock(&run.error)=Some(code);run.retire();}
                     }
-                    BackendEventPayload::GroupEvent(event)=>{
-                        controller.tick(unix_now(),Instant::now());
-                        if let Err(code)=im::group_event_delivery(&run,controller.phase(),&mut im,event).await{*lock(&run.error)=Some(code);run.retire();}
-                    }
                     BackendEventPayload::ImStatus(delivery)=>{
                         controller.tick(unix_now(),Instant::now());
                         if let Err(code)=im::status_delivery(&run,controller.phase(),&mut im,delivery).await{*lock(&run.error)=Some(code);run.retire();}
@@ -1230,5 +1161,3 @@ mod offline_tests;
 #[cfg(test)]
 #[path = "account_runtime_tests.rs"]
 mod tests;
-#[cfg(test)]
-pub(crate) use tests::mixed_admin_test_peer;

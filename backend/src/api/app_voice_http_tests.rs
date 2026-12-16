@@ -36,7 +36,6 @@ mod app_voice_accounts {
     include!("app_voice_invite_notification_http_tests.rs");
     include!("app_voice_im_http_tests.rs");
     include!("app_voice_im_info_http_tests.rs");
-    include!("app_voice_native_directory_http_tests.rs");
     include!("app_voice_im_receipt_http_tests.rs");
     include!("app_voice_im_user_read_http_tests.rs");
     include!("app_voice_im_reconciliation_http_tests.rs");
@@ -48,17 +47,6 @@ mod app_voice_accounts {
     include!("app_voice_im_read_status_http_tests.rs");
     include!("app_voice_im_read_status_recipient_http_tests.rs");
     include!("app_voice_im_send_http_tests.rs");
-    include!("app_voice_relation_http_tests.rs");
-    include!("app_voice_relation_intent_http_tests.rs");
-    include!("app_voice_relation_event_http_tests.rs");
-    include!("app_voice_org_relation_http_tests.rs");
-    include!("app_voice_roster_http_tests.rs");
-    include!("app_voice_buddy_check_http_tests.rs");
-    include!("app_voice_group_management_http_tests.rs");
-    include!("app_voice_group_create_http_tests.rs");
-    include!("app_voice_group_owner_only_http_tests.rs");
-    include!("app_voice_group_mixed_http_tests.rs");
-    include!("app_voice_session_alias_http_tests.rs");
 
     #[tokio::test]
     async fn push_status_is_authenticated_read_only_and_reports_unconfigured_receivers_without_secret_export() {

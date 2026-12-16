@@ -29,9 +29,6 @@ mod reconnect;
 mod recovery;
 #[path = "account_client_ex_tests.rs"]
 mod client_ex;
-#[path = "session_alias_account_tests.rs"]
-mod session_alias_read;
-pub(crate) use session_alias_read::multi_aid::peer as mixed_admin_test_peer;
 
 async fn phase(manager: &AccountManager, line: &str, wanted: &str) -> AccountView {
     tokio::time::timeout(Duration::from_secs(4), async {

@@ -37,7 +37,7 @@ function ProfileDetails({ profile, defaultSmdp }: { profile: EsimProfile; defaul
 
 /** Inline cards only; each dialog is scoped to one operation, never a page. */
 export function EsimProfileManager({ state, disabled = false, visible = true }: { state: ManagerState; disabled?: boolean; visible?: boolean }) {
-  const { manager, euicc, profiles, lpac, loading, operation, needsRefresh, error, success } = state
+  const { manager, euicc, profiles, lpac, loading, operation, switchStage, needsRefresh, error, success } = state
   const [dialog, setDialog] = useState<ProfileDialog | null>(null)
   const [rename, setRename] = useState('')
   const [confirmation, setConfirmation] = useState('')
@@ -106,7 +106,7 @@ export function EsimProfileManager({ state, disabled = false, visible = true }: 
     const done = dialog.type === 'rename' ? await manager.rename(selected.iccid, rename)
       : dialog.type === 'delete' ? await manager.delete(selected.iccid, confirmation)
         : dialog.type === 'switch' ? await manager.switch(selected.iccid) : false
-    if (done) setDialog(null)
+    if (done || dialog.type === 'switch') setDialog(null)
   }
 
   return <Box sx={{ minWidth: 0 }}>
@@ -118,7 +118,7 @@ export function EsimProfileManager({ state, disabled = false, visible = true }: 
       {loading && <LinearProgress aria-label="正在读取 eSIM" sx={{ mb: 1.5 }} />}
       {error && <Alert severity="warning" sx={{ mb: 1.5 }}>{error}</Alert>}
       {needsRefresh && <Alert severity="warning" sx={{ mb: 1.5 }}>请先刷新确认当前状态，勿连续重复提交。</Alert>}
-      {operation && <Alert severity="info" sx={{ mb: 1.5 }}>{operation === 'switch' ? '切换中，请等待配置及网络恢复…' : '正在执行 eSIM 操作，请勿重复提交…'}</Alert>}
+      {operation && <Alert severity="info" sx={{ mb: 1.5 }}>{switchStage || '正在执行 eSIM 操作，请勿重复提交…'}</Alert>}
       {(lpac?.usable || euicc) && <>
         <Box data-testid="esim-summary" display="grid" gridTemplateColumns="repeat(2, minmax(0, 1fr))" gap={1.25} mb={2}>
           <Paper data-testid="esim-eid-card" variant="outlined" sx={{ p: 1.25, minWidth: 0 }}>
@@ -153,6 +153,7 @@ export function EsimProfileManager({ state, disabled = false, visible = true }: 
                 <Chip size="small" label={profileStateLabel(profile)} sx={{ height: 20, fontSize: '0.65rem', flexShrink: 0 }} />
               </Box>
               <Typography variant="caption" color="text.secondary" display="block" noWrap mb={1}>{maskedIccid(profile.iccid)}</Typography>
+              {switchBlocked && switchBlocked !== '已启用' && <Typography variant="caption" display="block" color="warning.main" mb={1}>{switchBlocked}</Typography>}
               <Box data-testid="esim-profile-actions" sx={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 0.5, '& .MuiButton-root': { minWidth: 0, px: 0.25, fontSize: '0.75rem', whiteSpace: 'nowrap' } }}>
                 <Button size="small" variant="outlined" disabled={busy} onClick={() => setDialog({ type: 'details', iccid: profile.iccid })}>详情</Button>
                 <Button size="small" variant="outlined" disabled={unavailable} onClick={() => { setRename(profile.name || ''); setDialog({ type: 'rename', iccid: profile.iccid }) }}>重命名</Button>
@@ -176,7 +177,8 @@ export function EsimProfileManager({ state, disabled = false, visible = true }: 
           <DialogContentText sx={{ mb: 2 }}>确定删除「{safeText(selected?.name || '未命名')} · {maskedIccid(selected?.iccid || '')}」？该操作不可撤销，请输入「{CONFIRM_DELETE_PROFILE}」继续操作。</DialogContentText>
           <TextField fullWidth autoFocus label={`请输入 ${CONFIRM_DELETE_PROFILE}`} value={confirmation} disabled={busy} onChange={(event) => setConfirmation(event.target.value)} />
         </>}
-        {busy && <Box display="flex" alignItems="center" gap={1} mt={2}><CircularProgress size={18} /><Typography variant="body2">{operation === 'switch' ? '正在切换并核实状态…' : '正在处理…'}</Typography></Box>}
+        {busy && <Box role="status" display="flex" alignItems="center" gap={1} mt={2}><CircularProgress size={18} /><Typography variant="body2">{switchStage || '正在处理…'}</Typography></Box>}
+        {dialog?.type === 'switch' && !busy && unavailable && <Alert severity="warning" sx={{ mt: 1 }}>当前线路不可操作，请关闭弹窗后刷新确认。</Alert>}
       </DialogContent>
       <DialogActions>
         <Button disabled={busy} onClick={() => setDialog(null)}>{dialog?.type === 'details' ? '关闭' : '取消'}</Button>

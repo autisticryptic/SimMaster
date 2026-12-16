@@ -3,14 +3,14 @@ use super::*;
 use crate::connectivity::app_voice::providers::jegotrip::{session::HostingSession,tests::imported,tls_engine::tests::Certificates};
 use tokio::io::{AsyncReadExt,AsyncWriteExt};
 fn owner()->AttemptOwner{let mut s=HostingSession::new("fixture-router".into());s.import(imported(),100).unwrap();s.begin_login(100).unwrap()}
-fn anchor(root:&str,port:u16)->RouterAnchor<'_>{RouterAnchor{router_id:12001,host:"127.0.0.1",port,authority:"127.0.0.1",root,enable_sni:false}}
+fn anchor(root:&str,port:u16)->RouterAnchor<'_>{RouterAnchor{router_id:12001,host:"127.0.0.1",port,authority:"127.0.0.1",root,enable_sni:false, tls_server_name: None }}
 fn policy(root:&str,port:u16)->RouterPolicy{RouterPolicy::supplied(&format!("Router:tls -h 127.0.0.1 -p {port} -ri 12001;"),&[anchor(root,port)]).unwrap()}
 #[test]
 fn all_router_endpoints_must_have_one_exact_trust_association_before_dns(){
  let cert=Certificates::generate("IP:127.0.0.1");let reference="Router:tls -h 127.0.0.1 -p 443 -ri 12001;tls -h 127.0.0.2 -p 444 -ri 12002;";
  assert!(RouterPolicy::supplied(reference,&[anchor(&cert.root,443)]).is_err());
  assert!(RouterPolicy::supplied("Router:tls -h 127.0.0.1 -p 443 -ri 12001;",&[anchor(&cert.root,443),anchor(&cert.root,443)]).is_err());
- let second=RouterAnchor{router_id:12002,host:"127.0.0.2",port:444,authority:"127.0.0.2",root:&cert.root,enable_sni:false};
+ let second=RouterAnchor{router_id:12002,host:"127.0.0.2",port:444,authority:"127.0.0.2",root:&cert.root,enable_sni:false, tls_server_name: None };
  let p=RouterPolicy::supplied(reference,&[anchor(&cert.root,443),second]).unwrap();assert_eq!(p.len(),2);
  assert!(!format!("{p:?}").contains("127.0.0"));
 }

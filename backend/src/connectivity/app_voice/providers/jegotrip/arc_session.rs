@@ -50,20 +50,13 @@ impl fmt::Debug for ArcLoginInputs<'_> {
 #[path="im_send_identity.rs"]
 mod send_identity;
 pub(super) use send_identity::ImSendIdentity;
-#[path="relation_identity.rs"]
-mod relation_identity;
-pub(super) use relation_identity::RelationIdentity;
-#[path="rpc_relation_update_session.rs"]
-mod relation_session;
-#[path="rpc_alias_realm.rs"]
-mod alias_realm;
 struct ArcAuthentication { user_id: Vec<u8>, selected_session_id: Vec<u8>, token: Vec<u8> }
 impl Drop for ArcAuthentication {
     fn drop(&mut self) { self.user_id.zeroize(); self.selected_session_id.zeroize(); self.token.zeroize(); }
 }
 
 #[derive(Clone, Copy)]
-enum PendingKind { Bootstrap, Login, Swap, Logout, Call, ImRead, ImWrite, UserRead, ImSend, RelationUpdate, Offline { position: i64 } }
+enum PendingKind { Bootstrap, Login, Swap, Logout, Call, ImRead, ImWrite, UserRead, ImSend, Offline { position: i64 } }
 struct PendingCall{ticket:CallControlTicket,operation:CallOperation}
 
 struct PendingRpc {
@@ -86,7 +79,6 @@ pub struct ArcRpcSession {
     next_id: Option<i32>,
     pending: BTreeMap<i32, PendingRpc>,
     authentication: Option<ArcAuthentication>,
-    alias_source: Option<std::sync::Weak<super::batch_scheduler::AliasOrigin>>,
     hosting_tracker_taken: bool,
     batch_scheduler_taken: bool,
     packet_transport_taken: bool,
@@ -97,8 +89,6 @@ pub struct ArcRpcSession {
     received_replies:Vec<super::rpc_im_received::OwnedReceivedReply>,
     user_read_replies:Vec<super::im_user_read_rpc::OwnedUserReadReply>,
     send_replies:Vec<super::rpc_im_send::OwnedImSendReply>,
-    relation_requests:BTreeMap<i32,Arc<super::rpc_relation_update::RelationRpcRequest>>,
-    relation_replies:Vec<super::rpc_relation_update::OwnedRelationReply>,
 }
 
 impl fmt::Debug for ArcRpcSession {
@@ -117,7 +107,6 @@ pub struct OwnedBatchReply<'a> {
     call_id: i32,
     reply: BatchReply<'a>,
     scheduler: Option<Arc<()>>,
-    alias_source: Option<std::sync::Weak<super::batch_scheduler::AliasOrigin>>,
 }
 
 impl<'a> OwnedBatchReply<'a> {
@@ -125,11 +114,6 @@ impl<'a> OwnedBatchReply<'a> {
     pub fn call_id(&self) -> i32 { self.call_id }
     pub fn reply(&self) -> &BatchReply<'a> { &self.reply }
     pub(super) fn is_scheduled(&self) -> bool { self.scheduler.is_some() }
-    pub(super) fn observe_alias_basis(&self) {
-        if let Some(source) = self.alias_source.as_ref().and_then(std::sync::Weak::upgrade) {
-            source.observe_domain_basis(&self.reply.properties);
-        }
-    }
     pub(super) fn matches_scheduler(&self, scheduler: &Arc<()>) -> bool {
         self.scheduler.as_ref().is_some_and(|original| Arc::ptr_eq(original, scheduler))
     }
@@ -212,8 +196,8 @@ impl ArcRpcSession {
         let connection=RpcConnectionScope::fresh();let call_book=CallBook::new(owner.clone(),connection.clone());
         let alive=super::alive_session::AliveLink::original(owner.clone(),connection.clone());
         Self { owner, connection, phase: ArcPhase::Initial,
-            next_id: Some(1), pending: BTreeMap::new(), authentication: None, alias_source: None, hosting_tracker_taken: false,
-            batch_scheduler_taken: false, packet_transport_taken: false,common_transport_claimed:false,common_identity:None,main_account:None,login_uri:None,login_application:None,login_domain:None,call_book,alive,im_replies:Vec::new(),received_replies:Vec::new(),user_read_replies:Vec::new(),send_replies:Vec::new(),relation_requests:BTreeMap::new(),relation_replies:Vec::new() }
+            next_id: Some(1), pending: BTreeMap::new(), authentication: None, hosting_tracker_taken: false,
+            batch_scheduler_taken: false, packet_transport_taken: false,common_transport_claimed:false,common_identity:None,main_account:None,login_uri:None,login_application:None,login_domain:None,call_book,alive,im_replies:Vec::new(),received_replies:Vec::new(),user_read_replies:Vec::new(),send_replies:Vec::new() }
     }
 
     pub fn connection_scope(&self) -> RpcConnectionScope { self.connection.clone() }
@@ -257,10 +241,6 @@ impl ArcRpcSession {
     pub(super) fn bind_common_identity(&mut self,identity:&[u8])->Result<(),CodecError>{
         if !self.common_transport_claimed||self.phase()!=ArcPhase::Initial||!self.pending.is_empty()||self.common_identity.is_some(){return Err(CodecError::InvalidField);}
         validate_bytes(identity,true)?;self.common_identity=Some(identity.to_vec());Ok(())
-    }
-    pub(super) fn initial_common_object_is(&self, entry: &[u8]) -> bool {
-        self.common_transport_claimed && self.phase() == ArcPhase::Initial && !self.connection.session_revoked()
-            && self.pending.is_empty() && self.common_identity.as_deref() == Some(entry)
     }
     /// Original account-level `mainAccount` captured from a matched login reply.
     /// Not a credential and not a routing override.
@@ -327,14 +307,9 @@ impl ArcRpcSession {
     }
 
     pub(super) fn prepare_im_read(&mut self,binding:Arc<super::im_delivery::ImBinding>,query:Arc<super::rpc_im::ImQuery>,gate:Arc<super::im_inbox::ImReceiptGate>,deadline:std::time::Instant)->Result<(i32,RpcBytes),CodecError>{
-        let deadline=query.clipped_deadline(deadline);
         if !self.native_receiver_scope()||!binding.matches(&self.owner,&self.connection)||!gate.live()||std::time::Instant::now()>=deadline
-            ||query.operation()==super::rpc_im::ImOperation::SetReceived||query.directory_query()&&!binding.directory_queries()||!query.directory_input_matches(&self.connection){return Err(CodecError::InvalidField);}
-        if query.buddy_check_query()&&(!binding.policy().buddy_relation_check()||!query.buddy_context_current(&self.owner,&self.connection,&gate)){return Err(CodecError::InvalidField);}
-        if query.created_properties_query()&&(!binding.policy().creation_properties()||!query.created_context_current(&self.owner,&self.connection,&gate)){return Err(CodecError::InvalidField);}
+            ||query.operation()==super::rpc_im::ImOperation::SetReceived{return Err(CodecError::InvalidField);}
         if self.pending.len()>=MAX_MAP_ENTRIES||self.im_reply_count()>=MAX_MAP_ENTRIES{return Err(CodecError::TooLarge);}
-        if query.created_properties_query(){return self.prepare_created_properties_read(binding,query,gate,deadline);}
-        if query.buddy_check_query(){return self.prepare_buddy_check_read(binding,query,gate,deadline);}
         let auth=self.authentication.as_ref().ok_or(CodecError::InvalidField)?;
         if !binding.authenticates(&auth.user_id,&auth.selected_session_id){return Err(CodecError::InvalidField);}
         let arguments=query.arguments(&auth.user_id)?;let id=self.next_id.ok_or(CodecError::InvalidCallId)?;
@@ -347,28 +322,6 @@ impl ArcRpcSession {
         let request=super::rpc_im::ImRequest::original(binding,query.clone(),gate,deadline,id,budget)?;
         self.next_id=id.checked_add(1);self.pending.insert(id,PendingRpc{kind:PendingKind::ImRead,selected_session_id:None,scheduler:None,call:None,im:Some(request),received:None,user_read:None,send:None});Ok((id,bytes))
     }
-    fn prepare_buddy_check_read(&mut self,binding:Arc<super::im_delivery::ImBinding>,query:Arc<super::rpc_im::ImQuery>,gate:Arc<super::im_inbox::ImReceiptGate>,deadline:std::time::Instant)->Result<(i32,RpcBytes),CodecError>{
-        let super::rpc_im::ImQuery::BuddyCheck{uid,..}=query.as_ref()else{return Err(CodecError::InvalidField);};
-        let auth=self.authentication.as_ref().ok_or(CodecError::InvalidField)?;if !binding.authenticates(&auth.user_id,&auth.selected_session_id){return Err(CodecError::InvalidField);}
-        let id=self.next_id.ok_or(CodecError::InvalidCallId)?;let method=query.method().as_bytes();let arguments_size=9+uid.len();
-        let size=1+4+4+(4+2+4+6)+(4+5+4+auth.token.len())+4+method.len()+4+arguments_size;
-        // New query reserves its envelope/body/packet peak before allocation.
-        // Use the original request holder, pending limit, deadline and Drop.
-        let budget=self.connection.reserve_native_rpc(size.checked_mul(3).and_then(|n|n.checked_add(arguments_size+query.retained_bytes()+512)).ok_or(CodecError::TooLarge)?)?;
-        let arguments=query.arguments(&auth.user_id)?;let mut w=super::rpc_stream::Writer::measured(size)?;w.i32(id)?;w.properties(&[RpcProperty{key:b"id",value:super::rpc_im::GROUP_OBJECT},RpcProperty{key:b"token",value:&auth.token}])?;w.bytes(method)?;w.bytes(arguments.expose_to_transport())?;let bytes=w.finish();
-        let request=super::rpc_im::ImRequest::original(binding,query,gate,deadline,id,budget)?;
-        self.next_id=id.checked_add(1);self.pending.insert(id,PendingRpc{kind:PendingKind::ImRead,selected_session_id:None,scheduler:None,call:None,im:Some(request),received:None,user_read:None,send:None});Ok((id,bytes))
-    }
-    fn prepare_created_properties_read(&mut self,binding:Arc<super::im_delivery::ImBinding>,query:Arc<super::rpc_im::ImQuery>,gate:Arc<super::im_inbox::ImReceiptGate>,deadline:std::time::Instant)->Result<(i32,RpcBytes),CodecError>{
-        let super::rpc_im::ImQuery::CreatedProperties{receipt,..}=query.as_ref()else{return Err(CodecError::InvalidField);};
-        let auth=self.authentication.as_ref().ok_or(CodecError::InvalidField)?;if !binding.authenticates(&auth.user_id,&auth.selected_session_id){return Err(CodecError::InvalidField);}
-        let id=self.next_id.ok_or(CodecError::InvalidCallId)?;let method=query.method().as_bytes();let arguments_size=17+receipt.group().len();let size=1usize+4+4+(4+2+4+6)+(4+5+4+auth.token.len())+4+method.len()+4+arguments_size;
-        let budget=self.connection.reserve_native_rpc(size.checked_mul(3).and_then(|n|n.checked_add(arguments_size+query.retained_bytes()+512)).ok_or(CodecError::TooLarge)?)?;
-        let arguments=query.arguments(&auth.user_id)?;let mut w=super::rpc_stream::Writer::measured(size)?;w.i32(id)?;w.properties(&[RpcProperty{key:b"id",value:super::rpc_im::GROUP_OBJECT},RpcProperty{key:b"token",value:&auth.token}])?;w.bytes(method)?;w.bytes(arguments.expose_to_transport())?;let bytes=w.finish();let request=super::rpc_im::ImRequest::original(binding,query,gate,deadline,id,budget)?;
-        self.next_id=id.checked_add(1);self.pending.insert(id,PendingRpc{kind:PendingKind::ImRead,selected_session_id:None,scheduler:None,call:None,im:Some(request),received:None,user_read:None,send:None});Ok((id,bytes))
-    }
-    pub(super) fn pending_created_properties(&self,id:i32)->Option<Arc<super::rpc_im::ImRequest>>{self.pending.get(&id).and_then(|p|p.im.as_ref()).filter(|r|r.query().created_properties_query()).cloned()}
-    pub(super) fn pending_buddy_check(&self,id:i32)->Option<Arc<super::rpc_im::ImRequest>>{self.pending.get(&id).and_then(|p|p.im.as_ref()).filter(|r|r.query().buddy_check_query()).cloned()}
     pub(super) fn take_im_replies(&mut self)->Vec<super::rpc_im::OwnedImReply>{std::mem::take(&mut self.im_replies)}
     pub(super) fn retire_im_read(&mut self,id:i32){
         if self.pending.get(&id).is_some_and(|p|matches!(p.kind,PendingKind::ImRead)){self.pending.remove(&id);}
@@ -502,7 +455,6 @@ impl ArcRpcSession {
         self.next_id = id.checked_add(1); self.pending.clear();self.call_book.close();self.alive.close();
         self.pending.insert(id, PendingRpc { kind: PendingKind::Logout, selected_session_id: None, scheduler: None,call:None,im:None,received:None,user_read:None,send:None });
         self.im_replies.clear();self.received_replies.clear();self.user_read_replies.clear();self.send_replies.clear();
-        self.retire_alias_source();
         self.phase = ArcPhase::LogoutPending; Ok((id, bytes))
     }
 
@@ -569,14 +521,12 @@ impl ArcRpcSession {
     /// Retire timeouts explicitly. A submitted login may have changed remote
     /// state, so cancelling it closes this incarnation rather than reopening it.
     pub fn retire_request(&mut self, id: i32) {
-        self.relation_requests.remove(&id);
         if self.pending.remove(&id).is_some_and(|pending| matches!(pending.kind, PendingKind::Login | PendingKind::Logout)) {
             self.close();
         }
     }
 
     pub fn close(&mut self) {
-        self.retire_alias_source();
         self.phase = ArcPhase::Closed;
         self.connection.close();
         self.authentication = None;
@@ -584,7 +534,7 @@ impl ArcRpcSession {
         if let Some(account)=&mut self.main_account{account.zeroize();}self.main_account=None;
         if let Some(uri)=&mut self.login_uri{uri.zeroize();}self.login_uri=None;
         if let Some(app)=&mut self.login_application{app.zeroize();}self.login_application=None;if let Some(domain)=&mut self.login_domain{domain.zeroize();}self.login_domain=None;
-        self.pending.clear();self.im_replies.clear();self.received_replies.clear();self.user_read_replies.clear();self.send_replies.clear();self.relation_requests.clear();self.relation_replies.clear();self.call_book.close();self.alive.close();
+        self.pending.clear();self.im_replies.clear();self.received_replies.clear();self.user_read_replies.clear();self.send_replies.clear();self.call_book.close();self.alive.close();
     }
 
     pub fn accepts_scope(&self, owner: &AttemptOwner, connection: &RpcConnectionScope) -> bool {
@@ -610,7 +560,6 @@ impl ArcRpcSession {
         };
         let Some(mut pending) = self.pending.remove(&reply.call_id) else { return Ok(None); };
         let result = match pending.kind {
-            PendingKind::RelationUpdate=>{self.captured_relation_reply(reply.call_id,owner,connection,reply.result_code,reply.result_stream)?;return Ok(None);},
             PendingKind::ImRead=>{
                 let Some(request)=pending.im.take()else{self.close();return Err(CodecError::InvalidField);};
                 // A fully submitted READ has no durable remote write to
@@ -675,7 +624,6 @@ impl ArcRpcSession {
                     self.authentication = Some(ArcAuthentication { user_id: result.user_id.to_vec(),
                         selected_session_id, token: result.session_token.to_vec() });
                     self.phase = ArcPhase::Authenticated;
-                    self.observe_alias_properties(&result.properties);
                     ArcReply::Login(OwnedRpcCallback { owner: self.owner.clone(), callback: Callback::SdkLogin { success: true } })
                 }
                 _ => self.failure(),
@@ -688,14 +636,10 @@ impl ArcRpcSession {
                 _ => self.failure(),
             },
             PendingKind::Swap => match decode_swap_calls_reply(reply.result_code, reply.result_stream) {
-                Ok(result) if result.success => {
-                    // Preserve the original weak source until its scheduler
-                    // validates epoch/ACK before observing this response's patch.
-                    ArcReply::Swap(OwnedBatchReply {
-                        owner: self.owner.clone(), connection: self.connection.clone(), call_id: reply.call_id, reply: result,
-                        scheduler: pending.scheduler.take(), alias_source: self.alias_source.clone(),
-                    })
-                },
+                Ok(result) if result.success => ArcReply::Swap(OwnedBatchReply {
+                    owner: self.owner.clone(), connection: self.connection.clone(), call_id: reply.call_id, reply: result,
+                    scheduler: pending.scheduler.take(),
+                }),
                 _ => self.failure(),
             },
         };

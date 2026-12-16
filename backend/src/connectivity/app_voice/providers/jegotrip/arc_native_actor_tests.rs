@@ -1,14 +1,4 @@
 //! Actions-only original Router/TLS/Channel/Common -> ARC actor regressions.
-#[path="ue_alias_actor_io_tests.rs"]
-mod ue_alias;
-#[path="ue_alias_actor_deadline_tests.rs"]
-mod alias_deadline;
-#[path="ue_preempt_io_tests.rs"]
-mod preempt;
-#[path="ue_realm_context_io_tests.rs"]
-mod realm_context;
-#[path="ue_batch_io_tests.rs"]
-mod multi_aid;
 #[path = "startup_diagnostics_tests.rs"]
 mod startup_diagnostics;
 #[path="im_read_actor_tests.rs"]

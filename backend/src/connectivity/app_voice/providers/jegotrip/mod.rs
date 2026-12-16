@@ -6,13 +6,6 @@
 //! HTTP/SIP transport is provided. A real backend must implement the SDK path
 //! before this provider can be installed as available.
 pub mod batch_scheduler;
-mod ue_alias_data;
-mod ue_alias_action;
-mod ue_alias_login;
-mod ue_realm;
-mod ue_batch_query;
-mod ue_batch_read;
-mod ue_preempt;
 mod batch_retention;
 pub mod arc_protocol;
 mod direct_history;
@@ -52,31 +45,6 @@ pub(crate) mod im_data;
 pub(crate) mod im_text;
 pub(crate) mod im_info;
 pub(crate) mod im_content;
-pub(crate) mod group_directory_data;
-pub(crate) mod group_relation_updates;
-pub(crate) mod group_management;
-pub(crate) mod group_create;
-pub(crate) mod group_owner_only;
-pub(super) mod group_create_store;
-pub(super) mod group_create_read;
-pub(super) mod group_management_store;
-pub(crate) mod buddy_relation_check;
-pub(crate) mod group_events;
-mod group_event_delivery;
-pub(crate) mod group_event_inbox;
-mod group_event_packets;
-pub(crate) mod org_relation_sync;
-pub(crate) mod org_relation_inbox;
-pub(crate) mod relation_roster;
-pub(crate) mod relation_update_policy;
-pub(crate) mod relation_journal;
-#[cfg(test)]
-pub(crate) mod group_owner_only_test_support;
-#[cfg(test)]
-pub(crate) mod session_alias_account_peer;
-#[cfg(test)]
-pub(crate) mod relation_http_test_peer;
-mod rpc_relation_update;
 pub(crate) mod im_status;
 mod im_status_delivery;
 pub(crate) mod im_receive_state;

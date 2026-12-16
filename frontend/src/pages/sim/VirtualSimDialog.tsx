@@ -5,6 +5,7 @@ import {
 } from '@mui/material'
 import { api, type Non3gppProviderView, type VirtualSimProfileView } from '../../api/current'
 import AppAccountLoginPane from './AppAccountLoginPane'
+import JegotripConfigurationDialog from './JegotripConfigurationDialog'
 
 interface Props {
   open: boolean
@@ -56,6 +57,8 @@ export default function VirtualSimDialog({ open, onClose, onSaved, onAppSaved, i
   const [accessKind, setAccessKind] = useState<AccessKind>('five_codes')
   const [draft, setDraft] = useState<Draft>(emptyDraft)
   const [providers, setProviders] = useState<Non3gppProviderView[]>([])
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [settingsRevision, setSettingsRevision] = useState(0)
 
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -225,7 +228,12 @@ export default function VirtualSimDialog({ open, onClose, onSaved, onAppSaved, i
           </Box>
 
           {error ? <Alert severity="error">{error}</Alert> : null}
-          </> : <AppAccountLoginPane open={open} onCreated={onAppSaved} />}
+          </> : <>
+            <Button variant="outlined" size="small" sx={{ alignSelf: 'flex-start' }} onClick={() => setSettingsOpen(true)}>无忧行安装配置</Button>
+            <JegotripConfigurationDialog open={open && settingsOpen} onClose={() => setSettingsOpen(false)}
+              onSaved={() => { setSettingsRevision(v => v + 1); onAppSaved?.() }} />
+            <AppAccountLoginPane key={settingsRevision} open={open} onCreated={onAppSaved} />
+          </>}
         </Stack>
       </DialogContent>
       <DialogActions>

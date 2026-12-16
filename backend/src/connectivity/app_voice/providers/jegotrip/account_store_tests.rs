@@ -33,12 +33,31 @@ fn fixture(root: &str) -> AccountConfig {
         client_ex: false,
         native_receivers: None,
         bootstrap_via_router: None,
-        call_incoming:None,call_control:None,native_call_control:false,account_alive:None,im_sync:None,im_receipts:None,im_user_read:None,im_read_status:None,im_send:None,relation_updates:None,group_management:None,group_creation:None,group_owner_only:None,group_mixed_write:None,session_alias_read:None,session_alias_preempt:None,relation_events:None,org_relation_sync:None,relation_roster:None,buddy_relation_check:None,
+        call_incoming:None,call_control:None,native_call_control:false,account_alive:None,im_sync:None,im_receipts:None,im_user_read:None,im_read_status:None,im_send:None,
+        _relations:None,_management:None,_creation:None,_owner:None,_mixed:None,_alias:None,
+        _preempt:None,_events:None,_sync:None,_roster:None,_buddy:None,
         connect_timeout_ms: 1000, handshake_timeout_ms: 3000, partial_timeout_ms: 300,
         io_timeout_ms: 2000, rpc_timeout_ms: 2000,
     } }
 }
 fn id(number: u64) -> String { format!("app-account-{number:032x}") }
+#[test]
+fn deleting_an_account_removes_only_its_legacy_group_and_roster_rows() {
+    let conn = memory();
+    let cert = Certificates::generate("DNS:fixture.invalid");
+    create(&conn, &id(1), &fixture(&cert.root), 100).unwrap();
+    conn.execute_batch("CREATE TABLE app_voice_group_creations(line_id TEXT);
+        CREATE TABLE app_voice_relation_rosters(id INTEGER,line_id TEXT);
+        CREATE TABLE app_voice_relation_roster_members(roster_id INTEGER);
+        INSERT INTO app_voice_relation_roster_members VALUES(1),(2);").unwrap();
+    for n in [1u64,2] {
+        conn.execute("INSERT INTO app_voice_group_creations VALUES (?1)",[id(n)]).unwrap();
+        conn.execute("INSERT INTO app_voice_relation_rosters VALUES (?1,?2)",rusqlite::params![n,id(n)]).unwrap();
+    }
+    delete(&conn,&id(1),1).unwrap();
+    assert_eq!(conn.query_row("SELECT group_concat(line_id) FROM app_voice_group_creations",[],|r|r.get::<_,String>(0)).unwrap(),id(2));
+    assert_eq!(conn.query_row("SELECT group_concat(roster_id) FROM app_voice_relation_roster_members",[],|r|r.get::<_,String>(0)).unwrap(),"2");
+}
 fn memory() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
     initialize_schema(&conn).unwrap();

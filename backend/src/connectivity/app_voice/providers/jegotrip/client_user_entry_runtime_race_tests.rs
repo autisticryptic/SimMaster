@@ -98,7 +98,7 @@ impl RaceWire{
 }
 async fn run(race:Race){
     let mut wire=RaceWire::open(race).await;let mut profile=RuntimeProfile::supplied_common_bootstrap(bootstrap_inputs(),bootstrap_common(&wire.root,wire.port),bootstrap_route()).unwrap();
-    if race==Race::SharedBudget{let receivers=n::native_receiver::NativeReceiverConfig{direct_domains:None,invite_notifications:None,im_messages:Some(n::im_delivery::NativeImConfig{notification_timeout_ms:3000,receive_info:false,directory_queries:false})};profile=profile.with_native_receivers(Some(&receivers)).unwrap().with_client_ex(true).unwrap();}
+    if race==Race::SharedBudget{let receivers=n::native_receiver::NativeReceiverConfig{direct_domains:None,invite_notifications:None,im_messages:Some(n::im_delivery::NativeImConfig{notification_timeout_ms:3000,receive_info:false})};profile=profile.with_native_receivers(Some(&receivers)).unwrap().with_client_ex(true).unwrap();}
     let denied=Arc::new(LegacyDenied{calls:AtomicUsize::new(0)});let(backend,mut events)=NativeHostingBackend::new(profile,denied.clone());let who=owner();
     backend.login(who.clone(),SdkLoginRequest{server_address:BOOTSTRAP_SDK,..request(&wire.root)}).await.unwrap();let parent=backend.original_scope(&who).unwrap();backend.pause_original_polls_for_test(&who,&parent,true).unwrap();
     wait_callback(&mut events,&who,&parent,Callback::SdkLogin{success:true}).await;backend.update_status(who.clone(),STATUS_REGISTER,gateway()).await.unwrap();wait_callback(&mut events,&who,&parent,Callback::HostingAck{success:true}).await;
