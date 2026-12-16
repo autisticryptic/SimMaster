@@ -60,6 +60,34 @@ test('switch with lost HTTP reply verifies the new profile without replaying the
   expect(fixture.requests.filter(r => r.path.endsWith('/esim/profiles'))).toHaveLength(3)
 })
 
+test('switch still verifies the card if the HTTP body stalls after successful headers', async ({ page }) => {
+  await page.clock.install()
+  const fixture = await setup(page)
+  await page.evaluate(() => {
+    const fetchMockedApi = window.fetch.bind(window)
+    window.fetch = async (input, init) => {
+      const result = await fetchMockedApi(input, init)
+      if (!result.url.endsWith('/enable') || !init?.signal) return result
+      const signal = init.signal
+      return new Response(new ReadableStream({
+        start(controller) {
+          signal.addEventListener('abort', () => controller.error(signal.reason), { once: true })
+          document.body.dataset.waitingForBody = 'true'
+        },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
+  })
+  const card = page.getByTestId('esim-profile-card').nth(1)
+  await card.getByRole('button', { name: '切换', exact: true }).click()
+  await page.getByRole('button', { name: '确认切换', exact: true }).click()
+  await expect(page.locator('body')).toHaveAttribute('data-waiting-for-body', 'true')
+  await page.clock.fastForward(45_001)
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(card).toContainText('已启用')
+  expect(fixture.requests.filter(r => r.path.endsWith('/enable'))).toHaveLength(1)
+  expect(fixture.requests.filter(r => r.path.endsWith('/esim/profiles'))).toHaveLength(3)
+})
+
 test('two summary rows, private EID copy, manufacturer, four small buttons and adaptive columns', async ({ page, context }, testInfo) => {
   await context.grantPermissions(['clipboard-read', 'clipboard-write'])
   // Obsolete backend fields must not restore the removed capacity editor.

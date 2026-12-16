@@ -112,12 +112,13 @@ class InviteNotificationContracts(unittest.TestCase):
         pane=(R/'frontend/src/pages/sim/AppInviteNotificationsPane.tsx').read_text(encoding='utf-8')
         self.assertIn('if (!enabled) return',pane);self.assertIn('loaded?.line === lineId',pane)
         self.assertIn('active = false; if (timer) clearTimeout(timer)',pane)
-        self.assertIn('Message IM 消费器尚未装配',pane)
+        self.assertIn('双向声音需在通话中确认',pane)
         for forbidden in ['setAppAccountRunning','answer_call','submitJegotripLogin','localStorage','sessionStorage','peer:', 'sdp:']:
             self.assertNotIn(forbidden,pane)
     def test_sdk_invite_metadata_parser_is_bounded_own_properties_and_not_a_readiness_label(self):
         policy=(R/'frontend/src/policies/sdkInviteNotifications.ts').read_text(encoding='utf-8')
-        self.assertIn('value.slice(0, 128)',policy);self.assertIn('rows.length === 16',policy)
+        self.assertIn('value.slice(0, 128)',policy);self.assertIn('.slice(0, 16)',policy)
+        self.assertIn("Object.hasOwn(entry, 'media_active') && entry.media_active === true",policy)
         self.assertIn('Number.isSafeInteger(id)',policy);self.assertIn("Object.prototype.hasOwnProperty.call(entry, 'sdk_invite_notification')",policy)
         self.assertIn('不代表渠道送达、来电已接听或媒体就绪',policy)
         self.assertIn('不推断设备授信或接收成功',policy)

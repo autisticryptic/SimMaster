@@ -1,6 +1,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { sdkInviteLabel, sdkInviteRows } from '../src/policies/sdkInviteNotifications.ts'
+void test('current call is visible ahead of past calls and a media flag alone never implies connected', () => {
+  const rows = sdkInviteRows([
+    ...Array.from({ length: 24 }, (_, i) => ({ history_id: i + 10, phase: 'ended' })),
+    { history_id: 5, phase: 'ringing', media_active: true },
+    { history_id: 6, phase: 'connected', media_active: false },
+    { history_id: 7, phase: 'connected', media_active: true },
+  ])
+  assert.equal(rows.length, 16)
+  assert.deepEqual(rows.slice(0, 3).map(row => row.phase), ['已接通 · 媒体已启动', '已接通 · 媒体未确认', '来电响铃中'])
+})
 void test('original SDK Invite consumption label is not channel delivery answer media or trust readiness', () => {
   assert.match(sdkInviteLabel('consumed'), /已消费并持久保存/)
   assert.match(sdkInviteLabel('consumed'), /不代表渠道送达、来电已接听或媒体就绪/)

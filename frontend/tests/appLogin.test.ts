@@ -2,7 +2,16 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { appLoginInput, canSubmitAppLogin, jegotripLoginInput, canSubmitJegotripLogin, emptyAppLoginDraft, validJegotripDeviceId, validPhoneAppUuid, deviceTrustQueryLabel, deviceSyncLabel, callForwardingQueryLabel, localReceiverTaskLabel, appLoginError, appBusinessLabel, appLoginPhase, appLoginNeedsPolling, type AppLoginDraft } from '../src/policies/appLogin.ts'
 import type { AppLoginAttempt } from '../src/api/current.ts'
-import { jegotripLines, receiverStatus } from '../src/policies/jegotripLines.ts'
+import { hostedSmsRows, jegotripLines, receiverStatus } from '../src/policies/jegotripLines.ts'
+
+void test('hosted SMS displays only classified incoming records from the selected receiver', () => {
+  const sms = { id: 1, line_id: 'line-a', transport: 'app_voice', classification: 'smgw_text', direction: 'incoming',
+    phone_number: 'fixture sender', content: 'one', timestamp: '2026-12-01T01:02:03Z', timestamp_source: 'received' }
+  const rows = hostedSmsRows([sms, sms, { ...sms, id: 2, line_id: 'line-b' }, { ...sms, id: 3, classification: 'unclassified' },
+    { ...sms, id: 4, direction: 'outgoing' }, { ...sms, id: 5, transport: 'modem' }, { ...sms, id: 6, timestamp: 'invalid' }], 'line-a')
+  assert.deepEqual(rows, [{ id: 1, sender: 'fixture sender', content: 'one', time: sms.timestamp, received: true }])
+  assert.throws(() => hostedSmsRows({}, 'line-a'))
+})
 
 void test('matching masked numbers never merge accounts or assign readiness to an unrelated SIM', () => {
   const summary = { masked_number: '***42', masked_login_name: 'A', last_authenticated_at: 1, configuration_revision: 1 }

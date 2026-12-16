@@ -426,9 +426,8 @@ async function request<T>(
     ? window.setTimeout(() => controller.abort(), timeoutMs)
     : undefined
 
-  let response: Response
   try {
-    response = await fetch(`${API_BASE}${url}`, {
+    const response = await fetch(`${API_BASE}${url}`, {
       headers: {
         'Content-Type': 'application/json',
         ...fetchOptions.headers,
@@ -437,6 +436,9 @@ async function request<T>(
       ...fetchOptions,
       signal: controller?.signal ?? fetchOptions.signal,
     })
+    // Keep the timeout active until the body has arrived. During a modem
+    // reset the connection can stall after the headers but before the JSON.
+    return await readApiResponse<T>(response, url, { method: fetchOptions.method, returnText, skipAuthRedirect, imSendNonceTag })
   } catch (err) {
     if (controller?.signal.aborted) {
       throw new Error(`Request timed out after ${timeoutMs}ms`)
@@ -445,7 +447,10 @@ async function request<T>(
   } finally {
     if (timeoutId !== undefined) window.clearTimeout(timeoutId)
   }
+}
 
+async function readApiResponse<T>(response: Response, url: string, options: RequestOptions): Promise<T> {
+  const { method, returnText, skipAuthRedirect, imSendNonceTag } = options
   if (!response.ok) {
     if (response.status === 401 && !skipAuthRedirect) {
       redirectToLogin()
@@ -454,7 +459,7 @@ async function request<T>(
     let imSendNotAdmitted = false
     try {
       const payload = await response.json()
-      if (imSendNonceTag && fetchOptions.method === 'POST' && url.endsWith('/im-outbox')) imSendNotAdmitted = imSendFailureEnvelope(payload, imSendNonceTag)
+      if (imSendNonceTag && method === 'POST' && url.endsWith('/im-outbox')) imSendNotAdmitted = imSendFailureEnvelope(payload, imSendNonceTag)
       if (typeof payload === 'object' && payload !== null && 'message' in payload) {
         const message = (payload as { message?: unknown }).message
         if (typeof message === 'string') apiMessage = message
@@ -1198,6 +1203,10 @@ class SimAdminCurrentAPI {
 
   async getAppCalls(lineId: string) {
     return request<ApiResponse<unknown>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/calls`, { cache: 'no-store', timeoutMs: 10000 })
+  }
+
+  async getHostedSms(lineId: string) {
+    return request<ApiResponse<unknown>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/messages?limit=20`, { cache: 'no-store', timeoutMs: 10000 })
   }
 
   async getAppCallNotifications(lineId: string) {
