@@ -10,6 +10,101 @@ fn owner()->AttemptOwner{let mut s=HostingSession::new("fixture-router-runtime".
 fn policy(root:&str,port:u16)->RouterPolicy{RouterPolicy::supplied(&format!("Router:tls -h 127.0.0.1 -p {port} -ri 12001;"),&[
  RouterAnchor{router_id:12001,host:"127.0.0.1",port,authority:"127.0.0.1",root,enable_sni:false, tls_server_name: None }]).unwrap()}
 fn timeouts()->RouterTimeouts{RouterTimeouts{connect:Duration::from_secs(2),handshake:Duration::from_secs(3),partial:Duration::from_secs(1),io:Duration::from_secs(2),startup:Duration::from_secs(5)}}
+
+fn greeting(id: u32, destination: u16, flag: u8) -> Vec<u8> {
+    let mut data = Vec::from(id.to_be_bytes());
+    data.extend_from_slice(&destination.to_be_bytes());
+    data.extend_from_slice(&[0, 0x11]);
+    data.extend_from_slice(&[0; 12]);
+    data.extend_from_slice(&[0xff, 0xff, flag]);
+    data
+}
+
+#[test]
+fn greeting_rejects_rpc_data_extra_routes_truncation_and_trailing_fields() {
+    let valid = greeting(21, 10, 14);
+    for n in 0..valid.len() { assert!(RouterHello::parse(&valid[..n]).is_err()); }
+    for index in [6,7,8,19,20,21,22] {
+        let mut malformed = valid.clone();
+        malformed[index] ^= 1;
+        assert!(RouterHello::parse(&malformed).is_err());
+    }
+    let mut extra = valid;
+    extra.push(0);
+    assert!(RouterHello::parse(&extra).is_err());
+}
+
+#[tokio::test]
+async fn server_first_router_waits_for_both_greetings_and_uses_this_peer_reference() {
+    let cert = Certificates::generate("IP:127.0.0.1");
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,0)).await.unwrap();
+    let p = policy(&cert.root,listener.local_addr().unwrap().port()).with_server_hello(true).unwrap();
+    let server = cert.server_config(&tokio_rustls::rustls::version::TLS12);
+    let peer = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = tokio_rustls::TlsAcceptor::from(server).accept(tcp).await.unwrap();
+        let hello = greeting(0xffff_0012,0,2);
+        tls.write_u32(hello.len() as u32).await.unwrap();
+        tls.write_all(&hello[..7]).await.unwrap();
+        tls.flush().await.unwrap();
+        tls.write_all(&hello[7..]).await.unwrap();
+        tls.flush().await.unwrap();
+        assert_eq!(packet(&mut tls).await,hello);
+        let peer = greeting(0x0123_4567,0x2345,14);
+        tls.write_u32(peer.len() as u32).await.unwrap();
+        tls.write_all(&peer).await.unwrap();
+        tls.flush().await.unwrap();
+        let bytes = packet(&mut tls).await;
+        assert_eq!(&bytes[..23],greeting(0x2345,0,0).as_slice());
+        let request = decode_request(&bytes[23..]).unwrap();
+        assert_eq!(request.method,b"clientConnect1.RouterClient.Common");
+        assert_eq!(&request.arguments[9..13],&0x0123_4567u32.to_be_bytes());
+        assert_eq!(&request.arguments[13..],&12001u32.to_be_bytes());
+        let mut answer = greeting(0x0028_000a,0,1);
+        // The existing fixture includes a length, 8-byte path, 12-byte route
+        // and one Common reply byte. Reuse its independently encoded RPC only.
+        answer.extend_from_slice(&reply()[25..]);
+        tls.write_u32(answer.len() as u32).await.unwrap();
+        tls.write_all(&answer).await.unwrap();
+        tls.flush().await.unwrap();
+        let _ = tls.read(&mut [0;1]).await;
+    });
+    let scope = RpcConnectionScope::fresh();
+    let path = RouterPath::open(owner(),scope.clone(),&p,&[],timeouts()).await.unwrap();
+    assert_eq!(path.ids(),Some((12001,12345)));
+    drop(path);
+    assert!(!scope.is_open());
+    tokio::time::timeout(Duration::from_secs(5),peer).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn server_first_router_never_falls_back_to_sending_connect_when_peer_is_silent_or_invalid() {
+    let cert = Certificates::generate("IP:127.0.0.1");
+    for silent in [false,true] {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,0)).await.unwrap();
+        let p = policy(&cert.root,listener.local_addr().unwrap().port()).with_server_hello(true).unwrap();
+        let server = cert.server_config(&tokio_rustls::rustls::version::TLS13);
+        let peer = tokio::spawn(async move {
+            let (tcp,_) = listener.accept().await.unwrap();
+            let mut tls = tokio_rustls::TlsAcceptor::from(server).accept(tcp).await.unwrap();
+            if !silent {
+                let forged = greeting(1,0,1);
+                tls.write_u32(forged.len() as u32).await.unwrap();
+                tls.write_all(&forged).await.unwrap();
+                tls.flush().await.unwrap();
+            }
+            assert!(matches!(tls.read(&mut [0;1]).await, Ok(0) | Err(_)));
+        });
+        let scope = RpcConnectionScope::fresh();
+        let mut limits = timeouts();
+        if silent { limits.startup = Duration::from_secs(1); }
+        let error = RouterPath::open(owner(),scope.clone(),&p,&[],limits).await.err().unwrap();
+        let expected = if silent { RouterConnectError::Timeout } else { RouterConnectError::Protocol };
+        assert_eq!(error,RouterIoError::Control(expected));
+        assert!(!scope.is_open());
+        tokio::time::timeout(Duration::from_secs(5),peer).await.unwrap().unwrap();
+    }
+}
 #[tokio::test]
 async fn physical_router_uses_only_the_configured_service_name_for_sni_and_san() {
     for valid in [true, false] {

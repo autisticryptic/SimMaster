@@ -23,6 +23,30 @@ impl From<PortError> for RouterIoError {fn from(e:PortError)->Self{match e {
 }}}
 const NODE_PROBE_INTERVAL:Duration=Duration::from_secs(3);
 const MAX_DELIVERY_BYTES:usize=super::router_packets::MAX_ROUTED_BODY_BYTES*2;
+
+// Server-first endpoints use a single, unfragmented Router/Common ping or
+// pong. Never accept an RPC, a route with extra addresses, or a data frame
+// in its place. The encrypted transport has already removed the length word.
+struct RouterHello { id: u32, destination: u16, flag: u8 }
+impl RouterHello {
+    fn parse(bytes: &[u8]) -> Result<Self, RouterIoError> {
+        if bytes.len() != 23 || bytes[6..8] != [0, 0x11] || bytes[8..20] != [0; 12]
+            || bytes[20..22] != [0xff, 0xff] || !matches!(bytes[22], 2 | 14) {
+            return Err(RouterConnectError::Protocol.into());
+        }
+        let id = u32::from_be_bytes([bytes[0],bytes[1],bytes[2],bytes[3]]);
+        let destination = u16::from_be_bytes([bytes[4],bytes[5]]);
+        Ok(Self {id, destination, flag: bytes[22]})
+    }
+
+    fn response(&self) -> TransportBytes {
+        let mut packet = vec![0; 23];
+        packet[..4].copy_from_slice(&self.id.to_be_bytes());
+        packet[7] = 0x11;
+        packet[20..].copy_from_slice(&[0xff, 0xff, 2]);
+        TransportBytes::from_bytes(packet)
+    }
+}
 #[derive(Clone, Copy)]
 pub(super) struct RouterTimeouts {pub connect:Duration,pub handshake:Duration,pub partial:Duration,pub io:Duration,pub startup:Duration}
 impl RouterTimeouts { fn validate(self)->Result<(),RouterIoError> {
@@ -80,9 +104,19 @@ impl RouterPath {
             deliveries:Vec::new(),delivery_bytes:0,last_node_probe:None,io_timeout:timeouts.io};
         let wire=path.engine.take_wire_output(&path.owner,&path.scope,Instant::now())?;
         path.write_wire(&wire,deadline).await?;
+        let mut early_hello = None;
         while path.engine.phase()!=TlsPhase::Verified {
             let input=path.receive_until(deadline).await?;
-            if input.packets_for(&path.owner,&path.scope).is_some_and(|packets|!packets.is_empty()) {return Err(RouterIoError::Configuration);}
+            let frames = input.packets_for(&path.owner,&path.scope).ok_or(RouterIoError::Scope)?;
+            if !frames.is_empty() {
+                if !policy.server_hello() || path.engine.phase() != TlsPhase::Verified || frames.len() != 1 {
+                    return Err(RouterIoError::Configuration);
+                }
+                early_hello = Some(RouterHello::parse(frames[0].expose_to_transport())?);
+            }
+        }
+        if policy.server_hello() {
+            Box::pin(path.exchange_hello(early_hello, deadline)).await?;
         }
         // Before any peer clock observation, native D639F4 clears delay/loss.
         let timing=RouterTiming{word1:Instant::now().duration_since(start).as_millis() as u16,word2:0,byte6:0};
@@ -96,6 +130,32 @@ impl RouterPath {
             path.flush_feedback(deadline).await?;
             if let Some(assignment)=assignment {path.assignment=Some(assignment);return Ok(path);}
         }
+    }
+    async fn read_hello(&mut self, deadline: Instant) -> Result<RouterHello, RouterIoError> {
+        loop {
+            let input = self.receive_until(deadline).await.map_err(|error| match error {
+                RouterIoError::Timeout => RouterIoError::Control(RouterConnectError::Timeout),
+                other => other,
+            })?;
+            match input.packets_for(&self.owner,&self.scope).ok_or(RouterIoError::Scope)? {
+                [] => continue, // TLS control data or a partial frame
+                [packet] => return RouterHello::parse(packet.expose_to_transport()),
+                _ => return Err(RouterConnectError::Protocol.into()),
+            }
+        }
+    }
+
+    async fn exchange_hello(&mut self, early: Option<RouterHello>, deadline: Instant) -> Result<(), RouterIoError> {
+        let server = match early { Some(frame) => frame, None => self.read_hello(deadline).await? };
+        let wire = self.engine.encrypt_packets(&self.owner, &self.scope, &[server.response()], Instant::now())?
+            .ok_or(RouterIoError::Scope)?;
+        self.write_wire(&wire, deadline).await?;
+        let peer = self.read_hello(deadline).await?;
+        if peer.flag != 14 { return Err(RouterConnectError::Protocol.into()); }
+        let source = if peer.destination != 0 { peer.destination } else { peer.id as u16 };
+        let next = ((server.id >> 16) as u16).wrapping_add(1);
+        self.tracker.finish_hello(peer.id, source, next, Instant::now())?;
+        Ok(())
     }
     pub(super) fn owner(&self)->AttemptOwner{self.owner.clone()}
     pub(super) fn scope(&self)->RpcConnectionScope{self.scope.clone()}

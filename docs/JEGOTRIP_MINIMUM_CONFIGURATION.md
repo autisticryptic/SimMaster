@@ -85,6 +85,8 @@ App 只有收到外层 code0、`authentication_code=1` 后才进入成功分支�
 | `runtime.sdk.selected_session_id` | 原生会话选择值，原默认 `<UnifiedSession>` | 是 selector，不是 token。当前显式原生模板仍要求正确值；本轮没有偷偷新增默认值 |
 | `runtime.hosting` | 网关 AuthnamePrefix / ChannelId / DeleteIntCode | 安装侧协议参数，不是授信代码 |
 | `profile.route.router_common` | 物理 Router、`-ri`、对应可信 anchors、固定预算 | 保留原地址/身份/证书对应关系，不能删 `-ri` 或把备用提示当 TLS 授权 |
+| `profile.route.router_common.anchors[].tls_server_name` | 可选的服务 DNS 身份 | 物理 `host` 和 `authority` 仍须匹配。填写后要求 `enable_sni: true`，发送 SNI、校验证书链和精确 SAN 使用同一个服务名。未填写时沿用原身份。 |
+| `profile.route.router_common.server_hello` | 可选的 Router 服务端先发问候模式，默认 `false` | 仅支持正数 `-ri`。TLS 完成后等待服务端问候与确认，再使用本次返回的引用 ID 发起连接。超时或帧非法时结束本次启动。 |
 | `profile.bootstrap_via_router` | 真实 `getAppConfigs` 后交接 | 目的地及 DomainName/DomainId/AppId/CC 来自匹配回复；不能预填猜测值 |
 | `profile.gateway_uri` / `gateway_metadata` | 匹配 loginSession 身份 / 原默认 `#SipGateway` | 正确 native bootstrap 模式下空 URI 动态派生；其他路径仍要求实际值 |
 | `profile.native_receivers` | 可选原生本地接收器及独立DIRECT域策略 | 显式`{}`使用原空deny-list；a1c6d88软件已验证，仅支持原Router/Common与未限定本地对象，不与旧incoming/call_incoming混用，不授媒体/Alive能力 |

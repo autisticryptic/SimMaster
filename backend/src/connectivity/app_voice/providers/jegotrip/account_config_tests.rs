@@ -505,8 +505,22 @@ pub(crate) fn native_fixture(root:&str,host:&str,port:u16)->AccountConfig{
     config.profile.route=ProfileRoute::RouterCommon(Box::new(RouterProfileConfig{
         reference:Secret::from_owned(format!("Router:tls -h {host} -p {port} -ri 12001;")),
         anchors:vec![RouterProfileAnchor{router_id:12001,host:Secret::from_owned(host.to_owned()),port,authority:Secret::from_owned(host.to_owned()),root_der_base64:Secret::from_owned(root.to_owned()),enable_sni:false, tls_server_name: None }],
-        access:vec![],endpoint_index:0,resolved_host_index:0,startup_timeout_ms:5000,attempt_timeout_ms:8000,compress_above:None,
+        access:vec![],server_hello:false,endpoint_index:0,resolved_host_index:0,startup_timeout_ms:5000,attempt_timeout_ms:8000,compress_above:None,
     }));config
+}
+#[test]
+fn server_first_router_mode_is_explicit_and_roundtrips_privately() {
+    let cert = Certificates::generate("DNS:fixture.invalid");
+    let mut config = native_fixture(&cert.root,"fixture.invalid",443);
+    let old = config.encode_private().unwrap();
+    assert!(!std::str::from_utf8(&old).unwrap().contains("server_hello"));
+    let ProfileRoute::RouterCommon(route) = &mut config.profile.route else {panic!()};
+    route.server_hello = true;
+    let bytes = config.encode_private().unwrap();
+    let stored = AccountConfig::decode_private(&bytes).unwrap();
+    let ProfileRoute::RouterCommon(route) = &stored.profile.route else {panic!()};
+    assert!(route.server_hello);
+    assert!(stored.runtime_profile().is_ok());
 }
 #[test]
 fn native_private_route_roundtrip_preserves_router_identity_roots_and_logical_entry(){
