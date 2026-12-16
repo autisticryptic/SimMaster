@@ -25,18 +25,21 @@ async fn stop_main(peer:&mut CommonPeer){let(_,flag)=hosting_call(peer).await;as
     assert_eq!(request.method,n::rpc_batch::SWAP_CALLS_METHOD.as_bytes());let mut r=Reader::versioned(request.arguments).unwrap();r.bytes().unwrap();r.bytes().unwrap();let body=n::rpc_batch::read_payload(&mut r).unwrap();
     peer.send(&[reply(request.call_id,&n::runtime_backend::tests::swap_result(None,true,body.fields))]).await;
 }while peer.next().await.is_some(){}}
-async fn account_flow(approved:bool){
+async fn account_flow(approved:bool, watch:bool){
     let cert=Certificates::generate("IP:127.0.0.1");let front=TcpListener::bind("127.0.0.1:0").await.unwrap();let port=front.local_addr().unwrap().port();
     let source=TcpListener::bind("127.0.0.1:0").await.unwrap();let source_port=source.local_addr().unwrap().port();let destination=TcpListener::bind("127.0.0.1:0").await.unwrap();let destination_port=destination.local_addr().unwrap().port();
     let alive=TcpListener::bind("127.0.0.1:0").await.unwrap();let alive_port=alive.local_addr().unwrap().port();let reference=format!("AccountAlive:stcp -h 127.0.0.1 -p {alive_port};");
     let tls=cert.server_config(&TLS13);let source_tls=tls.clone();let(early,after_early)=tokio::sync::oneshot::channel();let(registered,after_registered)=tokio::sync::oneshot::channel();let(eof,after_eof)=tokio::sync::oneshot::channel();let(ready,after_ready)=tokio::sync::oneshot::channel();
+    let (allow_registration, wait_for_registration) = tokio::sync::oneshot::channel();
     let relay=tokio::spawn(async move{let mut tasks=Vec::new();for port in [source_port,destination_port]{let(mut input,_)=front.accept().await.unwrap();let mut output=tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST,port)).await.unwrap();tasks.push(tokio::spawn(async move{let _=tokio::io::copy_bidirectional(&mut input,&mut output).await;}));}for task in tasks{task.await.unwrap();}});
     let bootstrap=tokio::spawn(async move{bounded(async move{let mut peer=CommonPeer::open(source,source_tls).await;let packet=peer.next().await.unwrap();let request=decode_request(&packet[1..]).unwrap();assert_eq!(request.method,n::rpc_bootstrap::GET_APP_CONFIGS_METHOD.as_bytes());
         peer.send(&[reply(request.call_id,&bootstrap_result_alive(reference.as_bytes()))]).await;while peer.next().await.is_some(){};}).await;});
     let alive_server=tokio::spawn(async move{bounded(async move{if approved{
         let mut peer=Peer::accept(alive).await;let(kind,bytes)=peer.next().await;assert_eq!(kind,CallKind::Request);let id=super::io::assert_registration(&bytes,b"fixture-user",b"fixture-original-selector",b"fixture-auth");
         assert_eq!(decode_request(&bytes).unwrap().metadata.iter().find(|p|p.key==b"mainAccount").unwrap().value,b"fixture-main-account");
-        after_early.await.unwrap();peer.send(CallKind::Reply,&alive_reply(id,true,b"")).await;peer.send(CallKind::Request,&check_request(7)).await;
+        after_early.await.unwrap();
+        if watch { wait_for_registration.await.unwrap(); }
+        peer.send(CallKind::Reply,&alive_reply(id,true,b"")).await;peer.send(CallKind::Request,&check_request(7)).await;
         let(kind,bytes)=peer.next().await;assert_eq!(kind,CallKind::Reply);let reply=decode_reply(&bytes).unwrap();let mut r=Reader::new(reply.result_stream).unwrap();assert!(r.boolean().unwrap());assert_eq!(r.u32().unwrap(),60);
         registered.send(()).unwrap();peer.eof().await;eof.send(()).unwrap();
     }else{
@@ -52,16 +55,59 @@ async fn account_flow(approved:bool){
         // followed by real status3 and the original SDK logout/EOF.
         after_eof.await.unwrap();stop_main(&mut peer).await;
     }).await;});
-    let temp=TempDatabase::new();let manager=AccountManager::new(temp.database.clone());let created=manager.create(config(&cert.root,port,alive_port,approved),100).await.unwrap();let line=created.account.line_id;
-    manager.start(&line,1,100).await.unwrap();bounded(after_ready).await.unwrap();let view=manager.get(&line,100).await.unwrap();assert_eq!(view.phase,"hosted");assert!(view.incoming_message_ready);assert!(!view.incoming_call_ready);
+    let temp=TempDatabase::new();let manager=AccountManager::new(temp.database.clone());
+    let mut cfg = config(&cert.root,port,alive_port,approved);
+    if watch {
+        cfg.cleanup_on_disconnect = true;
+        cfg.profile.rpc_timeout_ms = 8000;
+        cfg.profile.account_alive.as_mut().unwrap().outage_timeout_seconds = Some(30);
+    }
+    let created=manager.create(cfg,100).await.unwrap();let line=created.account.line_id;
+    manager.start(&line,1,100).await.unwrap();
+    if watch {
+        let waiting = bounded(async { loop {
+            let view = manager.get(&line, 100).await.unwrap();
+            if view.phase == "hosted" { break view; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }}).await;
+        assert!(!waiting.incoming_message_ready && !waiting.incoming_call_ready);
+        assert_eq!(waiting.provider_availability, "unsupported");
+        allow_registration.send(()).unwrap();
+    }
+    bounded(after_ready).await.unwrap();let view=manager.get(&line,100).await.unwrap();assert_eq!(view.phase,"hosted");assert!(view.incoming_message_ready);assert!(!view.incoming_call_ready);
     assert_eq!(view.account_alive_state,Some(if approved{"registered"}else{"blocked"}));let serialized=serde_json::to_string(&view).unwrap();for value in ["fixture-auth","fixture-main-account","fixture-original-selector","127.0.0.1"]{assert!(!serialized.contains(value));}
     let stopped=bounded(manager.stop(&line,1,100)).await.unwrap();assert!(!stopped.io_cleanup_required);assert!(!stopped.incoming_message_ready);bounded(main).await.unwrap();bounded(alive_server).await.unwrap();bounded(bootstrap).await.unwrap();bounded(relay).await.unwrap();
     assert!(!temp.database.with_conn(|c|n::account_runs::ownership_pending(c,&line)).unwrap());
 }
 #[tokio::test]
-async fn native_bootstrap_independent_alive_main_and_agent_checks_and_stop_join_keep_original_account(){Box::pin(account_flow(true)).await;}
+async fn native_bootstrap_independent_alive_main_and_agent_checks_and_stop_join_keep_original_account(){Box::pin(account_flow(true,false)).await;}
 #[tokio::test]
-async fn native_bootstrap_without_legacy_approval_has_no_independent_io_and_no_positive_check(){Box::pin(account_flow(false)).await;}
+async fn native_bootstrap_without_legacy_approval_has_no_independent_io_and_no_positive_check(){Box::pin(account_flow(false,false)).await;}
+#[tokio::test]
+async fn required_alive_withholds_readiness_until_both_registrations_are_confirmed(){Box::pin(account_flow(true,true)).await;}
+#[test]
+fn outage_guard_is_optional_and_requires_approved_agent_and_cleanup() {
+    let cert = Certificates::generate("IP:127.0.0.1");
+    let mut cfg = config(&cert.root, 12345, 8888, true);
+    let alive = cfg.profile.account_alive.as_mut().unwrap();
+    assert_eq!(alive.outage_timeout_seconds, None);
+    alive.outage_timeout_seconds = Some(30);
+    assert!(cfg.validate(100).is_err());
+    cfg.cleanup_on_disconnect = true;
+    cfg.validate(100).unwrap();
+    let stored = AccountConfig::decode_private(&cfg.encode_private().unwrap()).unwrap();
+    assert_eq!(stored.profile.account_alive.unwrap().outage_timeout_seconds, Some(30));
+    for invalid in [0, 14, 1801] {
+        cfg.profile.account_alive.as_mut().unwrap().outage_timeout_seconds = Some(invalid);
+        assert!(cfg.validate(100).is_err());
+    }
+    cfg.profile.account_alive.as_mut().unwrap().outage_timeout_seconds = Some(30);
+    cfg.profile.rpc_timeout_ms = 30000;
+    assert!(cfg.validate(100).is_err());
+    cfg.profile.rpc_timeout_ms = 2000;
+    cfg.profile.account_alive.as_mut().unwrap().allow_legacy_stcp = false;
+    assert!(cfg.validate(100).is_err());
+}
 #[test]
 fn alive_profile_requires_current_native_bootstrap_client_ex_and_explicit_configuration(){
     let cert=Certificates::generate("IP:127.0.0.1");let config=config(&cert.root,12345,8888,false);config.validate(100).unwrap();let bytes=config.encode_private().unwrap();let loaded=AccountConfig::decode_private(&bytes).unwrap();assert_eq!(bytes.as_slice(),loaded.encode_private().unwrap().as_slice());

@@ -62,6 +62,36 @@ async fn account_view_exposes_bounded_startup_failure_without_ready_and_stop_doe
     assert_eq!(manager.list(100).await.unwrap().len(),1);server.await.unwrap();
 }
 
+#[tokio::test]
+async fn automatic_cleanup_keeps_only_original_failure_codes_until_manual_stop() {
+    let cert = super::super::super::tls_engine::tests::DiagnosticCertificates::generate("DNS:wrong.fixture.invalid");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = bootstrap_account_config(&cert.root, listener.local_addr().unwrap().port());
+    config.cleanup_on_disconnect = true;
+    let server = tokio::spawn(no_payload_on_bad_name(listener, cert.server_config(&TLS13)));
+    let temp = TempDatabase::new();
+    let manager = AccountManager::new(temp.database.clone());
+    let line = manager.create(config, 100).await.unwrap().account.line_id;
+    assert!(manager.start(&line, 1, 100).await.is_err());
+    let failed = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let view = manager.get(&line, 100).await.unwrap();
+            if !view.io_cleanup_required { break view; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(failed.phase, "disconnected");
+    assert_eq!(failed.startup_failure.unwrap().stage, StartupStage::RouterTls);
+    assert_eq!(failed.startup_tls_detail.unwrap().phase, StartupPhase::Bootstrap);
+    assert!(failed.startup_connect_detail.is_none());
+    assert!(!failed.incoming_message_ready && !failed.incoming_call_ready);
+    assert!(!serde_json::to_string(&failed).unwrap().contains("fixture"));
+    manager.stop(&line, 1, 100).await.unwrap();
+    let stopped = manager.get(&line, 100).await.unwrap();
+    assert!(stopped.startup_failure.is_none() && stopped.startup_tls_detail.is_none());
+    server.await.unwrap();
+}
+
 #[path="runtime_tls_detail_tests.rs"]
 mod tls_detail;
 

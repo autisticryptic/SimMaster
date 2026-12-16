@@ -605,6 +605,12 @@ impl NativeHostingBackend {
     pub(super) fn original_scope(&self, owner: &AttemptOwner) -> Option<RpcConnectionScope> {
         self.original(owner).ok().map(|attempt| attempt.scope.clone())
     }
+    pub(super) fn current_alive_registered(&self) -> bool {
+        let attempt = lock(&self.state).slot.clone();
+        attempt.is_some_and(|attempt| attempt.alive_link.as_ref().is_some_and(|link| {
+            link.matches(&attempt.owner, &attempt.scope) && link.label() == "registered"
+        }))
+    }
     /// Classification survives the original matched handoff; no references or
     /// tokens are exported and this never means alive registration succeeded.
     pub(super) fn account_alive_observation(&self,owner:&AttemptOwner)->Option<&'static str> {
@@ -1408,7 +1414,12 @@ async fn event_pump(attempt: Arc<Attempt>, profile: Arc<RuntimeProfile>, sender:
                     Ok(commands) => commands, Err(_) => { terminal(&sender, &attempt, BackendFailure::Disconnected); return; }
                 };
                 let routing = borrowed(&profile.poll_routing); let mut retirement = Retirement::new(attempt.clone());
-                match commands.poll(&attempt.owner, &attempt.scope, &routing).await {
+                let result = if poll_requested {
+                    commands.poll(&attempt.owner, &attempt.scope, &routing).await
+                } else {
+                    commands.periodic_poll(&attempt.owner, &attempt.scope, &routing).await
+                };
+                match result {
                     Ok(receipt) if receipt.matches(&attempt.owner, &attempt.scope) => {
                         last_poll = Some(Instant::now()); poll_requested = false; retirement.disarm();
                     }

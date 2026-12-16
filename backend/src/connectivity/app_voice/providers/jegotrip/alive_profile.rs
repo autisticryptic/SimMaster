@@ -10,6 +10,10 @@ pub struct AccountAliveConfig{
     pub allow_legacy_stcp:bool,
     #[serde(default="default_interval")]
     pub interval_seconds:u32,
+    /// Optional continuous outage limit for an approved agent. No SDK login
+    /// is initiated here. The existing per-line supervisor owns recovery.
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub outage_timeout_seconds:Option<u32>,
     pub endpoints:Vec<AccountAliveEndpoint>,
 }
 fn default_interval()->u32{180}
@@ -37,6 +41,10 @@ impl AliveRoutes{
 }
 impl AlivePolicy{
     pub(super) fn capture(config:&AccountAliveConfig)->Result<Self,&'static str>{
+        if config.outage_timeout_seconds.is_some_and(|s| !(15..=1800).contains(&s)
+            || !config.allow_legacy_stcp || config.interval_seconds == 0) {
+            return Err("app_account_alive_configuration_invalid");
+        }
         if config.interval_seconds!=0&&!(60..=600).contains(&config.interval_seconds){return Err("app_account_alive_configuration_invalid");}
         if config.endpoints.len()>16||config.interval_seconds!=0&&config.endpoints.is_empty(){return Err("app_account_alive_configuration_invalid");}
         for (index,endpoint) in config.endpoints.iter().enumerate(){

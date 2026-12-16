@@ -171,7 +171,26 @@ pub(super) fn test_quiescence(token: RunToken) -> RunQuiescence { RunQuiescence 
 /// consumer belong to the current hosted owner. Never restored from storage.
 struct MessagingReadiness { owner: AttemptOwner, scope: RpcConnectionScope }
 #[derive(Clone, Copy)]
-struct TerminalObservation { phase: Phase, error: &'static str }
+struct TerminalObservation {
+    phase: Phase,
+    error: &'static str,
+    startup_failure: Option<super::startup_diagnostics::StartupFailure>,
+    tls_detail: Option<super::startup_diagnostics::StartupTlsDetail>,
+    connect_detail: Option<super::startup_diagnostics::StartupConnectDetail>,
+}
+
+/// A transient agent retry never cancels a live call. Only a matched
+/// registration clears the continuous outage timer. Projecting status has
+/// no effect on the timer, so recovery also works without an open web page.
+#[derive(Default)]
+struct AliveOutage { since: Option<Instant> }
+impl AliveOutage {
+    fn expired(&mut self, now: Instant, limit: Duration, registered: bool, busy: bool) -> bool {
+        if registered { self.since = None; return false; }
+        let start = *self.since.get_or_insert(now);
+        !busy && now.saturating_duration_since(start) >= limit
+    }
+}
 
 struct ManagedRun {
     line_id: String,
@@ -183,10 +202,11 @@ struct ManagedRun {
     notifications: Option<Arc<dyn NoticePlanner>>,
     sms_supported: bool,
     credential_expiry: Option<u64>,
+    alive_timeout: Option<Duration>,
     cleanup_on_disconnect: bool,
     reconnect: Option<super::account_config::ReconnectPolicy>,
     /// 1 for an explicit start; carried and incremented only by the supervisor,
-    /// reset after the run's own successful original HostingAck.
+    /// reset after HostingAck and any required independent registration.
     reconnect_attempt: u32,
     hosted_once: AtomicBool,
     supervisor: std::sync::Weak<AccountManager>,
@@ -215,6 +235,9 @@ struct ManagedRun {
     task: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
 }
 impl ManagedRun {
+    fn alive_ready(&self) -> bool {
+        self.alive_timeout.is_none() || self.backend.current_alive_registered()
+    }
     fn configuration_current(&self) -> Result<(), &'static str> {
         let metadata = self.database.with_conn(|conn| account_store::metadata(conn, &self.line_id))?
             .ok_or("app_account_not_found")?;
@@ -231,7 +254,7 @@ impl ManagedRun {
         }
     }
     fn message_ready(&self, now: u64) -> bool {
-        if !self.sms_supported || !self.accepting.load(Ordering::SeqCst) || self.stopping.load(Ordering::SeqCst)
+        if !self.sms_supported || !self.accepting.load(Ordering::SeqCst) || self.stopping.load(Ordering::SeqCst) || !self.alive_ready()
             || self.finalized.load(Ordering::SeqCst) || self.credential_expiry.is_some_and(|at| at <= now)
             || self.configuration_current().is_err() { return false; }
         let consumer_live = self.task.try_lock().is_ok_and(|task| task.as_ref().is_some_and(|task| !task.is_finished()));
@@ -241,7 +264,7 @@ impl ManagedRun {
             && self.backend.original_message_receiver_ready(&original.owner, &original.scope))
     }
     fn call_ready(&self, now: u64) -> bool {
-        if !self.accepting.load(Ordering::SeqCst) || self.stopping.load(Ordering::SeqCst)
+        if !self.accepting.load(Ordering::SeqCst) || self.stopping.load(Ordering::SeqCst) || !self.alive_ready()
             || self.finalized.load(Ordering::SeqCst) || self.credential_expiry.is_some_and(|at| at<=now)
             || self.configuration_current().is_err() { return false; }
         self.task.try_lock().is_ok_and(|task| task.as_ref().is_some_and(|task| !task.is_finished()))
@@ -431,6 +454,10 @@ impl AccountManager {
             snapshot.startup_failure=run.backend.startup_failure_observation(&owner);
             snapshot.startup_tls_detail=run.backend.startup_tls_detail_observation(&owner);
             snapshot.startup_connect_detail=run.backend.startup_connect_detail_observation(&owner);
+        } else if let Some(failed) = terminal {
+            snapshot.startup_failure = failed.startup_failure;
+            snapshot.startup_tls_detail = failed.tls_detail;
+            snapshot.startup_connect_detail = failed.connect_detail;
         }
         if run.reconnect.is_some() {
             snapshot.reconnect_attempt = Some(run.reconnect_attempt);
@@ -655,12 +682,13 @@ impl AccountManager {
             if old.manual_cleanup.load(Ordering::SeqCst) || !current.is_some_and(|run| Arc::ptr_eq(&run, old)) {
                 return Err("app_account_reconnect_superseded");
             }
-        } else if let Some(old) = lock(&slot.run).clone() {
-            // An explicit user start owns this account again: cancel any
-            // pending supervised start of the previous, finalized run.
-            old.cancel_reconnect();
         }
         let metadata = self.check_revision(line_id, expected_revision)?;
+        if previous.is_none() {
+            // An explicit user start owns this account again: cancel any
+            // pending start only after validating its configuration revision.
+            if let Some(old) = lock(&slot.run).clone() { old.cancel_reconnect(); }
+        }
         self.require_released(line_id,&slot).await?;
         let StoredAccount { metadata: stored, config } = self.database.with_conn(|conn| account_store::load(conn, line_id))?
             .ok_or("app_account_not_found")?;
@@ -670,6 +698,8 @@ impl AccountManager {
         let sms_supported = config.profile.native_receivers.is_some()
             || config.profile.incoming.as_ref().is_some_and(|binding| binding.receiver_kind == super::smgw_text::SMGW_RECEIVER);
         let credential_expiry = config.credentials.sdk.expires_at_unix_seconds;
+        let alive_timeout = config.profile.account_alive.as_ref().and_then(|p| p.outage_timeout_seconds)
+            .map(|seconds| Duration::from_secs(u64::from(seconds)));
         let cleanup_on_disconnect = config.cleanup_on_disconnect;
         let reconnect = config.reconnect;
         let reconnect_attempt = previous.map_or(1, |(_, attempt)| attempt);
@@ -684,7 +714,7 @@ impl AccountManager {
         let read_status_targets=backend.im_read_status_enabled().then(||super::im_inbox::ReadStatusTargets::original(self.database.clone(),run_token.clone(),im_gate.clone(),self.read_status_budget.clone()));
         let run = Arc::new(ManagedRun { line_id: line_id.to_owned(), database: self.database.clone(), revision: metadata.revision,
             inbox_nonce, run_token, finalized: AtomicBool::new(false), notifications:self.notifications.clone(),
-            sms_supported, credential_expiry, cleanup_on_disconnect,
+            sms_supported, credential_expiry, alive_timeout, cleanup_on_disconnect,
             reconnect, reconnect_attempt, hosted_once: AtomicBool::new(false), supervisor: lock(&self.supervisor).clone(),
             reconnect_task: Mutex::new(None), reconnect_state: Mutex::new(None), reconnect_error: Mutex::new(None),
             cleanup_work: AsyncMutex::new(()), cleanup_changed: tokio::sync::Notify::new(), cleanup_task: AsyncMutex::new(None),
@@ -858,10 +888,19 @@ async fn automatic_cleanup(weak: std::sync::Weak<ManagedRun>) {
         };
         let error = if phase == Phase::CredentialExpired { "app_account_credential_expired" }
             else { (*lock(&run.error)).unwrap_or("app_account_disconnected") };
+        // The controller drops its owner on successful cleanup. Preserve only
+        // this run's bounded diagnostic codes until a manual stop or fresh run.
+        let owner = controller.resource_owner();
+        let observation = TerminalObservation {
+            phase, error,
+            startup_failure: owner.as_ref().and_then(|o| run.backend.startup_failure_observation(o)),
+            tls_detail: owner.as_ref().and_then(|o| run.backend.startup_tls_detail_observation(o)),
+            connect_detail: owner.as_ref().and_then(|o| run.backend.startup_connect_detail_observation(o)),
+        };
         drop(controller);
         {
             let mut terminal = lock(&run.terminal_observation);
-            if !run.manual_cleanup.load(Ordering::SeqCst) { *terminal = Some(TerminalObservation { phase, error }); }
+            if !run.manual_cleanup.load(Ordering::SeqCst) { *terminal = Some(observation); }
         }
         let first = AccountManager::cleanup_original(&run, unix_now()).await;
         if first.is_err() && !run.finalized.load(Ordering::SeqCst) {
@@ -883,7 +922,7 @@ async fn automatic_cleanup(weak: std::sync::Weak<ManagedRun>) {
 /// Authentication/hosting rejection, expiry, revision/owner, storage, channel or
 /// protocol failures need user action and are never retried automatically.
 fn reconnect_retryable(code: &str) -> bool {
-    matches!(code, "app_account_disconnected" | "app_account_backend_unavailable" | "app_account_operation_timeout")
+    matches!(code, "app_account_disconnected" | "app_account_backend_unavailable" | "app_account_operation_timeout" | "app_account_alive_outage")
 }
 fn schedule_reconnect(run: &Arc<ManagedRun>) {
     let Some(policy) = run.reconnect else { return; };
@@ -892,7 +931,7 @@ fn schedule_reconnect(run: &Arc<ManagedRun>) {
     let retryable = terminal.is_some_and(|t| t.phase == Phase::Disconnected && reconnect_retryable(t.error))
         && run.credential_expiry.is_none_or(|at| at > unix_now());
     if !retryable { *lock(&run.reconnect_state) = Some("not_retryable"); return; }
-    // A run that reached its own HostingAck starts a new failure series.
+    // Do not reset the attempt budget on a partial registration.
     let next = if run.hosted_once.load(Ordering::SeqCst) { 1 } else { run.reconnect_attempt.saturating_add(1) };
     if next > policy.max_attempts { *lock(&run.reconnect_state) = Some("exhausted"); return; }
     let Some(manager) = run.supervisor.upgrade() else { *lock(&run.reconnect_state) = Some("unsupervised"); return; };
@@ -900,6 +939,7 @@ fn schedule_reconnect(run: &Arc<ManagedRun>) {
     let delay = policy.delay(next);
     let (weak_manager, weak_run) = (Arc::downgrade(&manager), Arc::downgrade(run));
     let mut task = lock(&run.reconnect_task);
+    if run.manual_cleanup.load(Ordering::SeqCst) || manager.shutting_down.load(Ordering::SeqCst) { return; }
     *lock(&run.reconnect_state) = Some("scheduled");
     *task = Some(tokio::spawn(reconnect_after(weak_manager, weak_run, next, delay)));
 }
@@ -982,6 +1022,7 @@ async fn handle_message(run: &ManagedRun, controller: &mut HostingController, de
 
 async fn consume_events(run: std::sync::Weak<ManagedRun>, mut events: mpsc::Receiver<BackendEvent>) {
     let mut pending = VecDeque::new();
+    let mut outage = AliveOutage::default();
     let mut offline = offline_reception::State::default();
     let mut im = im::State::default();
     let mut im_sync = im_sync::State::default();
@@ -1022,7 +1063,7 @@ async fn consume_events(run: std::sync::Weak<ManagedRun>, mut events: mpsc::Rece
                         let hosted = matches!(callback.callback, Callback::HostingAck { success: true });
                         match controller.on_callback(&owner, callback.callback, unix_now()).await {
                             Ok(true) if hosted && controller.phase() == Phase::Hosted => {
-                                run.hosted_once.store(true, Ordering::SeqCst);
+                                run.hosted_once.store(run.alive_ready(), Ordering::SeqCst);
                                 run.install_message_readiness(&owner, &scope);
                                 if let Some(calls) = &run.calls { if let Err(code) = calls.start(&owner,&scope).await { *lock(&run.error)=Some(code);run.retire(); } }
                                 offline.hosted(&run);
@@ -1133,6 +1174,28 @@ async fn consume_events(run: std::sync::Weak<ManagedRun>, mut events: mpsc::Rece
                         }
                         *lock(&run.error) = Some(code); run.retire();
                     } else { controller.tick(unix_now(), Instant::now()); }
+                    if controller.phase() == Phase::Hosted && run.accepting.load(Ordering::SeqCst) {
+                        if let (Some(limit), Some(owner)) = (run.alive_timeout, controller.resource_owner()) {
+                            let state = run.backend.account_alive_observation(&owner);
+                            let registered = state == Some("registered");
+                            if registered { run.hosted_once.store(true, Ordering::SeqCst); }
+                            let in_call = !registered && run.calls.as_ref().is_some_and(|c| c.active_count() > 0);
+                            if outage.expired(Instant::now(), limit, registered, in_call) {
+                                // Missing or unapproved configuration cannot be repaired by
+                                // logging in again. Revocation always owns its terminal reason.
+                                let Some(scope) = run.backend.original_scope(&owner) else { continue; };
+                                if !scope.is_open() || scope.session_revoked() || run.alive_ready() { continue; }
+                                let code = match state {
+                                    Some("retrying" | "registering" | "starting") => "app_account_alive_outage",
+                                    _ => "app_account_alive_unavailable",
+                                };
+                                let _ = controller.on_callback(&owner, Callback::Failure(BackendFailure::Disconnected), unix_now()).await;
+                                *lock(&run.error) = Some(if scope.session_revoked() { "app_account_session_revoked" } else { code });
+                                run.retire();
+                                continue;
+                            }
+                        }
+                    }
                     if run.accepting.load(Ordering::SeqCst) {
                         if let Some(message) = pending.pop_front() { handle_message(&run, &mut controller, message, &mut pending).await; }
                         offline_reception::drive(&run, &controller, &mut offline).await;

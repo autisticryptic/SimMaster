@@ -14,6 +14,7 @@ export default function AppAccountsPanel({ line, state, onLogin, onSettings }: P
   const busy = state.busy !== null
   const pending = ['sdk_login_pending', 'sdk_logged_in', 'hosting_pending', 'stopping'].includes(receiver?.phase ?? '')
   const current = !state.error && receiver?.phase === 'hosted'
+  const scheduled = receiver?.reconnect_state === 'scheduled'
   const diagnostic = receiver?.startup_failure
   return <Stack spacing={2} data-testid="jegotrip-line">
     <Paper variant="outlined" sx={{ p: { xs: 1.5, sm: 2 }, bgcolor: 'background.default' }}>
@@ -41,13 +42,18 @@ export default function AppAccountsPanel({ line, state, onLogin, onSettings }: P
         {receiver ? <Stack direction="row" gap={1} flexWrap="wrap" alignItems="center">
           <Chip size="small" color={current && receiver.incoming_message_ready ? 'success' : 'default'} label={current && receiver.incoming_message_ready ? '短信就绪' : '短信未就绪'} />
           <Chip size="small" color={current && receiver.incoming_call_ready ? 'success' : 'default'} label={current && receiver.incoming_call_ready ? '来电就绪' : '来电未就绪'} />
-          <Button size="small" variant="contained" disabled={busy || state.error || pending || receiver.io_cleanup_required || current} onClick={() => void state.operate(line, true)}>启动接收</Button>
-          <Button size="small" variant="outlined" disabled={busy || state.error || !receiver.io_cleanup_required} onClick={() => void state.operate(line, false)}>停止接收</Button>
+          <Button size="small" variant="contained" disabled={busy || state.error || pending || scheduled || receiver.io_cleanup_required || current} onClick={() => void state.operate(line, true)}>启动接收</Button>
+          <Button size="small" variant="outlined" disabled={busy || state.error || (!scheduled && !receiver.io_cleanup_required)} onClick={() => void state.operate(line, false)}>{scheduled ? '取消重连' : '停止接收'}</Button>
         </Stack> : <Alert severity="info">此账号尚未关联接收器，请在账号登录中完成接收配置。</Alert>}
         {state.busy === line.key && <Typography role="status">正在等待接收器响应…</Typography>}
         {state.failure?.key === line.key && <Alert severity="warning">{state.failure.message}</Alert>}
         {diagnostic && <Alert severity="warning">{[startupFailureLabel(diagnostic), startupConnectDetailLabel(diagnostic, receiver?.startup_connect_detail), startupTlsDetailLabel(diagnostic, receiver?.startup_tls_detail)].filter(Boolean).join(' · ')}</Alert>}
         {!diagnostic && receiver?.last_error && <Alert severity="warning">{appLoginError(receiver.last_error)}</Alert>}
+        {receiver?.cleanup_error && <Alert severity="warning">清理异常 · {appLoginError(receiver.cleanup_error)}</Alert>}
+        {scheduled && <Typography role="status" variant="body2">接收器将自动重连，可取消本次等待。</Typography>}
+        {receiver?.reconnect_state === 'start_rejected' && <Alert severity="warning">{appLoginError(receiver.reconnect_error)}</Alert>}
+        {receiver?.reconnect_state === 'unsupervised' && <Alert severity="warning">自动重连未运行，请手动启动接收。</Alert>}
+        {receiver?.reconnect_state === 'exhausted' && <Alert severity="warning">自动重连已停止，请检查网络和配置后再启动接收。</Alert>}
         {attempt && <Typography variant="body2">最近任务 · {appLoginPhase(attempt.phase)} · {appBusinessLabel(attempt.business_state)}{attempt.error && ` · ${appLoginError(attempt.error)}`}</Typography>}
         {summary && <Typography variant="body2">上次账号认证 · {new Date(summary.last_authenticated_at * 1000).toLocaleString()}</Typography>}
         {receiver?.account_alive_state && <Typography variant="body2">保活 · {accountAliveLabel(receiver.account_alive_state)}</Typography>}

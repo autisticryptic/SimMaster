@@ -127,6 +127,56 @@ async fn native_rpc_queue_delay_is_not_reset_when_actor_dequeues_an_expired_comm
         assert_eq!(result.await.unwrap().err(),Some(RuntimeError::Timeout));assert!(handle.close().await.io_released());};tokio::join!(server,client);
 }
 #[tokio::test]
+async fn native_idle_ticks_share_one_request_but_explicit_wake_and_registration_do_not_wait() {
+    let cert = Certificates::generate("IP:127.0.0.1");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let policy = router_policy(&cert.root, listener.local_addr().unwrap().port());
+    let config = cert.server_config(&TLS13);
+    let (sent, observed) = oneshot::channel();
+    let server = async move {
+        let mut peer = CommonPeer::open(listener, config).await;
+        let packet = peer.next().await.unwrap();
+        let request = decode_request(&packet[1..]).unwrap();
+        peer.send(&[reply(request.call_id, &login_result(true))]).await;
+        // Keep both polls open. Only the third distinct swap may carry work.
+        for id in 2..=4 {
+            let packet = peer.next().await.unwrap();
+            let request = decode_request(&packet[1..]).unwrap();
+            assert_eq!(request.call_id, id);
+            assert_eq!(request.method, b"swapCalls.AccountEntry.Account");
+            let mut reader = Reader::versioned(request.arguments).unwrap();
+            reader.bytes().unwrap(); reader.bytes().unwrap();
+            let batch = super::super::super::rpc_batch::read_payload(&mut reader).unwrap();
+            assert_eq!(batch.requests.len(), if id == 4 { 1 } else { 0 });
+        }
+        sent.send(()).unwrap();
+        peer.no_more_common().await;
+    };
+    let client = async move {
+        let original = owner();
+        let connection = connected(&policy, original.clone(), Instant::now()+Duration::from_secs(6)).await;
+        let scope = connection.connection_scope();
+        let (mut handle, mut events) = connection.attach().unwrap();
+        authenticated(&handle, &mut events, &original, &scope).await;
+        handle.configure(&original, &scope, 7, None).await.unwrap();
+        let commands = handle.command_handle();
+        for _ in 0..8 {
+            let receipt = commands.periodic_poll(&original, &scope, &[]).await.unwrap();
+            assert_eq!(receipt.call_id, Some(2));
+        }
+        assert_eq!(commands.poll(&original, &scope, &[]).await.unwrap().call_id, Some(3));
+        let gateway = GatewayRegistration { authname_prefix:"prefix",channel_id:"channel",delete_int_code:"code",
+            sip_number:"fixture-number", sip_password:"fixture-password" };
+        let registered = handle.hosting(&original, &scope, "fixture-uri", STATUS_REGISTER, gateway,
+            &[RpcProperty { key:b"id", value:b"#fixture-gateway" }, RpcProperty { key:b"domain", value:b"fixture-domain" }], &[]).await.unwrap();
+        assert_eq!(registered.call_id, Some(4));
+        observed.await.unwrap();
+        assert!(handle.close().await.io_released());
+    };
+    tokio::time::timeout(Duration::from_secs(12), async { tokio::join!(server, client); }).await.unwrap();
+}
+
+#[tokio::test]
 async fn real_native_batch_hosting_and_direct_message_keep_original_nested_ticket(){
     let cert=Certificates::generate("IP:127.0.0.1");let listener=TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,0)).await.unwrap();let p=router_policy(&cert.root,listener.local_addr().unwrap().port());let config=cert.server_config(&TLS13);
     let server=async move{tokio::time::timeout(Duration::from_secs(14),async move{let mut peer=CommonPeer::open(listener,config).await;

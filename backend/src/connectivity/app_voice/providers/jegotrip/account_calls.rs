@@ -106,6 +106,9 @@ impl CallService {
         for call in lock(&self.calls).values(){call.retire();} }
     async fn stopped(&self){loop{let wake=self.changed.notified();tokio::pin!(wake);wake.as_mut().enable();if !self.accepting.load(Ordering::SeqCst){return;}wake.await;}}
     fn find(&self,id:&str)->Result<Arc<Call>,&'static str>{lock(&self.calls).get(id).cloned().ok_or("app_account_call_not_found")}
+    pub(super) fn active_count(&self) -> usize {
+        lock(&self.calls).values().filter(|call| !matches!(lock(&call.state).phase, Phase::Ended | Phase::Failed)).count()
+    }
     fn original(&self,ticket:&CallControlTicket)->bool{self.matches(ticket.owner(),&ticket.connection_scope())}
     fn active(&self,call:&Call)->bool{self.accepting.load(Ordering::SeqCst)&&self.operator.incoming_call_allowed()&&self.original(&call.ticket)&&call.ticket.is_live()&&!call.cancelled.load(Ordering::SeqCst)}
     pub(super) fn list(&self)->Result<Vec<CallView>,&'static str>{if !self.configuration_current(){return Err(SCOPE);}Ok(lock(&self.calls).values().map(|call|call.view()).collect())}
@@ -159,7 +162,7 @@ impl CallService {
                 let data=incoming.notice().data_for(owner,&scope).ok_or(SCOPE)?;
                 let caller=data.peer.and_then(|value|std::str::from_utf8(value).ok()).filter(|value|value.len()<=128&&value.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'+'|b'-'|b'_'|b'.'))).unwrap_or("").to_owned();
                 let id=super::account_runtime::local_nonce()?;
-                let active=lock(&self.calls).values().filter(|call|!matches!(lock(&call.state).phase,Phase::Ended|Phase::Failed)).count();
+                let active=self.active_count();
                 if active>=MAX_ACTIVE{
                     self.backend.complete_call(owner,&scope,incoming.ticket(),false,&[]).await.map_err(|_|SCOPE)?;return Ok(());
                 }

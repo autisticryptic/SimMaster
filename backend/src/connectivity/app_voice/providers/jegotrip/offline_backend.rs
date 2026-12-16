@@ -6,7 +6,7 @@
 use super::{
     arc_protocol::{ArcProtocol, IncomingProtocolMessage, OwnedCallPackets, ProtocolError, ProtocolEvent},
     arc_session::{ArcLoginInputs, ArcPhase, ArcReply, OwnedBootstrapReply, OwnedLogoutReply},
-    batch_scheduler::{BatchScheduler, ServerRequestTicket},
+    batch_scheduler::{BatchScheduler, BatchWords, ServerRequestTicket},
     call_binding::{CallIncomingBinding,CallDispatcher},
     call_delivery::{IncomingCallDelivery,CallReplyTicket,CallReplySource},
     call_control::{CallControlTicket,OwnedCallOperationReply},
@@ -76,7 +76,7 @@ pub struct OfflineBackend {
     invite_completed:BTreeMap<(u32,i32),super::native_invite_notifications::InviteReplyTicket>,
     offline_hints: std::collections::BTreeSet<(u32, i32)>,
     call_acks:BTreeMap<(u32,i32),(CallControlTicket,bool)>,
-    swaps: BTreeMap<i32, u64>,
+    swaps: BTreeMap<i32, BatchWords>,
     client_actor:super::transport_actor::ClientReadState,
 }
 
@@ -95,6 +95,12 @@ impl OfflineBackend {
     }
     pub fn phase(&self) -> ArcPhase { self.protocol.phase() }
     pub(super) fn is_pending(&self, id: i32) -> bool { self.protocol.is_pending(id) }
+    pub(super) fn pending_idle_poll(&self) -> Option<i32> {
+        let window = self.scheduler.as_ref()?.idle_window()?;
+        self.swaps.iter().find_map(|(&id, words)| {
+            (*words == window && self.protocol.is_pending(id)).then_some(id)
+        })
+    }
     pub fn connection_scope(&self) -> RpcConnectionScope { self.protocol.connection_scope() }
     /// Opaque lower stream adapter, not a raw-bytes-to-RPC shortcut. A future
     /// trusted TLS engine must still establish actual plaintext packet boundaries.
@@ -271,6 +277,7 @@ impl OfflineBackend {
         let batch = match scheduler.prepare(now_ms) {
             Ok(batch) => batch, Err(error) => { self.close(); return Err(error.into()); }
         };
+        let words = batch.words();
         let result_sequences=batch.payload().results.keys().copied().collect::<Vec<_>>();
         let packets = match self.protocol.prepare_scheduled_swap(&batch, routing) {
             Ok(packets) => packets,
@@ -290,7 +297,7 @@ impl OfflineBackend {
             let key=self.call_acks.keys().find(|key|key.1==sequence).copied();
             if let Some(key)=key{if let Some((ticket,accepted))=self.call_acks.remove(&key){self.protocol.call_acknowledged(&ticket,accepted)?;}}
         }
-        self.swaps.insert(packets.call_id, now_ms);
+        self.swaps.insert(packets.call_id, words);
         Ok(packets)
     }
 

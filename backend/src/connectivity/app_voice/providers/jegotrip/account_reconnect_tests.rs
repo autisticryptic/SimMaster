@@ -32,6 +32,22 @@ async fn finish(mut peer: Peer) {
     peer.reply(request.call_id, &[0, 1, 0, 0, 0, 0]).await; assert!(peer.receive().await.is_none());
 }
 struct FailingConnector { calls: AtomicUsize }
+
+#[test]
+fn alive_outage_counts_continuous_loss_and_defers_retirement_during_calls() {
+    let mut outage = AliveOutage::default();
+    let now = Instant::now();
+    let limit = Duration::from_secs(30);
+    assert!(!outage.expired(now, limit, false, false));
+    assert!(!outage.expired(now + limit / 2, limit, true, false));
+    assert!(!outage.expired(now + limit, limit, false, false));
+    assert!(!outage.expired(now + limit * 2, limit, false, true));
+    assert!(outage.expired(now + limit * 2, limit, false, false));
+    assert!(!outage.expired(now + limit * 2, limit, true, false));
+    assert!(reconnect_retryable("app_account_alive_outage"));
+    assert!(!reconnect_retryable("app_account_alive_unavailable"));
+    assert!(!reconnect_retryable("app_account_session_revoked"));
+}
 impl RuntimeConnector for FailingConnector {
     fn connect<'a>(&'a self, _owner: &'a AttemptOwner, _scope: &'a super::super::super::rpc_pending::RpcConnectionScope,
         _input: ConnectionInput<'a>) -> ConnectFuture<'a> {
@@ -139,6 +155,8 @@ async fn stop_during_scheduled_delay_cancels_supervised_start_and_unsupervised_m
     bounded(manager.start(&line, 1, unix_now())).await.unwrap(); wait_view(&manager, &line, |view| view.phase == "hosted").await;
     drop_first.send(()).unwrap(); bounded(first_task).await.unwrap();
     wait_view(&manager, &line, |view| view.reconnect_state == Some("scheduled")).await;
+    assert_eq!(manager.start(&line, 2, unix_now()).await.err(), Some("app_account_revision_conflict"));
+    assert_eq!(manager.get(&line, unix_now()).await.unwrap().reconnect_state, Some("scheduled"));
     let stopped = bounded(manager.stop(&line, 1, unix_now())).await.unwrap(); assert!(!stopped.io_cleanup_required);
     assert!(lock(&current(&manager, &line).reconnect_task).is_none());
     tokio::time::sleep(Duration::from_millis(2500)).await;

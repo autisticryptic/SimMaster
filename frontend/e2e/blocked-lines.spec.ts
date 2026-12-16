@@ -55,6 +55,40 @@ test('Jegotrip occupies the selected line only and shows actual receiver progres
   expect(mutations).toEqual([])
 })
 
+test('scheduled reconnect can be cancelled after the old receiver has released all IO', async ({ page }) => {
+  const writes: string[] = []
+  const lineId = 'app-account-reconnect-fixture'
+  const receiver = { provider_id: 'app_voice', line_id: lineId, revision: 3, phase: 'disconnected',
+    reconnect_state: 'scheduled', io_cleanup_required: false, incoming_message_ready: false, incoming_call_ready: false }
+  const summary = { account_id: 'fixture-C', masked_number: '***5678', masked_login_name: 'C***',
+    voice_line_id: lineId, last_authenticated_at: 1 }
+  await page.route('**/*', async route => {
+    const request = route.request(), url = new URL(request.url())
+    if (url.hostname !== '127.0.0.1') return route.abort()
+    if (!url.pathname.startsWith('/api/')) return route.continue()
+    if (request.method() !== 'GET') {
+      writes.push(url.pathname)
+      expect(request.method()).toBe('POST')
+      expect(request.postDataJSON()).toEqual({ expected_revision: 3 })
+      receiver.phase = 'stopped'
+      receiver.reconnect_state = ''
+      return route.fulfill({ json: { status: 'ok', data: receiver } })
+    }
+    const data = url.pathname === '/api/jegotrip/accounts' ? [summary]
+      : url.pathname === '/api/non-3gpp/accounts' ? [receiver] : []
+    return route.fulfill({ json: { status: 'ok', data } })
+  })
+  await page.goto('/e2e/fixtures/lines.html')
+  await page.getByRole('button', { name: /无忧行.*5678/ }).click()
+  const panel = page.getByTestId('jegotrip-line')
+  await expect(panel.getByText('等待自动重连')).toBeVisible()
+  await expect(panel.getByRole('button', { name: '启动接收' })).toBeDisabled()
+  await panel.getByRole('button', { name: '取消重连' }).click()
+  await expect(panel.getByText('已停止')).toBeVisible()
+  await expect(panel.getByRole('button', { name: '启动接收' })).toBeEnabled()
+  expect(writes).toEqual([`/api/non-3gpp/accounts/${lineId}/stop`])
+})
+
 test('blocked hardware stays in the original selectable workbench with saved controls', async ({ page }, testInfo) => {
   const requests: Array<{ path: string; method: string }> = []
   page.on('pageerror', (error) => { void testInfo.attach('browser-error', { body: error.stack ?? error.message, contentType: 'text/plain' }) })
