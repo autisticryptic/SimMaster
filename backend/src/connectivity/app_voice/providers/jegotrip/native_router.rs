@@ -340,6 +340,7 @@ pub struct RouterConnectTracker {
     scope: super::rpc_pending::RpcConnectionScope,
     router_id: i32,
     nonce: u32,
+    hello_source: Option<u16>,
     access: Vec<(&'static [u8], zeroize::Zeroizing<Vec<u8>>)>,
     next_control_id: Option<i32>,
     pending_resolve: Option<PendingResolve>,
@@ -384,7 +385,7 @@ impl RouterConnectTracker {
             (key, zeroize::Zeroizing::new(p.value.to_vec()))
         }).collect();
         let port_clock = super::router_ports::PortClock::for_original(owner.clone(), scope.clone());
-        Ok(Self { owner, scope, router_id, nonce, access, mtu, sequence, port_clock, assigned_ids: None, node_levels: [0; 4], node_report: None, pending_feedback: 0,
+        Ok(Self { owner, scope, router_id, nonce, hello_source: None, access, mtu, sequence, port_clock, assigned_ids: None, node_levels: [0; 4], node_report: None, pending_feedback: 0,
             next_control_id: Some(2), pending_resolve: None, pending_peer: None, peer_binding: None, resolution: None, data: Vec::new(), data_bytes: 0,
             deadline: now.checked_add(timeout).ok_or(RouterConnectError::Configuration)?, last_now: now,
             phase: RouterConnectPhase::Initial, path_timing: super::router_timing::PathTiming::new(now), receiver: PathReceiver::default(), common: super::transport_packets::CallAssembler::default() })
@@ -437,6 +438,17 @@ impl RouterConnectTracker {
         [self.pending_resolve.as_ref().map(|pending| pending.deadline), self.pending_peer.as_ref().map(|pending| pending.deadline),
             (self.phase != RouterConnectPhase::Connected).then_some(self.deadline)].into_iter().flatten().min()
     }
+    /// Install only this path's authenticated reply. No OS endpoint, TLS name,
+    /// account identity or Router assignment is derived from the greeting.
+    pub(super) fn finish_hello(&mut self, peer_id: u32, source: u16, next_seq: u16, now: Instant) -> Result<(), RouterConnectError> {
+        self.check_time(now)?;
+        if self.phase != RouterConnectPhase::Initial || self.hello_source.is_some() || !self.scope.is_open()
+            || self.router_id <= 0 || peer_id == 0 || source == 0 { return Err(RouterConnectError::Protocol); }
+        self.nonce = peer_id;
+        self.sequence = next_seq;
+        self.hello_source = Some(source);
+        Ok(())
+    }
     pub fn prepare(&mut self, owner: &super::session::AttemptOwner, scope: &super::rpc_pending::RpcConnectionScope,
         timing: super::packet_transport::RouterTiming, now: Instant) -> Result<Option<PreparedRouterConnect>, RouterConnectError> {
         if !self.accepts(owner, scope) { return Ok(None); }
@@ -470,7 +482,16 @@ impl RouterConnectTracker {
             let route = super::router_packets::RouterRouting { tag: 0, flags: 0, path_words: &[],
                 address1: super::router_packets::RouterAddress { mask: 0, label: 0, bytes: &[0, 0] },
                 address2: super::router_packets::RouterAddress { mask: 0, label: 0, bytes: &[0, 0] } };
-            let body = super::router_packets::encode_routed_body(&route, item.expose_to_transport()).map_err(|_| RouterConnectError::Configuration)?;
+            let marked = self.hello_source.map(|_| {
+                let payload = item.expose_to_transport();
+                let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(payload.len() + 2));
+                bytes.extend_from_slice(&[0xff, 0xff]);
+                bytes.extend_from_slice(payload);
+                bytes
+            });
+            let payload = marked.as_ref().map_or(item.expose_to_transport(), |bytes| bytes.as_slice());
+            let body = super::router_packets::encode_routed_body(&route, payload).map_err(|_| RouterConnectError::Configuration)?;
+            let timing = self.hello_source.map_or(timing, |source| super::packet_transport::RouterTiming {word1:source,word2:0,byte6:0});
             let mut framed = encode_path_packets(RouterHeader { sequence, word1: timing.word1,
                 word2: timing.word2, byte6: timing.byte6, packet_kind: 1, fragment_part: 1 }, body.expose_to_transport(), self.mtu)
                 .map_err(|_| RouterConnectError::Configuration)?;
@@ -707,7 +728,10 @@ impl RouterConnectTracker {
             }
             if message.first_header.packet_kind != 1 { return Err(RouterConnectError::Protocol); }
             let route = super::router_packets::decode_routed_body(message.body.expose_to_transport()).map_err(|_| RouterConnectError::Protocol)?;
-            let Some(common) = self.common.on_packet(route.payload).map_err(|_| RouterConnectError::Protocol)? else { continue; };
+            let payload = if self.hello_source.is_some() {
+                route.payload.strip_prefix(&[0xff, 0xff]).ok_or(RouterConnectError::Protocol)?
+            } else { route.payload };
+            let Some(common) = self.common.on_packet(payload).map_err(|_| RouterConnectError::Protocol)? else { continue; };
             if matches!(common.kind, super::transport_packets::CallKind::Ping | super::transport_packets::CallKind::Pong) { continue; }
             if common.kind != super::transport_packets::CallKind::Reply { return Err(RouterConnectError::Protocol); }
             let reply = super::rpc_envelope::decode_reply(common.payload.expose_to_transport()).map_err(|_| RouterConnectError::Protocol)?;

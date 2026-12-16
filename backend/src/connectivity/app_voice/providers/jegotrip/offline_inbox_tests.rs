@@ -30,6 +30,32 @@ fn page(context: &InboxScope, user: &[u8], request: i64, records: &[(i64, &[u8])
 fn count(database: &Database, table: &str) -> i64 {
     database.with_conn(|conn| conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0)).map_err(|_| STORAGE)).unwrap()
 }
+
+#[test]
+fn offline_gateway_variants_persist_once_and_bad_page_never_skips_a_position() {
+    let (db, line, context) = setup();
+    let mut writer = Writer::new();
+    writer.properties(&[RpcProperty { key:b"Sip.Message.From",value:b"fixture-sender" }]).unwrap();
+    writer.bytes(b"fixture-text").unwrap();
+    writer.bytes(&[0xff, 0]).unwrap();
+    let versioned = writer.finish();
+    let stream = versioned.expose_to_transport();
+    let mut tagged = record(b"Sip.Request", b"fixture-other");
+    tagged.extend_from_slice(&0u32.to_be_bytes());
+    let items = [(1,stream), (2,&stream[1..]), (3,tagged.as_slice())];
+    for _ in 0..2 {
+        let saved = context.commit_offline(&db, &page(&context,b"fixture",-1,&items,3)).unwrap();
+        assert_eq!(saved.next_position(),4);
+        assert_eq!(count(&db,"sms_messages"),3);
+    }
+    let partial = &stream[..stream.len()-1];
+    let invalid = page(&context,b"fixture",4,&[(4,stream),(5,partial)],5);
+    assert_eq!(context.commit_offline(&db,&invalid).err(),Some("app_account_offline_stream_unsupported"));
+    assert_eq!(count(&db,"sms_messages"),3);
+    assert_eq!(count(&db,"app_voice_offline_quarantine"),1);
+    let position:i64 = db.with_conn(|conn| conn.query_row("SELECT next_position FROM app_voice_offline_cursors WHERE line_id=?1",[&line],|row|row.get(0)).map_err(|_|STORAGE)).unwrap();
+    assert_eq!(position,4);
+}
 #[test]
 fn offline_raw_sms_event_and_position_commit_atomically_without_remote_ack_or_channels() {
     let (database, line, context) = setup(); let raw = record(b"Sip.Request", b"fixture-text");

@@ -83,6 +83,9 @@ impl fmt::Debug for RouterProfileAnchor{fn fmt(&self,f:&mut fmt::Formatter<'_>)-
 #[serde(deny_unknown_fields)]
 pub struct RouterProfileConfig{
     pub reference:Secret,pub anchors:Vec<RouterProfileAnchor>,pub access:Vec<ProfileProperty>,
+    /// Require the server-first Router greeting over verified endpoint TLS.
+    #[serde(default)]
+    pub server_hello: bool,
     pub endpoint_index:usize,pub resolved_host_index:usize,pub startup_timeout_ms:u64,pub attempt_timeout_ms:u64,pub compress_above:Option<usize>,
 }
 impl fmt::Debug for RouterProfileConfig{fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.write_str("RouterProfileConfig(<redacted>)")}}
@@ -319,7 +322,8 @@ impl AccountConfig {
             let anchors:Vec<_>=native.anchors.iter().map(|a|super::router_connector::RouterAnchor{router_id:a.router_id,host:a.host.expose_to_backend(),port:a.port,
                 authority:a.authority.expose_to_backend(),root:a.root_der_base64.expose_to_backend(),enable_sni:a.enable_sni,
                 tls_server_name:a.tls_server_name.as_ref().map(Secret::expose_to_backend)}).collect();
-            let router=super::router_connector::RouterPolicy::supplied(native.reference.expose_to_backend(),&anchors).map_err(|_|INVALID)?;
+            let router=super::router_connector::RouterPolicy::supplied(native.reference.expose_to_backend(),&anchors).map_err(|_|INVALID)?
+                .with_server_hello(native.server_hello).map_err(|_|INVALID)?;
             let access=borrowed(&native.access)?;
             if let Some(bootstrap)=&p.bootstrap_via_router{
                 if bootstrap.handoff_timeout_ms==0||bootstrap.handoff_timeout_ms>120_000{return Err(INVALID);}
@@ -531,6 +535,8 @@ struct PrivateCallIncomingRef<'a>{object_id:&'a [u8],domain:&'a [u8]}
 enum PrivateProfileRoute<'a>{DirectTlsCarrier,RouterCommon(PrivateRouterProfile<'a>)}
 #[derive(Serialize)]
 struct PrivateRouterProfile<'a>{reference:&'a str,anchors:PrivateRouterAnchors<'a>,access:PrivateProperties<'a>,
+    #[serde(skip_serializing_if="std::ops::Not::not")]
+    server_hello:bool,
     endpoint_index:usize,resolved_host_index:usize,startup_timeout_ms:u64,attempt_timeout_ms:u64,compress_above:Option<usize>}
 #[derive(Serialize)]
 struct PrivateRouterAnchor<'a>{router_id:i32,host:&'a str,port:u16,authority:&'a str,root_der_base64:&'a str,enable_sni:bool,
@@ -548,6 +554,7 @@ impl Serialize for PrivateRouterAnchors<'_>{
 fn private_route(route:&ProfileRoute)->PrivateProfileRoute<'_>{match route{
     ProfileRoute::DirectTlsCarrier=>PrivateProfileRoute::DirectTlsCarrier,
     ProfileRoute::RouterCommon(route)=>PrivateProfileRoute::RouterCommon(PrivateRouterProfile{reference:route.reference.expose_to_backend(),anchors:PrivateRouterAnchors(&route.anchors),access:PrivateProperties(&route.access),
+        server_hello:route.server_hello,
         endpoint_index:route.endpoint_index,resolved_host_index:route.resolved_host_index,startup_timeout_ms:route.startup_timeout_ms,attempt_timeout_ms:route.attempt_timeout_ms,compress_above:route.compress_above}),
 }}
 #[derive(Serialize)]

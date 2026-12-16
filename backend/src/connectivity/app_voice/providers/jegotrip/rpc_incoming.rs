@@ -32,13 +32,57 @@ impl fmt::Debug for OnlineMessage<'_> {
 }
 
 pub fn decode_online_message(arguments: &[u8]) -> Result<OnlineMessage<'_>, CodecError> {
-    let mut reader = Reader::versioned(arguments)?;
+    let reader = Reader::versioned(arguments)?;
+    decode_tagged_message(reader).or_else(|original| {
+        decode_gateway_stream(Reader::versioned(arguments)?).map_err(|_| original)
+    })
+}
+
+pub(super) fn decode_tagged_message(mut reader: Reader<'_>) -> Result<OnlineMessage<'_>, CodecError> {
     let receiver_kind = reader.bytes()?;
     if receiver_kind.is_empty() { return Err(CodecError::InvalidField); }
     let properties = reader.properties()?;
     let body = reader.bytes()?;
+    if receiver_kind == super::smgw_text::SMGW_RECEIVER && !reader.is_empty() {
+        // Only this receiver supports an additional length-delimited stream.
+        // Never append binary data to display text or accept an incomplete tail.
+        let _stream = reader.bytes()?;
+        reader.finish()?;
+        return gateway_text(properties, body);
+    }
     reader.finish()?;
     Ok(OnlineMessage { receiver_kind, properties, body })
+}
+
+/// Jochen also accepts a map, text and opaque stream without a kind field.
+/// Require explicit SMGW metadata; a generic "from" or IM text is insufficient.
+pub(super) fn decode_gateway_stream(mut reader: Reader<'_>) -> Result<OnlineMessage<'_>, CodecError> {
+    let properties = reader.properties()?;
+    let body = reader.bytes()?;
+    let _stream = reader.bytes()?;
+    reader.finish()?;
+    gateway_text(properties, body)
+}
+
+fn gateway_text<'a>(mut properties: Vec<RpcProperty<'a>>, body: &'a [u8]) -> Result<OnlineMessage<'a>, CodecError> {
+    let field = |name: &[u8]| properties.iter().find(|p| p.key == name).map(|p| p.value);
+    let from = field(b"Sip.Message.From");
+    let alternate = field(b"MtcSmgwMessageFromKey");
+    if from.is_some() && alternate.is_some() && from != alternate { return Err(CodecError::InvalidField); }
+    let sender = from.or(alternate).ok_or(CodecError::InvalidField)?;
+    let text = match field(b"MtcSmgwMessageKey") {
+        Some(value) if body.is_empty() || value == body => value,
+        Some(_) => return Err(CodecError::InvalidField),
+        None => body,
+    };
+    if text.is_empty() || !super::smgw_text::valid_fields(text, sender, field(b"Sip.Message.Time")) {
+        return Err(CodecError::InvalidField);
+    }
+    if from.is_none() {
+        let key = properties.iter_mut().find(|p| p.key == b"MtcSmgwMessageFromKey").ok_or(CodecError::InvalidField)?;
+        key.key = b"Sip.Message.From";
+    }
+    Ok(OnlineMessage { receiver_kind: super::smgw_text::SMGW_RECEIVER, properties, body: text })
 }
 
 /// Result streams have type0+boolean followed by the mandatory Common footer,

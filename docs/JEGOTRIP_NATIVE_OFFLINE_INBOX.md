@@ -26,7 +26,7 @@
 ```
 
 - 默认关闭；旧配置未提供该字段时保持原在线行为，私有往返序列化也省略 false。
-- 必须已有正确的 `incoming` 对象、域和 receiver kind；开启选项不创建这些值、不把名字字符串当成真实绑定。
+- 必须已有正确的 `incoming` 绑定或 `native_receivers` 配置。开户、网关注册与离线收件分别验证。
 - 接收器只在匹配的原生登录之后安装，取件只由 Hosted 的原账号消费器启动。
 - 请求中的 UID、selector 和 ARC token 来自本次匹配的 `loginSession`，不是文件缓存、App token、SIP 密码或用户输入的替代值。
 - 本次源码没有替设备配置猜测默认域、ClientEx、AccountAlive 或媒体信任，也没有自动修改已有 410 模板。
@@ -45,6 +45,8 @@
 | `0xE86DA0 / 0xE799AC / 0x1745BF8` | type2 构造器解析 JSON，但该消息所用的顺序 string/blob 槽 `0xE77EBC / 0xE77E1C` 抛 not-support；不猜其 JSON 属性 |
 
 有序位置集合、负数初值、完整64位位置和必需 footer 均保留。重复位置、越界、截断、超限、错误 footer 或不可能的 server position 都拒绝，不能返回部分消费成功。
+
+对照 Rindt 的 Jochen（`aeb14f7`，`justcall/arcl/message.go`）后，收件器也接受带长度前缀的附加数据段。兼容格式须包含明确的短信网关发件人和有效文本。普通 `from`、`sender` 和聊天消息字段不能单独将内容归类为短信。附加数据不拼入正文，离线页仍按原字节保存。遇到无法识别的封装或冲突的网关字段时，整页隔离且不提前推进游标。
 
 ## 4. 数据不会被提前吞掉
 

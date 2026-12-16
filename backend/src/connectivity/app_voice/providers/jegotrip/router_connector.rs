@@ -18,6 +18,7 @@ impl Target { fn same_origin(&self,a:&RouterAnchor<'_>)->bool {
     self.router_id==a.router_id && self.host.as_str()==a.host && self.port==a.port
 } }
 pub struct RouterPolicy { reference:Zeroizing<String>, targets:Vec<Target>, identity:Arc<()>,
+    server_hello: bool,
     #[cfg(test)]test_connect_gate:Option<Arc<super::router_connect_detail_test_gate::RouterConnectTestGate>>,
 }
 pub(super) struct RouterPolicyIdentity(Arc<()>);
@@ -56,10 +57,19 @@ impl RouterPolicy {
                 enable_sni:anchor.enable_sni,identity:Arc::new(())});
         }}
         if targets.is_empty() || used.iter().any(|used|!*used) {return Err(ConnectError::InvalidConfiguration);}
-        Ok(Self{reference:Zeroizing::new(reference.to_owned()),targets,identity:Arc::new(()),
+        Ok(Self{reference:Zeroizing::new(reference.to_owned()),targets,identity:Arc::new(()),server_hello:false,
             #[cfg(test)]test_connect_gate:None,
         })
     }
+    pub(super) fn with_server_hello(mut self, enabled: bool) -> Result<Self, ConnectError> {
+        // Only clientConnect1/2 with an installed Router ID are covered.
+        if enabled && self.targets.iter().any(|target| target.router_id <= 0) {
+            return Err(ConnectError::UnsupportedProfile);
+        }
+        self.server_hello = enabled;
+        Ok(self)
+    }
+    pub(super) fn server_hello(&self) -> bool { self.server_hello }
     #[cfg(test)]pub(crate) fn connect_detail_test_gate(&mut self,step:super::connect_failure_detail::ConnectFailureStep)->Arc<super::router_connect_detail_test_gate::RouterConnectTestGate>{
         assert!(self.test_connect_gate.is_none());
         let gate=super::router_connect_detail_test_gate::RouterConnectTestGate::arm(step);self.test_connect_gate=Some(gate.clone());gate

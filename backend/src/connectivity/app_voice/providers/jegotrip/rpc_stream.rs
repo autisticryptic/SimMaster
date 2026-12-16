@@ -147,6 +147,14 @@ impl Writer {
 pub(super) struct Reader<'a> { remaining: &'a [u8] }
 
 impl<'a> Reader<'a> {
+    /// An offline item may start directly with a bounded property count. Only
+    /// the nested message decoder can decide whether the fields identify SMS.
+    pub(super) fn offline_property_stream(bytes: &'a [u8]) -> Result<Self, CodecError> {
+        if bytes.len() > MAX_FIELD_BYTES { return Err(CodecError::TooLarge); }
+        if !bytes.starts_with(&[0, 0, 0]) { return Err(CodecError::InvalidField); }
+        Ok(Self { remaining: bytes })
+    }
+
     pub fn new(bytes: &'a [u8]) -> Result<Self, CodecError> {
         if bytes.len() > MAX_STREAM_BYTES { return Err(CodecError::TooLarge); }
         let (&kind, remaining) = bytes.split_first().ok_or(CodecError::Truncated)?;

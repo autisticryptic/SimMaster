@@ -62,11 +62,16 @@ pub fn decode_get_offline(code: u32, bytes: &[u8]) -> Result<OfflineResult<'_>, 
 pub struct OfflineMessage<'a> { pub receiver_kind: &'a [u8], pub properties: Vec<RpcProperty<'a>>, pub body: &'a [u8] }
 impl fmt::Debug for OfflineMessage<'_> { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("OfflineMessage(<redacted>)") } }
 pub fn decode_offline_message(bytes: &[u8]) -> Result<OfflineMessage<'_>, CodecError> {
-    let mut reader = Reader::new(bytes)?;
-    let receiver_kind = reader.bytes()?;
-    if receiver_kind.is_empty() { return Err(CodecError::InvalidField); }
-    let properties = reader.properties()?; let body = reader.bytes()?; reader.finish()?;
-    Ok(OfflineMessage { receiver_kind, properties, body })
+    use super::rpc_incoming::{decode_gateway_stream, decode_tagged_message};
+    let reader = Reader::new(bytes)?;
+    // Preserve the tagged native format first. For an untagged gateway item
+    // the count can start directly at byte zero or after the type marker.
+    let message = decode_tagged_message(reader).or_else(|original| {
+        decode_gateway_stream(Reader::new(bytes)?)
+            .or_else(|_| decode_gateway_stream(Reader::offline_property_stream(bytes)?))
+            .map_err(|_| original)
+    })?;
+    Ok(OfflineMessage { receiver_kind: message.receiver_kind, properties: message.properties, body: message.body })
 }
 
 /// 只有匹配的原生 RPC 回复能创建本页；原包保留到 SQLite 消费结束。

@@ -14,6 +14,55 @@ fn dispatcher(owner: AttemptOwner, scope: RpcConnectionScope) -> IncomingDispatc
         receiver_kind: b"fixture.registered.message-kind" }).unwrap()
 }
 
+fn gateway_arguments(fields: &[RpcProperty<'_>], text: &[u8]) -> RpcBytes {
+    let mut writer = Writer::versioned().unwrap();
+    writer.properties(fields).unwrap();
+    writer.bytes(text).unwrap();
+    writer.bytes(&[0x80, 0, 0xff]).unwrap();
+    writer.finish()
+}
+
+#[test]
+fn gateway_stream_delivers_only_text_to_the_current_sms_binding() {
+    let original = owner();
+    let scope = RpcConnectionScope::fresh();
+    let receiver = IncomingDispatcher::for_arc_session(original.clone(), scope.clone(), IncomingBinding {
+        object_id: b"#fixture-incoming", domain: b"fixture-domain", receiver_kind: b"Sip.Request",
+    }).unwrap();
+    let raw = gateway_arguments(&[
+        RpcProperty {key:b"MtcSmgwMessageFromKey",value:b"sender"},
+        RpcProperty {key:b"MtcSmgwMessageKey",value:"离线通知".as_bytes()},
+    ], b"");
+    let request = RpcRequest { call_id: 3, method: ONLINE_MESSAGE_METHOD.as_bytes(), arguments: raw.expose_to_transport(),
+        metadata: vec![RpcProperty {key:b"id",value:b"#fixture-incoming"},RpcProperty {key:b"domain",value:b"fixture-domain"}] };
+    let message = receiver.on_direct_request(&original, &scope, &request).unwrap().unwrap();
+    assert_eq!(message.body, "离线通知".as_bytes());
+    assert_eq!(message.from.as_deref(), Some(b"sender".as_slice()));
+    assert!(dispatcher(original.clone(),scope.clone()).on_direct_request(&original,&scope,&request).unwrap().is_none());
+    scope.close();
+    assert!(receiver.on_direct_request(&original, &scope, &request).unwrap().is_none());
+}
+
+#[test]
+fn untagged_sms_requires_unique_gateway_fields_and_a_complete_stream() {
+    let sender = RpcProperty {key:b"Sip.Message.From",value:b"sender"};
+    let message = gateway_arguments(&[sender], b"text");
+    let bytes = message.expose_to_transport();
+    assert_eq!(decode_online_message(bytes).unwrap().body, b"text");
+    for length in 0..bytes.len() { assert!(decode_online_message(&bytes[..length]).is_err(), "length {length}"); }
+    let mut trailing = bytes.to_vec(); trailing.push(0);
+    assert!(decode_online_message(&trailing).is_err());
+    for fields in [
+        vec![RpcProperty {key:b"from",value:b"chat"}],
+        vec![sender, RpcProperty {key:b"MtcSmgwMessageFromKey",value:b"different"}],
+        vec![sender, RpcProperty {key:b"MtcSmgwMessageKey",value:b"different"}],
+        vec![sender, RpcProperty {key:b"Sip.Message.Time",value:b"yesterday"}],
+    ] {
+        assert!(decode_online_message(gateway_arguments(&fields,b"text").expose_to_transport()).is_err());
+    }
+    assert!(decode_online_message(gateway_arguments(&[sender], &[0xff]).expose_to_transport()).is_err());
+}
+
 #[test]
 fn online_message_independent_fixture_uses_type_version_kind_properties_and_raw_stream() {
     let bytes = [0, 0, 1, 0, 0, 0, 0, 0, 1, b'k', 0, 0, 0, 0, 0, 0, 0, 2, 0xff, 0];

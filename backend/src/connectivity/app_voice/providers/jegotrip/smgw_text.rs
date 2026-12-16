@@ -45,13 +45,22 @@ impl SmgwText<'_> {
 pub(super) fn classify<'a>(receiver: &[u8], message: &'a IncomingMessage) -> Option<SmgwText<'a>> {
     if receiver != SMGW_RECEIVER || message.body.len() > MAX_TEXT_BYTES { return None; }
     let text = std::str::from_utf8(&message.body).ok()?;
+    let sender = std::str::from_utf8(message.from.as_deref()?).ok()?;
+    parse_text(text, sender, message.time.as_deref())
+}
+
+pub(super) fn valid_fields(body: &[u8], sender: &[u8], time: Option<&[u8]>) -> bool {
+    let (Ok(text), Ok(sender)) = (std::str::from_utf8(body), std::str::from_utf8(sender)) else { return false; };
+    text.len() <= MAX_TEXT_BYTES && parse_text(text, sender, time).is_some()
+}
+
+fn parse_text<'a>(text: &'a str, sender: &'a str, raw_time: Option<&'a [u8]>) -> Option<SmgwText<'a>> {
     // Deliberately narrower than the native raw JSON emitter: unsupported
     // C0/C1/NUL text is kept privately, never lossily changed or silently cut.
     if text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) { return None; }
-    let sender = std::str::from_utf8(message.from.as_deref()?).ok()?;
     if sender.is_empty() || sender.len() > MAX_SENDER_BYTES || sender.trim().is_empty()
         || sender.chars().any(char::is_control) { return None; }
-    let sent_at_millis = match message.time.as_deref() {
+    let sent_at_millis = match raw_time {
         None => None,
         Some(value) => {
             if value.is_empty() || value.len() > 19 || !value.iter().all(u8::is_ascii_digit) { return None; }
@@ -61,7 +70,7 @@ pub(super) fn classify<'a>(receiver: &[u8], message: &'a IncomingMessage) -> Opt
             Some(value)
         }
     };
-    Some(SmgwText { text, sender, sent_at_millis, raw_time: message.time.as_deref() })
+    Some(SmgwText { text, sender, sent_at_millis, raw_time })
 }
 
 #[cfg(test)]
