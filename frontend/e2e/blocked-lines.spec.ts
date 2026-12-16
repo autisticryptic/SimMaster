@@ -2,6 +2,7 @@ import { test, expect } from '@playwright/test'
 
 test('Jegotrip occupies the selected line only and shows actual receiver progress', async ({ page }) => {
   const mutations: string[] = []
+  let smsReads = 0
   const modem = { line_id: 'line-usb', line_kind: 'baseband', manufacturer: 'Phone fixture', model: 'Test',
     slot_label: '物理卡槽', display_order: 1, uim_slot: 1, present: true, state: 'connected', sim_iccid: '' }
   const hardware = { modem, profile: { enabled: true, vowifi: { enabled: false }, trunk: { enabled: false } },
@@ -15,6 +16,12 @@ test('Jegotrip occupies the selected line only and shows actual receiver progres
     if (url.hostname !== '127.0.0.1') return route.abort()
     if (!url.pathname.startsWith('/api/')) return route.continue()
     if (request.method() !== 'GET') { mutations.push(url.pathname); return route.abort() }
+    if (url.pathname === `/api/non-3gpp/accounts/${receiver.line_id}/messages`) {
+      smsReads++
+      const sms = { id: 5, transport: 'app_voice', direction: 'incoming', classification: 'smgw_text', line_id: receiver.line_id,
+        content: '本线路短信', timestamp: '2026-12-01T01:02:03Z', timestamp_source: 'received', phone_number: 'fixture sender' }
+      return route.fulfill({ json: { status: 'ok', data: [sms, { ...sms, id: 6, line_id: 'other', content: '其他线路短信' }] } })
+    }
     const data = url.pathname === '/api/cellular-ims/lines' ? [hardware]
       : url.pathname === '/api/jegotrip/accounts' ? [summary, { ...summary, account_id: 'fixture-B', masked_number: '***4321', voice_line_id: null }]
         : url.pathname === '/api/non-3gpp/accounts' ? [receiver] : []
@@ -28,9 +35,19 @@ test('Jegotrip occupies the selected line only and shows actual receiver progres
   await expect(panel.getByText('无忧行 · ***1234')).toBeVisible()
   await expect(panel.getByText('短信就绪')).toBeVisible()
   await expect(panel.getByText('来电未就绪')).toBeVisible()
+  expect(smsReads).toBe(0)
+  await panel.getByRole('button', { name: '查看短信' }).click()
+  await expect(panel.getByText('本线路短信')).toBeVisible()
+  await expect(panel.getByText('其他线路短信')).toHaveCount(0)
+  expect(smsReads).toBe(1)
+  await panel.getByRole('button', { name: '隐藏短信' }).click()
+  await expect(panel.getByText('本线路短信')).toHaveCount(0)
+  await panel.getByRole('button', { name: '查看短信' }).click()
+  await expect(panel.getByText('本线路短信')).toBeVisible()
   await expect(page.getByRole('tab', { name: 'IMS 与 Trunk' })).toHaveCount(0)
   await page.getByRole('button', { name: /无忧行.*4321/ }).click()
   await expect(panel.getByText(/尚未关联接收器/)).toBeVisible()
+  await expect(panel.getByText('本线路短信')).toHaveCount(0)
   await expect(panel.getByText('短信就绪')).toHaveCount(0)
   await page.getByRole('button', { name: /Phone fixture/ }).click()
   await expect(page.getByTestId('original-basic-info')).toBeVisible()

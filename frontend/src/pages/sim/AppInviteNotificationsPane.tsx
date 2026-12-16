@@ -21,11 +21,14 @@ export default function AppInviteNotificationsPane({ lineId, enabled }: { lineId
     return () => { active = false; if (timer) clearTimeout(timer) }
   }, [lineId, enabled])
   if (!enabled) return null
-  if (error) return <Alert severity="warning">无法读取原 SDK Invite 消费状态；不会重发通知、重新登录或恢复媒体。</Alert>
+  if (error) return <Alert severity="warning">暂时无法读取本线路的来电状态。</Alert>
   if (!rows.length) return null
   return <Stack spacing={0.5} sx={{ overflowWrap: 'anywhere' }}>
-    <Typography variant="subtitle2">原 SDK Invite 业务关联（不是渠道送达状态）</Typography>
-    {rows.map((row) => <Typography key={row.historyId} variant="caption">原通话记录 {row.historyId} · {row.label}</Typography>)}
-    <Typography variant="caption" color="text.secondary">需要显式配置 native_receivers.invite_notifications 及独立来电运行时。此处只显示原 Invite 消费结果；Message IM 消费器尚未装配。</Typography>
+    <Typography variant="subtitle2">本次连接的来电</Typography>
+    {rows.map((row) => <Stack key={row.historyId} spacing={0.25}>
+      {row.phase && <Typography variant="body2" fontWeight={600}>{row.phase}</Typography>}
+      <Typography variant="caption" color="text.secondary">原通话记录 {row.historyId} · {row.label}</Typography>
+    </Stack>)}
+    <Typography variant="caption" color="text.secondary">媒体已启动仅说明本机音频通道已打开，双向声音需在通话中确认。</Typography>
   </Stack>
 }

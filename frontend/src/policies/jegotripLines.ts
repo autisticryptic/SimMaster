@@ -8,6 +8,26 @@ export type JegotripLine = {
   attempt?: AppLoginAttempt
 }
 
+export interface HostedSms { id: number; sender: string; content: string; time: string; received: boolean }
+
+export function hostedSmsRows(data: unknown, lineId: string): HostedSms[] {
+  if (!lineId || !Array.isArray(data)) throw new Error('Invalid SMS list')
+  const rows: HostedSms[] = []
+  const seen = new Set<number>()
+  for (const item of data.slice(0, 20)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const row = item as Record<string, unknown>
+    const { id, phone_number, content, timestamp, timestamp_source } = row
+    if (row.line_id !== lineId || row.classification !== 'smgw_text' || row.transport !== 'app_voice' || row.direction !== 'incoming') continue
+    if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0 || seen.has(id)) continue
+    if (typeof phone_number !== 'string' || !phone_number.trim() || phone_number.length > 1024 || typeof content !== 'string' || content.length > 65536) continue
+    if (typeof timestamp !== 'string' || !Number.isFinite(Date.parse(timestamp)) || (timestamp_source !== 'received' && timestamp_source !== 'sender')) continue
+    seen.add(id)
+    rows.push({ id, sender: phone_number, content, time: timestamp, received: timestamp_source === 'received' })
+  }
+  return rows
+}
+
 // Login and receiver IDs are separate namespaces. Never join using the masked
 // number, the currently selected SIM, or the position in a response array.
 export function jegotripLines(summaries: JegotripAccountView[], accounts: AppAccountView[], attempts: AppLoginAttempt[]): JegotripLine[] {
