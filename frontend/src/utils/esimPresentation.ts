@@ -47,6 +47,8 @@ export function validateDownload(form: EsimDownloadRequest): string | null {
 
 export function translateEsimError(rawError: string): string {
   const err = rawError.toLowerCase()
+  if (err.includes('line_maintenance_in_progress')) return '当前线路正在切换或恢复，请等待完成后刷新'
+  if (err.includes('baseband_progress_unavailable')) return '暂时无法确认基带任务状态，请刷新后再操作'
   if (err.includes('matchingid is refused') || err.includes('matching id was refused')) return '激活码已被使用或失效 (Matching ID was refused by SM-DP+ server)'
   if (err.includes('es9p_initiate_authentication')) return '无法启动身份认证，请检查设备联网情况或激活码是否有效'
   if (err.includes('es10b_load_bound_profile_package')) return '安全域装载失败，该配置可能已存在于当前芯片中，无法重复写入'

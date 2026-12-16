@@ -138,6 +138,7 @@ jobs:
             services::line_registry::ims_startup_gate::tests \
             services::line_registry::line_inventory_tests \
             hardware::cellular::modem_manager::passive_inventory_tests \
+            hardware::cellular::modem_manager::tests::baseband_restart_progress_ \
             hardware::sim::esim::tests \
             services::ue_worker::tests \
             services::ue_netcfg::tests \
@@ -388,7 +389,13 @@ jobs:
       - uses: pnpm/action-setup@v4
         with:
           version: 11
-      - run: python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
+      - name: Check source and release policies
+        run: |
+          set -o pipefail
+          if ! python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v 2>&1 | tee "$RUNNER_TEMP/policy-tests.log"; then
+            grep -E '^(FAIL|ERROR): ' "$RUNNER_TEMP/policy-tests.log" | sed 's/^/::error title=Policy regression::/'
+            exit 1
+          fi
       - working-directory: frontend
         run: |
           set -o pipefail

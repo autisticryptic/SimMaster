@@ -48,7 +48,11 @@ jobs:
                    'src/pages/sim/VowifiLineDialog.tsx', 'src/pages/sim/cellularImsErrorCodes.ts',
                    'src/pages/sim/cellularImsErrorFormat.ts', 'tests/cellularImsErrorFormat.test.ts',
                    'tests/imsDiagnosticsFormat.test.ts', 'e2e/ims-execution-diagnostics.spec.ts',
-                   'e2e/blocked-lines.spec.ts', 'e2e/fixtures/lines.tsx']
+                   'e2e/blocked-lines.spec.ts', 'e2e/fixtures/lines.tsx',
+                   'src/hooks/useJegotripLines.ts', 'src/policies/jegotripLines.ts',
+                   'src/pages/sim/AppAccountsPanel.tsx', 'src/pages/EsimManager.tsx',
+                   'src/utils/esimManagerStore.ts', 'src/utils/esimQuickSwitch.ts',
+                   'playwright.esim.config.ts', 'e2e/esim-manager.spec.ts']
           report = {'schema': 'ims-execution-ui-v1', 'commit': os.environ['GITHUB_SHA'],
                     'run_id': os.environ['GITHUB_RUN_ID'],
                     'files': {name: hashlib.sha256(pathlib.Path(name).read_bytes()).hexdigest() for name in files}}
@@ -77,6 +81,9 @@ jobs:
 
       - name: Verify original workbench recovery, diagnostics and bearer policies
         run: pnpm exec playwright test --config playwright.lines.config.ts
+
+      - name: Verify eSIM switching, single submission and fresh card readback
+        run: pnpm exec playwright test --config playwright.esim.config.ts --output=test-results/esim
 
       - uses: actions/upload-artifact@v4
         if: always()

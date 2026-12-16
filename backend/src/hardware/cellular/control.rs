@@ -24,7 +24,6 @@ pub use mm::{
     cache_own_numbers_for_identity, cache_smsc_for_identity, cached_sim_metadata_for_identity,
     clear_non_manual_own_numbers_for_iccid, get_baseband_restart_progress_for_line,
     invalidate_sim_identity_cache, record_restart_step, record_restart_step_for_line,
-    reset_baseband_restart_progress, reset_baseband_restart_progress_for_line,
     with_baseband_restart_progress, BasebandRestartRunGuard, QmiServingSystem,
 };
 
@@ -578,6 +577,8 @@ async fn native_reset(
     if device.spec.line_id() != line_id {
         return Err("native_reset_line_owner_mismatch".into());
     }
+    // A SIM-only reset is already covered by the enclosing eSIM switch.
+    let _guard = if sim_only { None } else { Some(BasebandRestartRunGuard::try_begin(line_id)?) };
     if !device.active_interfaces.lock().unwrap().is_empty() {
         return Err("native_reset_requires_releasing_owned_bearers".into());
     }
