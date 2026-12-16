@@ -27,6 +27,10 @@ void test('matching masked numbers never merge accounts or assign readiness to a
   assert.equal(receiverStatus(lines[1].receiver).stage, 2)
   assert.equal(receiverStatus({ ...receiver, incoming_call_ready: true }).stage, 3)
   assert.equal(receiverStatus({ ...receiver, phase: 'stopped', incoming_call_ready: true }).stage, 0)
+  assert.deepEqual(receiverStatus({ ...receiver, account_alive_state: 'retrying', incoming_call_ready: true }), { label: '保活重试中', stage: 2 })
+  assert.equal(receiverStatus({ ...receiver, phase: 'disconnected', reconnect_state: 'scheduled' }).label, '等待自动重连')
+  assert.equal(receiverStatus({ ...receiver, phase: 'disconnected', reconnect_state: 'exhausted' }).label, '重连次数已用完')
+  assert.match(appLoginError('app_account_alive_outage'), /保活通道持续离线/)
 })
 
 const id = '0123456789abcdef0123456789abcdef'

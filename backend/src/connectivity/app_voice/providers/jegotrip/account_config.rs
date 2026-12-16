@@ -419,6 +419,11 @@ impl AccountConfig {
             if !self.cleanup_on_disconnect { return Err(INVALID); }
             policy.validate()?;
         }
+        if let Some(seconds) = self.profile.account_alive.as_ref().and_then(|p| p.outage_timeout_seconds) {
+            if !self.cleanup_on_disconnect || u64::from(seconds) * 1000 <= self.profile.rpc_timeout_ms {
+                return Err(INVALID);
+            }
+        }
         let _profile = self.runtime_profile()?;
         let _calls = self.runtime_calls()?;
         // Native profile construction already checked the ENTIRE logical

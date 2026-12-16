@@ -50,12 +50,19 @@ export function jegotripLines(summaries: JegotripAccountView[], accounts: AppAcc
 
 export function receiverStatus(receiver?: AppAccountView) {
   if (!receiver) return { label: '未关联接收器', stage: 0 }
+  if (receiver.reconnect_state === 'scheduled') return { label: '等待自动重连', stage: 0 }
+  if (receiver.reconnect_state === 'exhausted') return { label: '重连次数已用完', stage: 0 }
+  if (receiver.reconnect_state === 'start_rejected') return { label: '重连未启动', stage: 0 }
+  if (receiver.cleanup_error) return { label: '停止异常', stage: 0 }
   const both = receiver.incoming_message_ready && receiver.incoming_call_ready
   switch (receiver.phase) {
     case 'sdk_login_pending': return { label: '正在登录', stage: 0 }
     case 'sdk_logged_in': return { label: '已登录', stage: 1 }
     case 'hosting_pending': return { label: '正在注册托管', stage: 1 }
-    case 'hosted': return { label: both ? '接收就绪' : '托管已注册', stage: both ? 3 : 2 }
+    case 'hosted': {
+      if (receiver.account_alive_state === 'retrying') return { label: '保活重试中', stage: 2 }
+      return { label: both ? '接收就绪' : '托管已注册', stage: both ? 3 : 2 }
+    }
     case 'stopping': return { label: '正在停止', stage: 0 }
     case 'authentication_failed': return { label: '认证失败', stage: 0 }
     case 'credential_expired': return { label: '认证已过期', stage: 0 }

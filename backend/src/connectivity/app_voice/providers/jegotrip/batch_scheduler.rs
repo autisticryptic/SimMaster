@@ -327,6 +327,19 @@ impl BatchScheduler {
     pub fn history_count(&self) -> usize { self.history.len() }
     pub fn pending_client_count(&self) -> usize { self.pending_client.len() }
 
+    /// A long poll can cover another timer tick only when its ACK window is
+    /// unchanged and no work, retransmission or nested client reply is due.
+    pub(super) fn idle_window(&self) -> Option<BatchWords> {
+        if !self.is_open() || self.prepared.is_some() || !self.history.is_empty()
+            || !self.pending_client.is_empty() || !self.working.requests.is_empty()
+            || !self.working.results.is_empty() { return None; }
+        Some(BatchWords {
+            incarnation: self.local_incarnation, next_batch: self.next_batch, batches: 0,
+            ack_incarnation: self.peer_incarnation.unwrap_or(0), ack_next_batch: self.peer_next,
+            ack_batches: self.peer_batches,
+        })
+    }
+
     pub fn close(&mut self) {
         self.closed = true; self.connection.close();
         self.history.clear(); self.working = Bucket::default(); self.pending_client.clear(); self.submitted_client.clear();self.client_reads.clear();self.retired_reads.clear();self.client_requests.clear();

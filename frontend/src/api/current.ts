@@ -398,6 +398,10 @@ export interface AppAccountView {
   revision: number
   phase: string
   io_cleanup_required: boolean
+  cleanup_error?: string
+  reconnect_attempt?: number
+  reconnect_state?: 'scheduled' | 'exhausted' | 'not_retryable' | 'start_rejected' | 'unsupervised' | 'restarted'
+  reconnect_error?: string
   incoming_call_ready: boolean
   incoming_message_ready: boolean
   outbound_authorized: boolean
