@@ -65,14 +65,16 @@ class AccountAliveRuntimeContracts(unittest.TestCase):
         self.assertIn('if state.stopped{return;}',src('alive_session.rs'))
     def test_all_new_behavior_tests_run_under_existing_actions_filter(self):
         names=[]
-        for name,count in [('alive_session_tests.rs',18),('alive_io_tests.rs',10),('alive_account_tests.rs',3),('alive_failover_tests.rs',7)]:
+        for name,count in [('alive_session_tests.rs',18),('alive_io_tests.rs',10),('alive_account_tests.rs',5),('alive_failover_tests.rs',7)]:
             text=src(name);found=re.findall(r'#\[(?:tokio::)?test\]\s*(?:async\s+)?fn\s+(\w+)',text)
             if name=='alive_io_tests.rs':
                 self.assertIn('consumed_panicked_alive_join_is_not_repolled_on_cleanup_retry',found)
                 self.assertIn('cancelled_alive_join_remains_owned_until_the_same_task_finishes_once',found)
-            self.assertEqual(len(found),count);names+=found;self.assertNotIn('#[ignore',text)
+            self.assertGreaterEqual(len(found),count);names+=found;self.assertNotIn('#[ignore',text)
         self.assertEqual(len(names),len(set(names)))
         self.assertIn('native_bootstrap_independent_alive_main_and_agent_checks_and_stop_join_keep_original_account',names)
+        self.assertIn('required_alive_withholds_readiness_until_both_registrations_are_confirmed',names)
+        self.assertIn('outage_guard_is_optional_and_requires_approved_agent_and_cleanup',names)
         self.assertIn('runtime_alive_tests.rs',src('runtime_common_backend_tests.rs'))
         self.assertIn('alive_failover_tests.rs',src('runtime_alive_tests.rs'))
         for workflow in ['build-release.yml','beta-validation.yml']:

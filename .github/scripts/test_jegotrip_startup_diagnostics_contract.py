@@ -61,17 +61,18 @@ class StartupDiagnosticContracts(unittest.TestCase):
         self.assertIn('mod startup_diagnostics;', native('arc_native_actor_tests.rs'))
         self.assertIn('runtime_startup_diagnostics_tests.rs', native('runtime_common_backend_tests.rs'))
         names = []
-        for path, expected in [('startup_diagnostics_tests.rs', 12), ('runtime_startup_diagnostics_tests.rs', 3)]:
+        for path, expected in [('startup_diagnostics_tests.rs', 12), ('runtime_startup_diagnostics_tests.rs', 4)]:
             text = native(path)
             found = re.findall(r'#\[(?:tokio::)?test\]\s*(?:async\s+)?fn\s+(\w+)', text)
-            self.assertEqual(len(found), expected)
+            self.assertGreaterEqual(len(found), expected)
             self.assertNotIn('#[ignore', text)
             names.extend(found)
         self.assertEqual(len(names), len(set(names)))
         for name in ['native_name_mismatch_retains_router_tls_diagnostic_without_sending_router_or_sdk_payload',
                      'cancelled_native_startup_closes_io_but_does_not_fabricate_an_observed_failure_or_grant',
                      'successful_common_startup_has_no_failure_and_does_not_authenticate_the_sdk',
-                     'account_view_exposes_bounded_startup_failure_without_ready_and_stop_does_not_restore_it']:
+                     'account_view_exposes_bounded_startup_failure_without_ready_and_stop_does_not_restore_it',
+                     'automatic_cleanup_keeps_only_original_failure_codes_until_manual_stop']:
             self.assertIn(name, names)
         for workflow in ['build-release.yml', 'beta-validation.yml']:
             text = source('.github/workflows/' + workflow)

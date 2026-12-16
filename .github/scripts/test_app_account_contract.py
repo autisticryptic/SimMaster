@@ -670,9 +670,10 @@ class AppAccountContractTests(unittest.TestCase):
         schedule = runtime.split('fn schedule_reconnect', 1)[1].split('async fn reconnect_after', 1)[0]
         for guard in ['run.manual_cleanup.load', '!run.finalized.load', 't.phase == Phase::Disconnected', 'credential_expiry', 'next > policy.max_attempts', 'run.supervisor.upgrade()']:
             self.assertIn(guard, schedule)
-        start = runtime.split('async fn start_with', 1)[1].split('let metadata = self.check_revision', 1)[0]
+        start = runtime.split('async fn start_with', 1)[1].split('self.require_released', 1)[0]
         self.assertIn('Arc::ptr_eq(&run, old)', start)
-        self.assertIn('old.cancel_reconnect()', start)
+        self.assertLess(start.index('let metadata = self.check_revision(line_id, expected_revision)?'),
+                        start.index('old.cancel_reconnect()'))
         after = runtime.split('async fn reconnect_after', 1)[1].split('\nconst ', 1)[0]
         self.assertIn('old.revision', after)
         self.assertNotIn('import(', after)
@@ -683,6 +684,8 @@ class AppAccountContractTests(unittest.TestCase):
                      'failed_fresh_starts_are_bounded_then_exhausted', 'stop_during_scheduled_delay_cancels_supervised_start']:
             self.assertIn(name, tests)
         self.assertIn('assert_ne!(fresh.inbox_nonce, original_nonce', tests)
+        self.assertIn('alive_outage_counts_continuous_loss_and_defers_retirement_during_calls', tests)
+        self.assertIn('Some("app_account_revision_conflict")', tests)
 
     def test_orphan_recovery_is_os_lock_proven_and_never_pid_age_or_legacy_inference(self):
         runtime = (PROVIDER / 'account_runtime.rs').read_text(encoding='utf-8')
