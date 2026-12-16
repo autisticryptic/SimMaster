@@ -9,6 +9,7 @@ async function setup(page: Page, euiccOverrides: Record<string, unknown> = {}) {
   const byLine: Record<string, EsimProfile[]> = { 'line-a': profiles(), 'line-b': [{ ...profiles()[0], name: 'Line B profile' }] }
   let releaseEnable: (() => void) | undefined
   let blockEnable = false
+  let loseEnableReply = false
   // Deny all non-local requests and fully intercept every API, including unknown
   // ones, so this suite can never mutate host/device/IMS state.
   await page.route('**/*', async (route) => {
@@ -32,6 +33,7 @@ async function setup(page: Page, euiccOverrides: Record<string, unknown> = {}) {
       if (blockEnable) await new Promise<void>((resolve) => { releaseEnable = resolve })
       const iccid = url.pathname.split('/').at(-2)
       byLine[lineId] = byLine[lineId].map((profile) => ({ ...profile, state: profile.iccid === iccid ? 'enabled' : 'disabled' }))
+      if (loseEnableReply) return route.abort('connectionreset')
     } else if (method === 'DELETE') {
       const iccid = url.pathname.split('/').at(-1)
       byLine[lineId] = byLine[lineId].filter((profile) => profile.iccid !== iccid)
@@ -42,8 +44,21 @@ async function setup(page: Page, euiccOverrides: Record<string, unknown> = {}) {
   })
   await page.goto('/e2e/fixtures/esim.html')
   await expect(page.getByTestId('esim-profile-card')).toHaveCount(6)
-  return { requests, blockSwitch: () => { blockEnable = true }, releaseSwitch: () => releaseEnable?.() }
+  return { requests, blockSwitch: () => { blockEnable = true }, releaseSwitch: () => releaseEnable?.(), loseReply: () => { loseEnableReply = true } }
 }
+
+test('switch with lost HTTP reply verifies the new profile without replaying the write', async ({ page }) => {
+  const fixture = await setup(page)
+  fixture.loseReply()
+  const card = page.getByTestId('esim-profile-card').nth(1)
+  await card.getByRole('button', { name: '切换', exact: true }).click()
+  await page.getByRole('button', { name: '确认切换', exact: true }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(card).toContainText('已启用')
+  expect(fixture.requests.filter(r => r.method === 'POST' && r.path.endsWith('/enable'))).toHaveLength(1)
+  expect(fixture.requests.filter(r => r.path.endsWith('/esim/euicc'))).toHaveLength(1)
+  expect(fixture.requests.filter(r => r.path.endsWith('/esim/profiles'))).toHaveLength(3)
+})
 
 test('two summary rows, private EID copy, manufacturer, four small buttons and adaptive columns', async ({ page, context }, testInfo) => {
   await context.grantPermissions(['clipboard-read', 'clipboard-write'])
@@ -179,6 +194,7 @@ test('switch lock and cache survive line navigation without leaking another line
   await page.getByRole('button', { name: '确认切换', exact: true }).click()
   await expect.poll(() => fixture.requests.filter((request) => request.path.endsWith('/enable')).length).toBe(1)
   await expect(page.getByRole('button', { name: '确认切换', exact: true })).toBeDisabled()
+  await expect(page.getByRole('dialog')).toContainText('正在等待线路释放并提交切换')
   // Escape cannot close a running operation. Navigation unmount is separately
   // exercised through the fixture buttons, as in switching workbench lines.
   await page.keyboard.press('Escape')

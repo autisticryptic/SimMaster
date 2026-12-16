@@ -940,10 +940,19 @@ pub async fn enable_esim_profile_handler(
     State(app): State<AppState>,
     Path((line_id, iccid)): Path<(String, String)>,
 ) -> impl IntoResponse {
+    let line_id = line_id.trim().to_owned();
     let line = match resolve_line_esim_gate(&app, &line_id, false).await {
         Ok((line, _)) => line,
         Err(err) => return esim_error_response::<EsimCommandResponse>(err).into_response(),
     };
+    let progress_guard = match modem::BasebandRestartRunGuard::try_begin(&line_id) {
+        Ok(guard) => guard,
+        Err(reason) => return (
+            StatusCode::CONFLICT,
+            Json(ApiResponse::<EsimCommandResponse>::error(reason)),
+        ).into_response(),
+    };
+    modem::record_restart_step_for_line(&line_id, "准备 eSIM 切换", "running", None);
     // The QCM410 proof is deliberately independent of begin_mm_switch's
     // applicability: a withdrawn MM binding must not hide an old receipt.
     #[cfg(target_os = "linux")]
@@ -1090,7 +1099,7 @@ pub async fn enable_esim_profile_handler(
 
     // Progress belongs to this line even though the underlying ModemManager
     // maintenance operation is process-wide.
-    modem::reset_baseband_restart_progress_for_line(&line_id);
+    modem::record_restart_step_for_line(&line_id, "准备 eSIM 切换", "ok", None);
     modem::record_restart_step_for_line(&line_id, "启用 eSIM Profile", "running", None);
 
     let bg_app = app.clone();
@@ -1103,7 +1112,7 @@ pub async fn enable_esim_profile_handler(
     tokio::spawn(modem::with_baseband_restart_progress(
         progress_line_id,
         async move {
-            let _guard = modem::BasebandRestartRunGuard::for_line(&bg_line_id);
+            let _guard = progress_guard;
             let _mm_switch = mm_switch;
             #[cfg(target_os = "linux")]
             let _ims_switch_drain = ims_switch_drain;
@@ -1205,6 +1214,7 @@ pub async fn enable_esim_profile_handler(
                                     .await;
                             }
                             Err(err) => {
+                                modem::record_restart_step("切换后恢复基带", "error", Some(err.clone()));
                                 bg_app
                                 .system_event_emitter
                                 .emit_code(

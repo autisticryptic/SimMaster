@@ -3186,14 +3186,12 @@ mod tests {
     #[tokio::test]
     async fn baseband_restart_progress_is_isolated_per_line() {
         with_baseband_restart_progress("test-restart-line-a".to_string(), async {
-            reset_baseband_restart_progress();
-            let _guard = BasebandRestartRunGuard::current();
+            let _guard = BasebandRestartRunGuard::try_begin("test-restart-line-a").unwrap();
             record_restart_step("line-a-step", "ok", None);
         })
         .await;
         with_baseband_restart_progress("test-restart-line-b".to_string(), async {
-            reset_baseband_restart_progress();
-            let _guard = BasebandRestartRunGuard::current();
+            let _guard = BasebandRestartRunGuard::try_begin("test-restart-line-b").unwrap();
             record_restart_step("line-b-step", "ok", None);
         })
         .await;
@@ -3206,6 +3204,27 @@ mod tests {
         assert_eq!(line_b.steps.len(), 1);
         assert_eq!(line_b.steps[0].step, "line-b-step");
         assert!(!line_b.running);
+    }
+
+    #[tokio::test]
+    async fn baseband_restart_progress_conflict_keeps_first_steps_until_task_drop() {
+        let id = "test-esim-running";
+        let guard = BasebandRestartRunGuard::try_begin(id).unwrap();
+        record_restart_step_for_line(id, "preparing", "running", None);
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        assert!(BasebandRestartRunGuard::try_begin(id).is_err());
+        let snapshot = get_baseband_restart_progress_for_line(id);
+        assert!(snapshot.running);
+        assert_eq!(snapshot.steps[0].step, "preparing");
+        let _other = BasebandRestartRunGuard::try_begin("test-esim-other").unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(!get_baseband_restart_progress_for_line(id).running);
+        let _next = BasebandRestartRunGuard::try_begin(id).unwrap();
+        assert!(get_baseband_restart_progress_for_line(id).steps.is_empty());
     }
 
     #[test]
@@ -6537,26 +6556,6 @@ fn record_baseband_step(
     }
 }
 
-pub fn reset_baseband_restart_progress() {
-    reset_baseband_restart_progress_for_key(&current_baseband_progress_key());
-}
-
-pub fn reset_baseband_restart_progress_for_line(line_id: &str) {
-    reset_baseband_restart_progress_for_key(line_id);
-}
-
-fn reset_baseband_restart_progress_for_key(key: &str) {
-    if let Ok(mut registry) = baseband_restart_progress_registry().lock() {
-        registry.insert(
-            key.to_string(),
-            BasebandRestartProgress {
-                running: true,
-                ..Default::default()
-            },
-        );
-    }
-}
-
 fn set_baseband_restart_registration(value: Option<String>) {
     let key = current_baseband_progress_key();
     if let Ok(mut registry) = baseband_restart_progress_registry().lock() {
@@ -6597,16 +6596,19 @@ pub struct BasebandRestartRunGuard {
 }
 
 impl BasebandRestartRunGuard {
-    pub fn current() -> Self {
-        Self {
-            key: current_baseband_progress_key(),
+    /// Reserve the same progress slot for the whole operation, including
+    /// preparation. A second request must not clear a running task's steps.
+    pub fn try_begin(line_id: &str) -> Result<Self, String> {
+        let mut registry = baseband_restart_progress_registry()
+            .lock()
+            .map_err(|_| "baseband_progress_unavailable".to_string())?;
+        let key = line_id.to_owned();
+        let progress = registry.entry(key.clone()).or_default();
+        if progress.running {
+            return Err("line_maintenance_in_progress".into());
         }
-    }
-
-    pub fn for_line(line_id: &str) -> Self {
-        Self {
-            key: line_id.to_string(),
-        }
+        *progress = BasebandRestartProgress { running: true, ..Default::default() };
+        Ok(Self { key })
     }
 }
 
@@ -6675,8 +6677,7 @@ pub async fn restart_baseband_via_modem(
     configured_apn: Option<ApnConfig>,
 ) -> Result<BasebandRestartResponse, String> {
     with_baseband_restart_progress(line_id.to_string(), async move {
-        reset_baseband_restart_progress();
-        let _progress_guard = BasebandRestartRunGuard::current();
+        let _progress_guard = BasebandRestartRunGuard::try_begin(line_id)?;
         with_serial_for(modem_path, async move {
             restart_baseband_inner(
                 conn,
@@ -6706,8 +6707,7 @@ pub async fn recover_absent_baseband_via_qmi(
     let qmi_device = qmi_device_path(qmi_device);
     let serial_key = qmi_device.clone();
     with_baseband_restart_progress(line_id.to_string(), async move {
-        reset_baseband_restart_progress();
-        let _progress_guard = BasebandRestartRunGuard::current();
+        let _progress_guard = BasebandRestartRunGuard::try_begin(line_id)?;
         with_serial_for(&serial_key, async move {
             recover_absent_baseband_inner(
                 conn,
