@@ -206,6 +206,22 @@ fn address_attempt_order(addresses: &[SocketAddr], start_index: usize) -> Vec<So
         .collect()
 }
 
+// Service the original hosted 200 on the same driver that receives ACKs.
+// The regular operator and registration paths do not own separate timers.
+async fn service_hosted_answers(
+    transport: &TrunkUdpTransport, bridge: &mut TrunkBridge, state: &TrunkStateWriter,
+) -> Result<Option<Duration>, String> {
+    let Some(next) = bridge.next_hosted_answer() else { return Ok(None); };
+    let now = std::time::Instant::now();
+    if now < next { return Ok(Some(next - now)); }
+    for frame in bridge.due_hosted_answers(now).map_err(|e| e.to_string())? {
+        transport.send(&frame).await?;
+        record_sip_tx(state, &frame).await;
+    }
+    sync_bridge_diagnostics(state, bridge).await;
+    Ok(bridge.next_hosted_answer().map(|at| at.saturating_duration_since(std::time::Instant::now())))
+}
+
 async fn run_static_peer(
     transport: TrunkUdpTransport,
     state: &TrunkStateWriter,
@@ -237,8 +253,9 @@ async fn run_static_peer(
             transport.send(b"\r\n").await?;
             next_keepalive = now + STATIC_KEEPALIVE;
         }
+        let wait = service_hosted_answers(&transport, bridge, state).await?.map_or(RECEIVE_POLL, |d| d.min(RECEIVE_POLL));
         tokio::select! {
-            received = transport.recv(RECEIVE_POLL) => match received {
+            received = transport.recv(wait) => match received {
                 Ok(frame) => handle_inbound(&transport, &frame, bridge, Some(operator), state).await?,
                 Err(error) if error == "trunk_udp_receive_timeout" => {}
                 Err(error) => return Err(error),
@@ -315,8 +332,9 @@ async fn run_outbound_register(
             if !state.is_current() {
                 return Ok(());
             }
+            let wait = service_hosted_answers(&transport, bridge, state).await?.map_or(RECEIVE_POLL, |d| d.min(RECEIVE_POLL));
             tokio::select! {
-                received = transport.recv(RECEIVE_POLL) => match received {
+                received = transport.recv(wait) => match received {
                     Ok(frame) => handle_inbound(&transport, &frame, bridge, Some(operator), state).await?,
                     Err(error) if error == "trunk_udp_receive_timeout" => {}
                     Err(error) => return Err(error),
@@ -525,12 +543,29 @@ async fn send_register_and_receive(
     transport.send(request).await?;
     record_sip_tx(state, request).await;
     loop {
+        let answer_due = service_hosted_answers(transport, bridge, state).await?;
         let now = tokio::time::Instant::now();
         if now >= deadline {
             return Err("trunk_register_timeout".to_string());
         }
         let wait = (deadline - now).min(retransmit_after);
-        match transport.recv(wait).await {
+        let received = if answer_due.is_some() {
+            // Waking for a hosted call must neither resend REGISTER early nor
+            // postpone its existing timeout while waiting for the next ACK.
+            let until = now + wait;
+            let mut due = answer_due;
+            loop {
+                let remaining = until.saturating_duration_since(tokio::time::Instant::now());
+                let step = due.map_or(remaining, |d| d.min(remaining));
+                match transport.recv(step).await {
+                    Err(e) if e == "trunk_udp_receive_timeout" && step < remaining => {
+                        due = service_hosted_answers(transport, bridge, state).await?;
+                    }
+                    result => break result,
+                }
+            }
+        } else { transport.recv(wait).await };
+        match received {
             Ok(frame) if sip::is_request(&frame) => {
                 handle_inbound(transport, &frame, bridge, operator, state).await?
             }
