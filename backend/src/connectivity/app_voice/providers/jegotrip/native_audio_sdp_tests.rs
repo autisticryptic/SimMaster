@@ -11,12 +11,33 @@ fn inflate_wire(body: &[u8]) -> Vec<u8> {
     decoder.read_to_end(&mut plain).unwrap(); assert_eq!(decoder.total_in() as usize, compressed.len()); plain
 }
 fn notice(rpc: &super::super::arc_session::ArcRpcSession, ticket: &CallControlTicket, sdp: &[u8]) -> OwnedCallNotice {
+    offer_fields(rpc, ticket, &[RpcProperty { key: b"RseEx.SDP", value: sdp }])
+}
+fn offer_fields(rpc: &super::super::arc_session::ArcRpcSession, ticket: &CallControlTicket, fields: &[RpcProperty<'_>]) -> OwnedCallNotice {
     let dispatcher = rpc.incoming_call_dispatcher(CallIncomingBinding { object_id: b"#fixture-call-client", domain: b"fixture-domain" }).unwrap();
     let mut data = Writer::versioned().unwrap(); data.u64(ticket.native_id().expose_to_backend()).unwrap(); data.bytes(b"fixture-peer").unwrap();
-    data.properties(&[RpcProperty { key: b"RseEx.SDP", value: sdp }]).unwrap(); let data = data.finish();
+    data.properties(fields).unwrap(); let data = data.finish();
     let request = RpcRequest { call_id: 99, method: INVITED_METHOD.as_bytes(), arguments: data.expose_to_transport(), metadata: vec![
         RpcProperty { key: b"id", value: b"#fixture-call-client" }, RpcProperty { key: b"domain", value: b"fixture-domain" }] };
     dispatcher.on_direct_request(ticket.owner(), &ticket.connection_scope(), &request).unwrap().unwrap()
+}
+#[test]
+fn gateway_offer_must_pass_the_same_policy_and_cannot_hide_a_conflicting_sdp() {
+    let (rpc, _, _, ticket, _) = accepted_context(ENDPOINT, CONTENT);
+    for value in [SDP, COMPRESSED_SDP] {
+        for primary in [b"".as_slice(), value] {
+            let invite = offer_fields(&rpc, &ticket, &[RpcProperty { key:b"rtpGateway.SDP", value },
+                RpcProperty { key:b"RseEx.SDP", value:primary }]);
+            assert!(PlainAudioOffer::native(&invite, &ticket, true).is_ok());
+            assert_eq!(PlainAudioOffer::native(&invite, &ticket, false).err(), Some(MediaError::Configuration));
+        }
+    }
+    let invalid = offer_fields(&rpc, &ticket, &[RpcProperty {key:b"rtpGateway.SDP", value:SDP},
+        RpcProperty {key:b"RseEx.SDP", value:b"conflicting"}]);
+    assert_eq!(PlainAudioOffer::native(&invalid, &ticket, true).err(), Some(MediaError::Protocol));
+    let mut secure = SDP.to_vec(); secure.extend_from_slice(b"a=crypto:1 fixture\r\n");
+    let invalid = offer_fields(&rpc, &ticket, &[RpcProperty {key:b"rtpGateway.SDP", value:&secure}]);
+    assert_eq!(PlainAudioOffer::native(&invalid, &ticket, true).err(), Some(MediaError::Configuration));
 }
 #[test]
 fn original_native_rse_sdp_only_is_accepted_without_using_its_network_address_as_sdk_authority() {

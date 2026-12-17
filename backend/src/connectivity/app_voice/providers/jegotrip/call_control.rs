@@ -40,7 +40,7 @@ pub(super) fn validate_routing(routing:&[RpcProperty<'_>])->Result<(),CodecError
     if !get(b"id").is_some_and(valid_identifier)||!get(b"domain").is_some_and(valid_identifier){return Err(CodecError::InvalidField);}
     capture(routing).map(|_|())
 }
-struct CallIdentity{live:AtomicBool,media_started:AtomicBool,remote_released:AtomicBool,gate:Mutex<()>,changed:tokio::sync::Notify}
+struct CallIdentity{live:AtomicBool,media_started:AtomicBool,remote_released:AtomicBool,answered_elsewhere:AtomicBool,gate:Mutex<()>,changed:tokio::sync::Notify}
 pub struct CallControlTicket{owner:AttemptOwner,scope:RpcConnectionScope,native_id:NativeCallId,identity:Arc<CallIdentity>}
 impl fmt::Debug for CallControlTicket{fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.write_str("CallControlTicket(<redacted>)")}}
 impl CallControlTicket{
@@ -49,6 +49,7 @@ impl CallControlTicket{
     pub fn native_id(&self)->NativeCallId{self.native_id}
     pub fn is_live(&self)->bool{self.scope.is_open()&&!self.scope.session_revoked()&&self.identity.live.load(Ordering::Acquire)}
     pub(super) fn remote_released(&self)->bool{self.identity.remote_released.load(Ordering::Acquire)}
+    pub(super) fn answered_elsewhere(&self) -> bool { self.identity.answered_elsewhere.load(Ordering::Acquire) }
     pub(super) fn same_call(&self,other:&Self)->bool{
         self.owner==other.owner&&self.scope.matches(&other.scope)&&self.native_id==other.native_id&&Arc::ptr_eq(&self.identity,&other.identity)
     }
@@ -130,6 +131,15 @@ impl CallBook{
         if self.retired.contains(&id){return Ok(None);}
         if let Some(slot)=self.calls.get_mut(&id){
             if notice.kind()==CallNoticeKind::Released{slot.ticket.identity.remote_released.store(true,Ordering::Release);slot.ticket.revoke();slot.phase=Phase::Ended;}
+            // Before the original local Accept is submitted, an onAccepted
+            // event can only describe another endpoint. End our ringing slot
+            // here so even a queued answer cannot release the other endpoint.
+            if notice.kind() == CallNoticeKind::Accepted && slot.ticket.is_live()
+                && matches!(slot.phase, Phase::Received | Phase::Admitted | Phase::Checking | Phase::Checked) {
+                slot.ticket.identity.answered_elsewhere.store(true, Ordering::Release);
+                slot.ticket.revoke();
+                slot.phase = Phase::Ended;
+            }
             if notice.kind()==CallNoticeKind::Invited{return Ok(None);}
             return Ok(Some(slot.ticket.captured_copy()));
         }
@@ -149,11 +159,19 @@ impl CallBook{
         }
         if self.calls.len()>=MAX_CALL_HISTORY{return Err(CodecError::InvalidCallId);}
         let data=notice.data_for(&self.owner,&self.scope).ok_or(CodecError::InvalidField)?;
-        let override_id=data.properties.iter().find(|p|p.key==b"callServerEx.oid").map(|p|p.value);
+        let mut override_id = None;
+        for field in &data.properties {
+            let alias = matches!(self.routing.as_ref(), Some(CallRouting::NativeDefault))
+                && matches!(field.key, b"CallServerEx.Oid" | b"callServerOid");
+            if field.key == b"callServerEx.oid" || alias {
+                if override_id.is_some_and(|prior| prior != field.value) { return Err(CodecError::InvalidField); }
+                override_id = Some(field.value);
+            }
+        }
         if override_id.is_some_and(|value|match self.routing.as_ref(){
             Some(CallRouting::NativeDefault)=>!valid_native_identifier(value),_=>!valid_identifier(value),
         }){return Err(CodecError::InvalidField);}
-        let ticket=CallControlTicket{owner:self.owner.clone(),scope:self.scope.clone(),native_id:notice.native_id(),identity:Arc::new(CallIdentity{live:AtomicBool::new(true),media_started:AtomicBool::new(false),remote_released:AtomicBool::new(false),gate:Mutex::new(()),changed:tokio::sync::Notify::new()})};
+        let ticket=CallControlTicket{owner:self.owner.clone(),scope:self.scope.clone(),native_id:notice.native_id(),identity:Arc::new(CallIdentity{live:AtomicBool::new(true),media_started:AtomicBool::new(false),remote_released:AtomicBool::new(false),answered_elsewhere:AtomicBool::new(false),gate:Mutex::new(()),changed:tokio::sync::Notify::new()})};
         self.calls.insert(id,Slot{ticket:ticket.captured_copy(),phase:Phase::Received,override_id:override_id.map(|v|Zeroizing::new(v.to_vec())),keepalive_pending:false});Ok(Some(ticket))
     }
     fn slot(&self,ticket:&CallControlTicket)->Result<&Slot,CodecError>{
@@ -163,7 +181,9 @@ impl CallBook{
     pub(super) fn acknowledged(&mut self,ticket:&CallControlTicket,accepted:bool)->Result<(),CodecError>{
         let slot=self.slot(ticket)?;if slot.phase!=Phase::Received{return Ok(());}
         let slot=self.calls.get_mut(&ticket.native_id.expose_to_backend()).ok_or(CodecError::InvalidField)?;
-        slot.phase=if accepted{Phase::Admitted}else{slot.ticket.revoke();Phase::Failed};Ok(())
+        // A negative invitation receipt never admitted a local call. It has
+        // no pending Release and can age out like other terminal slots.
+        slot.phase=if accepted{Phase::Admitted}else{slot.ticket.revoke();Phase::Ended};Ok(())
     }
     pub(super) fn prepare<'a>(&'a self,ticket:&CallControlTicket,operation:CallOperation)->Result<Vec<RpcProperty<'a>>,CodecError>{
         let slot=self.slot(ticket)?;

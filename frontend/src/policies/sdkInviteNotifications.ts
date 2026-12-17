@@ -49,7 +49,7 @@ function callPhase(entry: Record<string, unknown>): Pick<SdkInviteRow, 'phase' |
     case 'accepting': return { active: true, phase: '正在接听' }
     case 'connected': return { active: true, phase: Object.hasOwn(entry, 'media_active') && entry.media_active === true ? '已接通 · 媒体已启动' : '已接通 · 媒体未确认' }
     case 'ending': return { active: true, phase: '正在结束' }
-    case 'ended': return { active: false, phase: '已结束' }
+    case 'ended': return { active: false, phase: Object.hasOwn(entry, 'answered_elsewhere') && entry.answered_elsewhere === true ? '其他设备已接听' : '已结束' }
     case 'failed': return { active: false, phase: '通话失败' }
     default: return unknownPhase
   }

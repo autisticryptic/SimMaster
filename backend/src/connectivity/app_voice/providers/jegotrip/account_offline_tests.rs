@@ -52,6 +52,58 @@ async fn wait_messages(manager: &AccountManager, line: &str, expected: usize) {
     }).await.unwrap();
 }
 
+async fn send_hint_and_expect_receipt(peer: &mut Peer, id: i32, position: i64) {
+    let mut writer = Writer::versioned().unwrap();
+    writer.i64(position).unwrap();
+    let hint = encode_request(id, &[
+        RpcProperty { key: b"id", value: b"#fixture-client" },
+        RpcProperty { key: b"domain", value: b"fixture-domain" },
+        RpcProperty { key: b"__magic", value: &id.to_be_bytes() },
+    ], MORE_OFFLINE_METHOD.as_bytes(), writer.finish().expose_to_transport()).unwrap();
+    peer.send_call(CallKind::Request, hint.expose_to_transport()).await;
+    let packet = next_non_poll(peer).await;
+    assert_eq!(packet.kind, CallKind::Reply, "unexpected second in-flight get or extra fetch");
+    let receipt = decode_reply(packet.payload.expose_to_transport()).unwrap();
+    assert_eq!(receipt.call_id, id);
+    assert_eq!(receipt.result_stream, &[0, 1, 0, 0, 0, 0]);
+}
+
+#[tokio::test]
+async fn racing_offline_hints_only_fetch_the_uncovered_tail_and_never_skip_the_cursor() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let cert = Certificates::generate("DNS:fixture.invalid");
+        let database = TempDatabase::new();
+        let factory = Arc::new(QueuedFactory::default());
+        let (mut endpoint, _, _) = peer(&cert, &factory);
+        let manager = AccountManager::with_factory(database.database.clone(), factory);
+        let line = manager.create(offline_config(&cert.root), 100).await.unwrap().account.line_id;
+        let (barrier, checked) = oneshot::channel();
+        let serving = tokio::spawn(async move {
+            endpoint.authenticate().await;
+            endpoint.swap(Some(STATUS_REGISTER), true).await;
+            let first = next_get(&mut endpoint, -1).await;
+            send_hint_and_expect_receipt(&mut endpoint, 800001, 3).await;
+            send_hint_and_expect_receipt(&mut endpoint, 800002, 3).await;
+            endpoint.reply(first, &page(&[(1, &message(b"first"))], 1)).await;
+            // A hint beyond the reply's high-water needs one read from 2.
+            let tail = next_get(&mut endpoint, 2).await;
+            send_hint_and_expect_receipt(&mut endpoint, 800003, 4).await;
+            endpoint.reply(tail, &page(&[(2, &message(b"second")), (3, &message(b"third")), (4, &message(b"last"))], 4)).await;
+            // Position 4 is now committed. A new request here, even before
+            // the next receipt, would be visible to this ordered peer.
+            send_hint_and_expect_receipt(&mut endpoint, 800004, 4).await;
+            barrier.send(()).unwrap();
+            finish(&mut endpoint).await;
+        });
+        manager.start(&line, 1, 100).await.unwrap();
+        checked.await.unwrap();
+        wait_messages(&manager, &line, 4).await;
+        assert!(manager.get(&line, 100).await.unwrap().incoming_message_ready);
+        manager.stop(&line, 1, 100).await.unwrap();
+        serving.await.unwrap();
+    }).await.unwrap();
+}
+
 #[tokio::test]
 async fn matched_tls_offline_pages_and_hint_ack_use_committed_position_before_the_next_request() {
     let cert = Certificates::generate("DNS:fixture.invalid"); let database = TempDatabase::new();

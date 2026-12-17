@@ -72,6 +72,52 @@ async fn ringing_revision_change_finishes_only_original_history_and_releases_its
 }
 
 #[tokio::test]
+async fn answer_on_another_device_ends_ringing_without_a_local_release_or_answer() {
+    let temp = TempDatabase::new();
+    let factory = Arc::new(QueuedFactory::default());
+    let sdk = Certificates::generate("DNS:fixture.invalid");
+    let media = Certificates::generate("IP:127.0.0.1");
+    let (mut peer, _, _) = sdk_peer(&sdk, &factory);
+    let manager = AccountManager::with_factory(temp.database.clone(), factory);
+    let line = manager.create(call_config(&sdk.root, &media.root), 100).await.unwrap().account.line_id;
+    let (go, invited) = oneshot::channel();
+    let (answer, answered) = oneshot::channel();
+    let (ack, receipt_seen) = oneshot::channel();
+    let (done, stopped) = oneshot::channel();
+    let sdk_task = tokio::spawn(async move {
+        peer.authenticate().await; peer.swap(Some(4), true).await;
+        invited.await.unwrap();
+        notice(&mut peer, CallNoticeKind::Invited, 101, &sdp("127.0.0.1:5006".parse().unwrap()), b"fixture-domain").await;
+        receipt(&mut peer, 101, true).await;
+        let (id, _) = operation(&mut peer, CallOperation::Inform).await;
+        reply_operation(&mut peer, id, CallOperation::Inform, true, None).await;
+        answered.await.unwrap();
+        notice(&mut peer, CallNoticeKind::Accepted, 102, &[], b"fixture-domain").await;
+        let packet = next_non_poll(&mut peer).await;
+        assert_eq!(packet.kind, CallKind::Reply);
+        let reply = decode_reply(packet.payload.expose_to_transport()).unwrap();
+        assert_eq!(reply.call_id, 102);
+        assert_eq!(reply.result_stream, encode_notice_result(CallNoticeKind::Accepted, true, &[]).unwrap().expose_to_transport());
+        ack.send(()).unwrap();
+        stopped.await.unwrap(); finish_sdk(peer).await;
+    });
+    bounded(manager.start(&line, 1, 100)).await.unwrap(); ready(&manager, &line).await;
+    go.send(()).unwrap();
+    let view = first_call(&manager, &line).await;
+    let addr = PlainAudioOffer::trunk(view.sdp.as_ref().unwrap().as_bytes(), true).unwrap().endpoint().unwrap();
+    answer.send(()).unwrap(); bounded(receipt_seen).await.unwrap();
+    let ended = phase(&manager, &line, &view.id, "ended").await;
+    assert_eq!(ended.answered_elsewhere, Some(true));
+    assert!(ended.last_error.is_none() && !ended.media_active);
+    assert!(manager.answer_call(&line, 1, &view.id, sdp(addr), 100).await.is_err());
+    assert!(UdpSocket::bind(addr).await.is_ok());
+    let row = temp.database.get_call_by_id(view.history_id).unwrap().unwrap();
+    assert!(!row.answered && row.end_time.is_some());
+    assert!(manager.get(&line, 100).await.unwrap().incoming_call_ready);
+    done.send(()).unwrap(); bounded(manager.stop(&line, 1, 100)).await.unwrap(); bounded(sdk_task).await.unwrap();
+}
+
+#[tokio::test]
 async fn one_original_watcher_survives_ringing_to_connected_and_joins_failed_media_once() {
     let temp = TempDatabase::new(); let factory = Arc::new(QueuedFactory::default());
     let sdk = Certificates::generate("DNS:fixture.invalid"); let media = Certificates::generate("IP:127.0.0.1");

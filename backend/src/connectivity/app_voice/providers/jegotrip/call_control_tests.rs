@@ -123,6 +123,75 @@ fn debug_wrappers_and_checked_reply_borrows_do_not_publish_peer_call_ids_or_keys
     assert_eq!(format!("{ticket:?}"),"CallControlTicket(<redacted>)");assert_eq!(format!("{reply:?}"),"OwnedCallOperationReply(<redacted>)");assert!(reply.properties_for(&owner(),&scope).is_none());scope.close();assert!(reply.properties_for(&original,&scope).is_none());
 }
 #[test]
+fn per_call_aliases_require_one_consistent_bare_native_target() {
+    let (_rpc, original, scope, dispatcher) = context();
+    let mut book = CallBook::new(original.clone(), scope.clone());
+    book.configure_native().unwrap();
+    let invite = |a: &[u8], b: &[u8]| {
+        let mut args = Writer::versioned().unwrap();
+        args.u64(ID).unwrap();
+        args.bytes(b"fixture-caller").unwrap();
+        args.properties(&[RpcProperty { key:b"CallServerEx.Oid", value:a }, RpcProperty { key:b"callServerOid", value:b }]).unwrap();
+        let args = args.finish();
+        let request = RpcRequest { call_id:37, method:super::super::rpc_calls::INVITED_METHOD.as_bytes(),
+            arguments:args.expose_to_transport(), metadata:vec![RpcProperty {key:b"id", value:b"#fixture-call-client"},
+                RpcProperty {key:b"domain", value:b"fixture-domain"}] };
+        dispatcher.on_direct_request(&original, &scope, &request).unwrap().unwrap()
+    };
+    assert_eq!(book.register(&invite(b"#a", b"#b")).err(), Some(CodecError::InvalidField));
+    assert_eq!(book.register(&invite(b"#a@adapter", b"#a@adapter")).err(), Some(CodecError::InvalidField));
+    let ticket = book.register(&invite(b"#same", b"#same")).unwrap().unwrap();
+    assert!(book.register(&invite(b"#late", b"#late")).unwrap().is_none());
+    assert_eq!(book.prepare(&ticket, CallOperation::Release).unwrap()[0].value, b"#same");
+}
+
+#[test]
+fn only_a_pre_accept_notification_ends_an_incoming_call_as_answered_elsewhere() {
+    for submitted in [false, true] {
+        let (mut rpc, original, scope, d) = context();
+        let incoming = notice(&d, &original, &scope, CallNoticeKind::Invited, ID);
+        let ticket = rpc.register_call_notice(&incoming).unwrap().unwrap();
+        rpc.call_acknowledged(&ticket, true).unwrap();
+        let (check, _) = rpc.prepare_call(&ticket, CallOperation::Inform, &[]).unwrap();
+        finish(&mut rpc, &original, &scope, check, CallOperation::Inform, true);
+        let accept = submitted.then(|| rpc.prepare_call(&ticket, CallOperation::Accept, &[]).unwrap().0);
+        let foreign = notice(&d, &original, &scope, CallNoticeKind::Accepted, ID + 1);
+        assert!(rpc.register_call_notice(&foreign).unwrap().is_none());
+        assert!(ticket.is_live());
+        let answer = notice(&d, &original, &scope, CallNoticeKind::Accepted, ID);
+        for _ in 0..2 {
+            assert!(rpc.register_call_notice(&answer).unwrap().unwrap().same_call(&ticket));
+            assert_eq!(ticket.is_live(), submitted);
+            assert_eq!(ticket.answered_elsewhere(), !submitted);
+            assert!(!ticket.remote_released());
+        }
+        if let Some(id) = accept {
+            assert!(finish(&mut rpc, &original, &scope, id, CallOperation::Accept, true).accepted());
+        } else {
+            assert!(rpc.prepare_call(&ticket, CallOperation::Accept, &[]).is_err());
+            assert!(rpc.prepare_call(&ticket, CallOperation::Release, &[]).is_err());
+        }
+        assert!(scope.is_open());
+    }
+}
+
+#[test]
+fn unadmitted_invitations_cannot_fill_all_slots_and_prevent_the_next_call() {
+    let (mut rpc, original, scope, d) = context();
+    for id in 1..=MAX_CALL_HISTORY as u64 + 1 {
+        let incoming = notice(&d, &original, &scope, CallNoticeKind::Invited, id);
+        let ticket = rpc.register_call_notice(&incoming).unwrap().unwrap();
+        rpc.call_acknowledged(&ticket, false).unwrap();
+        assert!(!ticket.is_live());
+        assert!(rpc.register_call_notice(&incoming).unwrap().is_none());
+    }
+    let incoming = notice(&d, &original, &scope, CallNoticeKind::Invited, ID);
+    let ticket = rpc.register_call_notice(&incoming).unwrap().unwrap();
+    rpc.call_acknowledged(&ticket, true).unwrap();
+    assert!(rpc.prepare_call(&ticket, CallOperation::Inform, &[]).is_ok());
+}
+
+#[test]
 fn completed_call_history_does_not_exhaust_call_book_after_more_than_128_original_calls(){
     let(mut rpc,original,scope,d)=context();let mut first=None;
     for id in 1..=(MAX_CALL_HISTORY as u64*3+1){

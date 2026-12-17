@@ -75,8 +75,13 @@ async fn scenario_direct(outcome: Outcome) {
         let offer = pcma_sdp("127.0.0.1:5006".parse().unwrap());
         let mut args = Writer::versioned().unwrap();
         args.u64(NATIVE_ID).unwrap(); args.bytes(b"fixture-caller").unwrap();
-        args.properties(&[RpcProperty { key:b"callServerEx.oid", value:b"#native-original-call" },
-            RpcProperty { key:b"RseEx.SDP", value:&offer }]).unwrap();
+        let (oid_key, sdp_key): (&[u8], &[u8]) = match outcome {
+            Outcome::Interrupted => (b"callServerOid", b"rtpGateway.SDP"),
+            Outcome::Duplex => (b"CallServerEx.Oid", b"RseEx.SDP"),
+            _ => (b"callServerEx.oid", b"RseEx.SDP"),
+        };
+        args.properties(&[RpcProperty { key:oid_key, value:b"#native-original-call" },
+            RpcProperty { key:sdp_key, value:&offer }]).unwrap();
         peer.send(&[direct(91, n::rpc_calls::INVITED_METHOD.as_bytes(), args.finish().expose_to_transport(), b"CallClientEx", None)]).await;
         let ack = non_poll(&mut peer).await;
         assert_eq!(decode_reply(&ack[1..]).unwrap().result_stream, [0,1,0,0,0,0]);

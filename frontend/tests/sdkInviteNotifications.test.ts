@@ -1,6 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { sdkInviteLabel, sdkInviteRows } from '../src/policies/sdkInviteNotifications.ts'
+void test('only an explicit terminal observation can report an answer elsewhere', () => {
+  const row = { history_id: 20, phase: 'ended', media_active: false }
+  const phase = (entry: unknown) => sdkInviteRows([entry])[0]?.phase
+  assert.equal(phase({ ...row, answered_elsewhere: true }), '其他设备已接听')
+  assert.equal(phase({ ...row, answered_elsewhere: 'true' }), '已结束')
+  assert.equal(phase(Object.assign(Object.create({ answered_elsewhere: true }), row)), '已结束')
+  assert.equal(phase({ ...row, phase: 'ringing', answered_elsewhere: true }), '来电响铃中')
+})
 void test('short calls keep final packet totals and display only known terminal errors', () => {
   const ended = { history_id: 20, phase: 'ended', media_active: false, rtp_uplink_packets: 0, rtp_downlink_packets: 12 }
   const [row] = sdkInviteRows([ended])
