@@ -43,8 +43,9 @@ fn offline_gateway_variants_persist_once_and_bad_page_never_skips_a_position() {
     let mut tagged = record(b"Sip.Request", b"fixture-other");
     tagged.extend_from_slice(&0u32.to_be_bytes());
     let items = [(1,stream), (2,&stream[1..]), (3,tagged.as_slice())];
-    for _ in 0..2 {
+    for expected_new in [3, 0] {
         let saved = context.commit_offline(&db, &page(&context,b"fixture",-1,&items,3)).unwrap();
+        assert_eq!(saved.new_sms(), expected_new);
         assert_eq!(saved.next_position(),4);
         assert_eq!(count(&db,"sms_messages"),3);
     }
@@ -90,7 +91,8 @@ fn unsupported_json_stream_is_quarantined_without_cursor_sms_or_consumer_ack() {
 #[test]
 fn unknown_kind_is_retained_unclassified_instead_of_promoted_using_the_configured_kind() {
     let (database, line, context) = setup(); let raw = record(b"Other.Kind", b"fixture-text");
-    context.commit_offline(&database, &page(&context, b"user-a", -1, &[(0, &raw)], 0)).unwrap();
+    let proof = context.commit_offline(&database, &page(&context, b"user-a", -1, &[(0, &raw)], 0)).unwrap();
+    assert_eq!(proof.new_sms(), 0);
     assert_eq!(count(&database, "app_voice_inbox"), 1); assert_eq!(count(&database, "sms_messages"), 0);
     assert_eq!(database.with_conn(|conn| account_inbox::metadata(conn, &line, 10)).unwrap()[0].classification, "unclassified");
 }

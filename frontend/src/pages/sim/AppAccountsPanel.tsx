@@ -1,7 +1,7 @@
 import type { useJegotripLines } from '../../hooks/useJegotripLines'
 import { Alert, Box, Button, Chip, Paper, Stack, Typography } from '@mui/material'
 import { accountAliveLabel, appBusinessLabel, appLoginError, appLoginPhase, startupConnectDetailLabel, startupFailureLabel, startupTlsDetailLabel } from '../../policies/appLogin'
-import { incomingAnswerLabel, receiverStatus, rejectedInviteLabel, type JegotripLine } from '../../policies/jegotripLines'
+import { incomingAnswerLabel, offlineSmsLabel, receiverStatus, rejectedInviteLabel, type JegotripLine } from '../../policies/jegotripLines'
 import AppCallNotificationsPane from './AppCallNotificationsPane'
 import AppInviteNotificationsPane from './AppInviteNotificationsPane'
 import HostedSmsInbox from './HostedSmsInbox'
@@ -15,6 +15,7 @@ export default function AppAccountsPanel({ line, state, onLogin, onSettings }: P
   const pending = ['sdk_login_pending', 'sdk_logged_in', 'hosting_pending', 'stopping'].includes(receiver?.phase ?? '')
   const current = !state.error && receiver?.phase === 'hosted'
   const answerLabel = current ? incomingAnswerLabel(receiver) : undefined
+  const smsLabel = current ? offlineSmsLabel(receiver) : undefined
   const lastDecline = current ? rejectedInviteLabel(receiver) : undefined
   const scheduled = receiver?.reconnect_state === 'scheduled'
   const diagnostic = receiver?.startup_failure
@@ -47,6 +48,7 @@ export default function AppAccountsPanel({ line, state, onLogin, onSettings }: P
           <Button size="small" variant="contained" disabled={busy || state.error || pending || scheduled || receiver.io_cleanup_required || current} onClick={() => void state.operate(line, true)}>启动接收</Button>
           <Button size="small" variant="outlined" disabled={busy || state.error || (!scheduled && !receiver.io_cleanup_required)} onClick={() => void state.operate(line, false)}>{scheduled ? '取消重连' : '停止接收'}</Button>
         </Stack> : <Alert severity="info">此账号尚未关联接收器，请在账号登录中完成接收配置。</Alert>}
+        {smsLabel && <Typography variant="body2" color="text.secondary">{smsLabel}</Typography>}
         {answerLabel && <Typography variant="body2" color="text.secondary">接听 · {answerLabel}</Typography>}
         {lastDecline && <Alert severity="warning">{lastDecline}</Alert>}
         {state.busy === line.key && <Typography role="status">正在等待接收器响应…</Typography>}
