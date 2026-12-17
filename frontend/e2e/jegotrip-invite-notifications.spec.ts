@@ -1,4 +1,42 @@
 import { test, expect } from '@playwright/test'
+test('Trunk reviews require explicit per-line decisions and never repeat a submitted review', async ({ page }) => {
+  const writes: unknown[] = []
+  let rejected = false
+  const nonce = 'a'.repeat(32)
+  await page.route((url) => url.pathname.startsWith('/api/'), async route => {
+    const req = route.request(); const url = new URL(req.url())
+    if (url.pathname.endsWith('/calls')) return route.fulfill({ json: { status: 'ok', data: [] } })
+    expect(url.pathname.endsWith('/outbound/trunk')).toBeTruthy()
+    const first = url.pathname.includes('0123456789abcdef0123456789abcdef')
+    if (req.method() === 'GET') {
+      expect(url.searchParams.get('expected_revision')).toBe('3')
+      const data = first ? { confirmation: nonce, target: '+12025550101' }
+        : { confirmation: (rejected ? 'c' : 'b').repeat(32), target: rejected ? '+12025550103' : '+12025550102' }
+      return route.fulfill({ json: { status: 'ok', data: { ...data, remaining_ms: 28000 } } })
+    }
+    expect(first).toBe(false)
+    writes.push(req.postDataJSON())
+    rejected = true
+    return route.fulfill({ json: { status: 'ok', data: null } })
+  })
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto('/e2e/fixtures/app-invite-notifications.html?trunk')
+  await expect(page.getByText('分机请求呼叫 +12025550101')).toBeVisible()
+  await expect(page.getByText(nonce)).toHaveCount(0)
+  await page.getByRole('button', { name: '切换原账号' }).click()
+  await expect(page.getByText(/12025550101/)).toHaveCount(0)
+  await expect(page.getByText('分机请求呼叫 +12025550102')).toBeVisible()
+  expect(writes).toHaveLength(0)
+  await page.getByRole('button', { name: '拒绝外呼' }).click()
+  await expect(page.getByText('分机请求呼叫 +12025550103')).toBeVisible()
+  await page.getByRole('button', { name: '确认可能收费并拨号' }).click()
+  await expect(page.getByText(/分机外呼已创建/)).toBeVisible()
+  await expect(page.getByRole('button', { name: '确认可能收费并拨号' })).toHaveCount(0)
+  expect(writes).toEqual([
+    { expected_revision: 3, target: '+12025550102', confirmation: 'b'.repeat(32), confirm_charges: false },
+    { expected_revision: 3, target: '+12025550103', confirmation: 'c'.repeat(32), confirm_charges: true },
+  ])
+})
 test('hosted manual dial binds the review to the current line and submits once', async ({ page }) => {
   const writes: string[] = []
   const id = 'a'.repeat(32)
