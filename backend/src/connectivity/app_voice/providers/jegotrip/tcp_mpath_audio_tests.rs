@@ -135,6 +135,52 @@ async fn actual_original_tcp_tls_then_native_mpath_relay_delivers_both_rtp_direc
     let reused = UdpSocket::bind(fixture.local).await.unwrap(); assert_eq!(reused.local_addr().unwrap(), fixture.local);
 }
 #[tokio::test]
+async fn sustained_duplex_relay_counts_complete_rtp_only_across_sequence_wrap() {
+    let cert = Certificates::generate("IP:127.0.0.1");
+    let (mut fixture, listener) = fixture(&cert).await;
+    let server = cert.server(&rustls::version::TLS13);
+    let (finished, wait) = oneshot::channel();
+    let (release, stop) = oneshot::channel();
+    const FRAMES: u16 = 128;
+    const REPORT: &[u8] = &[0x80, 201, 0, 1, 0x12, 0x34, 0x56, 0x78];
+    let serving = tokio::spawn(async move { bounded(async move {
+        let mut peer = Peer::accept(listener, server).await;
+        request_is_original_mpath(peer.next_rpc().await.unwrap().unwrap().payload.expose_to_transport());
+        peer.reply(true).await;
+        let mut decoder = tcp_mpath::Receiver::default();
+        let mut seq = 0x3fc0;
+        for i in 0..=FRAMES {
+            let down = if i == 0 { REPORT.to_vec() } else { rtp(i, 0x23, 172) };
+            let (packets, next) = tcp_mpath::encode_payload(0, seq, i, 0, &down).unwrap();
+            seq = next;
+            peer.send_raw(packets[0].expose_to_transport()).await;
+            let raw = peer.next_raw().await.unwrap().unwrap();
+            let Some(MpathInput::Payload { channel: 0, payload, .. }) = decoder.on_packet(&raw, Instant::now()).unwrap()
+                else { panic!("missing uplink frame") };
+            let up = if i == 0 { REPORT.to_vec() } else { rtp(i, 0x45, 172) };
+            assert_eq!(payload.expose_to_transport(), up);
+        }
+        finished.send(()).unwrap();
+        stop.await.unwrap(); peer.eof().await;
+    }).await });
+    bounded(&mut fixture.ready).await.unwrap();
+    let mut buffer = [0; 1024];
+    for i in 0..=FRAMES {
+        let (size, source) = bounded(fixture.asterisk.recv_from(&mut buffer)).await.unwrap();
+        assert_eq!(source, fixture.local);
+        let down = if i == 0 { REPORT.to_vec() } else { rtp(i, 0x23, 172) };
+        assert_eq!(&buffer[..size], down);
+        if i == 0 { assert_eq!(fixture.handle.rtp_counts(), (0, 0)); }
+        let up = if i == 0 { REPORT.to_vec() } else { rtp(i, 0x45, 172) };
+        fixture.asterisk.send_to(&up, fixture.local).await.unwrap();
+    }
+    bounded(wait).await.unwrap();
+    assert!(bounded(fixture.handle.close()).await.io_released);
+    assert_eq!(fixture.handle.rtp_counts(), (u64::from(FRAMES), u64::from(FRAMES)));
+    release.send(()).unwrap(); bounded(serving).await.unwrap();
+}
+
+#[tokio::test]
 async fn native_balanced_mpath_halves_reassemble_before_delivering_one_original_audio_datagram() {
     let cert = Certificates::generate("IP:127.0.0.1"); let (mut fixture, listener) = fixture(&cert).await;
     let server = cert.server(&rustls::version::TLS13); let payload = rtp(99, 0xff, 1461); let expected = payload.clone();
@@ -146,7 +192,9 @@ async fn native_balanced_mpath_halves_reassemble_before_delivering_one_original_
         stopped.await.unwrap(); peer.eof().await;
     }).await });
     bounded(&mut fixture.ready).await.unwrap(); let mut bytes = [0; 4096]; let (count, _) = bounded(fixture.asterisk.recv_from(&mut bytes)).await.unwrap();
-    assert_eq!(&bytes[..count], expected); assert!(bounded(fixture.handle.close()).await.io_released); done.send(()).unwrap(); bounded(serving).await.unwrap();
+    assert_eq!(&bytes[..count], expected); assert!(bounded(fixture.handle.close()).await.io_released);
+    assert_eq!(fixture.handle.rtp_counts(), (0, 1));
+    done.send(()).unwrap(); bounded(serving).await.unwrap();
 }
 #[tokio::test]
 async fn original_ticket_revocation_retires_actual_tcp_and_udp_before_late_audio_can_escape() {
@@ -217,5 +265,6 @@ async fn another_udp_source_cannot_inject_audio_into_original_matched_tcp_call()
     // source was admitted; teardown may wait until that one nonblocking write.
     bounded(async { while fixture.metrics.diagnostics().rtp_from_asterisk_packets != 1 { tokio::task::yield_now().await; } }).await;
     assert_eq!(fixture.metrics.diagnostics().rtp_from_asterisk_bytes, expected.len() as u64);
+    assert_eq!(fixture.handle.rtp_counts(), (1, 0));
     assert!(bounded(fixture.handle.close()).await.io_released); done.send(()).unwrap(); bounded(serving).await.unwrap();
 }

@@ -1,6 +1,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { sdkInviteLabel, sdkInviteRows } from '../src/policies/sdkInviteNotifications.ts'
+void test('RTP evidence is per connected relay and requires two exact packet counts', () => {
+  const call = { history_id: 1, phase: 'connected', media_active: true, rtp_uplink_packets: 3, rtp_downlink_packets: 4 }
+  const traffic = (fields: Record<string, unknown>) => sdkInviteRows([{ ...call, ...fields }])[0]?.traffic
+  assert.match(traffic({}) ?? '', /双向（上行 3 包，下行 4 包）/)
+  assert.match(traffic({ rtp_uplink_packets: 0 }) ?? '', /仅下行/)
+  assert.match(traffic({ rtp_downlink_packets: 0 }) ?? '', /仅上行/)
+  assert.match(traffic({ rtp_downlink_packets: 0, rtp_uplink_packets: 0 }) ?? '', /暂无数据/)
+  for (const fields of [{ phase: 'ended' }, { media_active: false }, { rtp_uplink_packets: -1 }, { rtp_downlink_packets: 'secret' },
+    { rtp_uplink_packets: undefined }, { rtp_downlink_packets: Number.MAX_SAFE_INTEGER + 1 }]) assert.equal(traffic(fields), undefined)
+})
 void test('current call is visible ahead of past calls and a media flag alone never implies connected', () => {
   const rows = sdkInviteRows([
     ...Array.from({ length: 24 }, (_, i) => ({ history_id: i + 10, phase: 'ended' })),

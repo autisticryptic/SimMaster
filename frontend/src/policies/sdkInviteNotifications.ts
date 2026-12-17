@@ -8,7 +8,15 @@ export function sdkInviteLabel(value: unknown): string {
   if (value === undefined || value === null) return absent
   return unknown
 }
-export interface SdkInviteRow { historyId: number; label: string; phase: string; active: boolean }
+export interface SdkInviteRow { historyId: number; label: string; phase: string; active: boolean; traffic?: string }
+function callTraffic(entry: Record<string, unknown>): string | undefined {
+  if (!Object.hasOwn(entry, 'phase') || entry.phase !== 'connected' || !Object.hasOwn(entry, 'media_active') || entry.media_active !== true) return
+  if (!Object.hasOwn(entry, 'rtp_uplink_packets') || !Object.hasOwn(entry, 'rtp_downlink_packets')) return
+  const up = entry.rtp_uplink_packets, down = entry.rtp_downlink_packets
+  if (typeof up !== 'number' || typeof down !== 'number' || !Number.isSafeInteger(up) || !Number.isSafeInteger(down) || up < 0 || down < 0) return
+  const direction = up && down ? '双向' : up ? '仅上行' : down ? '仅下行' : '暂无数据'
+  return `本次 RTP 转发 · ${direction}（上行 ${up} 包，下行 ${down} 包）`
+}
 function callPhase(entry: Record<string, unknown>): Pick<SdkInviteRow, 'phase' | 'active'> {
   const unknownPhase = { phase: '', active: false }
   if (!Object.hasOwn(entry, 'phase')) return unknownPhase
@@ -31,7 +39,8 @@ export function sdkInviteRows(value: unknown): SdkInviteRow[] {
     const id: unknown = (entry as Record<string, unknown>).history_id
     if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0 || seen.has(id)) continue
     const state = Object.prototype.hasOwnProperty.call(entry, 'sdk_invite_notification') ? (entry as Record<string, unknown>).sdk_invite_notification : undefined
-    seen.add(id); rows.push({ historyId: id, label: sdkInviteLabel(state), ...callPhase(entry as Record<string, unknown>) })
+    const call = entry as Record<string, unknown>
+    seen.add(id); rows.push({ historyId: id, label: sdkInviteLabel(state), ...callPhase(call), traffic: callTraffic(call) })
   }
   // The server stores calls by opaque ID. Show live calls before history.
   return rows.sort((a, b) => Number(b.active) - Number(a.active) || Number(!!b.phase) - Number(!!a.phase)

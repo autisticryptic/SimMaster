@@ -17,6 +17,7 @@ use super::{
     transport_packets::{encode_call_packets, CallAssembler, CallKind, TLS_FRAGMENT_THRESHOLD},
 };
 use crate::connectivity::core::media::MediaRelayMetrics;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{fmt, future::{poll_fn, Future}, net::{IpAddr, SocketAddr}, pin::Pin, sync::Arc, task::Poll, time::{Duration, Instant}};
 use tokio::{io::{AsyncWrite, ReadBuf}, net::UdpSocket, sync::{oneshot, Mutex}, task::JoinHandle};
 use zeroize::Zeroizing;
@@ -57,9 +58,11 @@ pub(super) struct AudioRelay { bound: BoundAudioSocket, peer: SocketAddr, payloa
 impl fmt::Debug for AudioRelay { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("AudioRelay(<redacted>)") } }
 impl AudioRelay {
     fn matches(&self, plan: &MediaEndpointPlan) -> bool { self.bound.ticket.same_call(&plan.ticket()) && plan.is_mpath() && plan.live() }
-    fn accepts(&self, bytes: &[u8]) -> bool {
+    fn admitted_kind(&self, bytes: &[u8]) -> Result<AudioPacketKind, MediaError> {
         match audio_kind(bytes) {
-            Ok(AudioPacketKind::Rtp) => self.payloads.contains(&(bytes[1] & 0x7f)), Ok(AudioPacketKind::Rtcp) => true, Err(_) => false,
+            Ok(AudioPacketKind::Rtp) if self.payloads.contains(&(bytes[1] & 0x7f)) => Ok(AudioPacketKind::Rtp),
+            Ok(AudioPacketKind::Rtcp) => Ok(AudioPacketKind::Rtcp),
+            _ => Err(MediaError::Protocol),
         }
     }
 }
@@ -92,10 +95,17 @@ impl Future for AudioWaiter {
     }
 }
 impl Drop for AudioWaiter { fn drop(&mut self) { if !self.delivered { self.scope.close(); } } }
-pub(super) struct AudioHandle { scope: RpcConnectionScope, join: Mutex<Option<JoinHandle<Result<(), MediaError>>>> }
+// Allocated per relay so a previous or parallel call cannot supply evidence
+// for this call. Count complete RTP datagrams only after successful forwarding.
+#[derive(Default)]
+struct RtpCounts { uplink: AtomicU64, downlink: AtomicU64 }
+pub(super) struct AudioHandle { scope: RpcConnectionScope, counts: Arc<RtpCounts>, join: Mutex<Option<JoinHandle<Result<(), MediaError>>>> }
 pub(super) struct AudioClosed { pub io_released: bool, pub reason: Option<MediaError> }
 impl fmt::Debug for AudioHandle { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("AudioHandle(<redacted>)") } }
 impl AudioHandle {
+    pub(super) fn rtp_counts(&self) -> (u64, u64) {
+        (self.counts.uplink.load(Ordering::Relaxed), self.counts.downlink.load(Ordering::Relaxed))
+    }
     pub(super) fn scope(&self) -> RpcConnectionScope { self.scope.clone() }
     pub(super) fn retire(&self) { self.scope.close(); }
     pub(super) async fn close(&self) -> AudioClosed {
@@ -111,14 +121,16 @@ impl Drop for Retirement { fn drop(&mut self) { self.0.close(); } }
 pub(super) fn spawn(plan: MediaEndpointPlan, connector: Arc<dyn RuntimeConnector>, relay: AudioRelay)
     -> Result<(AudioHandle, AudioWaiter), MediaError> {
     if !relay.matches(&plan) { return Err(MediaError::Scope); }
+    let counts = Arc::new(RtpCounts::default());
+    let worker_counts = counts.clone();
     let scope = plan.scope(); let ticket = plan.ticket(); let original_scope = scope.clone(); let (sender, receiver) = oneshot::channel();
     let join = tokio::spawn(async move {
         let _retirement = Retirement(original_scope); let mut sender = Some(sender);
-        let result = run(plan, connector, relay, &mut sender).await;
+        let result = run(plan, connector, relay, &mut sender, &worker_counts).await;
         if let Some(sender) = sender.take() { let _ = sender.send(Err(result.as_ref().err().copied().unwrap_or(MediaError::Closed))); }
         result
     });
-    Ok((AudioHandle { scope: scope.clone(), join: Mutex::new(Some(join)) }, AudioWaiter { scope, ticket, receiver, delivered: false }))
+    Ok((AudioHandle { scope: scope.clone(), counts, join: Mutex::new(Some(join)) }, AudioWaiter { scope, ticket, receiver, delivered: false }))
 }
 async fn write_raw(plan: &MediaEndpointPlan, io: &mut BoxRuntimeIo, packet: &[u8], absolute: Option<Instant>) -> Result<(), MediaError> {
     if !plan.is_mpath() { return Err(MediaError::Configuration); }
@@ -168,7 +180,8 @@ async fn send_asterisk(plan: &MediaEndpointPlan, relay: &AudioRelay, bytes: &[u8
     if count != bytes.len() { return Err(MediaError::Io); } Ok(())
 }
 enum Step { Tcp(Result<usize, MediaError>), Asterisk(Result<(usize, SocketAddr), MediaError>), Expire, Cancelled, Tick }
-async fn run(mut plan: MediaEndpointPlan, connector: Arc<dyn RuntimeConnector>, relay: AudioRelay, sender: &mut Option<oneshot::Sender<Result<AudioReady, MediaError>>>)
+async fn run(mut plan: MediaEndpointPlan, connector: Arc<dyn RuntimeConnector>, relay: AudioRelay,
+    sender: &mut Option<oneshot::Sender<Result<AudioReady, MediaError>>>, counts: &RtpCounts)
     -> Result<(), MediaError> {
     let owner = plan.owner().clone(); let scope = plan.scope(); let ticket = plan.ticket(); let input = plan.connection()?;
     let mut tls = TlsEngine::for_arc_session(owner.clone(), scope.clone(), PacketRoute::DirectTlsCarrier, TlsParameters {
@@ -191,9 +204,15 @@ async fn run(mut plan: MediaEndpointPlan, connector: Arc<dyn RuntimeConnector>, 
             tokio::select! { biased;
                 _ = ticket.revoked() => Step::Cancelled, _ = scope.closed() => Step::Cancelled, _ = cancelled => Step::Cancelled,
                 _ = deadline(expiry) => Step::Expire,
-                value = read_original(&plan, &mut io, &mut tcp) => Step::Tcp(value),
-                value = read_asterisk(&plan, &relay, &mut rtp) => Step::Asterisk(value),
                 _ = ticks.tick() => Step::Tick,
+                step = async {
+                    // A continuously readable downlink must not starve the
+                    // local microphone. Keep cancellation/deadlines above it.
+                    tokio::select! {
+                        value = read_original(&plan, &mut io, &mut tcp) => Step::Tcp(value),
+                        value = read_asterisk(&plan, &relay, &mut rtp) => Step::Asterisk(value),
+                    }
+                } => step,
             }
         };
         match step {
@@ -202,12 +221,16 @@ async fn run(mut plan: MediaEndpointPlan, connector: Arc<dyn RuntimeConnector>, 
             Step::Asterisk(result) => {
                 let (count, peer) = result?;
                 if !connected || peer != relay.peer { continue; }
-                if count == 0 || count > tcp_mpath::MAX_MPATH_PAYLOAD || !relay.accepts(&rtp[..count]) { return Err(MediaError::Protocol); }
+                if count == 0 || count > tcp_mpath::MAX_MPATH_PAYLOAD { return Err(MediaError::Protocol); }
+                let kind = relay.admitted_kind(&rtp[..count])?;
                 let tick = began.elapsed().as_millis() as u16;
                 let (packets, next) = tcp_mpath::encode_payload(0, sequence, tick, 0, &rtp[..count]).map_err(|_| MediaError::Protocol)?;
                 for packet in packets { write_raw(&plan, &mut io, packet.expose_to_transport(), earlier(tls.next_deadline(), partial_deadline)).await?; }
                 sequence = next;
-                if let Some(metrics) = &relay.metrics { metrics.record_rtp_from_asterisk(count); }
+                if kind == AudioPacketKind::Rtp {
+                    counts.uplink.fetch_add(1, Ordering::Relaxed);
+                    if let Some(metrics) = &relay.metrics { metrics.record_rtp_from_asterisk(count); }
+                }
             }
             Step::Tcp(result) => {
                 let count = result?; if count == 0 { return Err(MediaError::Closed); }
@@ -259,9 +282,12 @@ async fn run(mut plan: MediaEndpointPlan, connector: Arc<dyn RuntimeConnector>, 
                         match mpath.on_packet(raw, Instant::now()).map_err(|_| MediaError::Protocol)? {
                             Some(MpathInput::Payload { header, channel: 0, payload }) if header.path <= 1 => {
                                 let bytes = payload.expose_to_transport();
-                                if !relay.accepts(bytes) { return Err(MediaError::Protocol); }
+                                let kind = relay.admitted_kind(bytes)?;
                                 send_asterisk(&plan, &relay, bytes, earlier(tls.next_deadline(), partial_deadline)).await?;
-                                if let Some(metrics) = &relay.metrics { metrics.record_rtp_to_asterisk(bytes.len()); }
+                                if kind == AudioPacketKind::Rtp {
+                                    counts.downlink.fetch_add(1, Ordering::Relaxed);
+                                    if let Some(metrics) = &relay.metrics { metrics.record_rtp_to_asterisk(bytes.len()); }
+                                }
                             }
                             // Unknown media channels and optional bounded native
                             // sync/metrics do not create another route or ready.

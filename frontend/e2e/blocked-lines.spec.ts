@@ -55,6 +55,59 @@ test('Jegotrip occupies the selected line only and shows actual receiver progres
   expect(mutations).toEqual([])
 })
 
+test('SMS follows new arrivals only while open and visible and rejects late results after switching', async ({ page }) => {
+  await page.clock.install()
+  let reads = 0
+  let finishLate!: () => void
+  const delayed = new Promise<void>(resolve => { finishLate = resolve })
+  const lines = ['first', 'second'].map((line_id, i) => ({ provider_id: 'app_voice', line_id, revision: i + 1,
+    phase: 'hosted', io_cleanup_required: true, incoming_message_ready: true, incoming_call_ready: false }))
+  const summaries = lines.map(({ line_id }, i) => ({ account_id: line_id, masked_number: `***${1000 + i}`,
+    masked_login_name: line_id, voice_line_id: line_id, last_authenticated_at: 1 }))
+  await page.route('**/*', async route => {
+    const request = route.request(), url = new URL(request.url())
+    if (url.hostname !== '127.0.0.1' || request.method() !== 'GET') return route.abort()
+    if (!url.pathname.startsWith('/api/')) return route.continue()
+    if (url.pathname.endsWith('/messages')) {
+      const id = ++reads
+      const line_id = url.pathname.split('/').at(-2)
+      if (id === 4) await delayed
+      return route.fulfill({ json: { status: 'ok', data: [{ id, line_id, classification: 'smgw_text', transport: 'app_voice',
+        direction: 'incoming', content: `短信 ${line_id} ${id}`, phone_number: 'fixture',
+        timestamp: '2026-12-01T01:02:03Z', timestamp_source: 'sender' }] } })
+    }
+    const data = url.pathname === '/api/jegotrip/accounts' ? summaries : url.pathname === '/api/non-3gpp/accounts' ? lines : []
+    return route.fulfill({ json: { status: 'ok', data } })
+  })
+  const visibility = (hidden: boolean) => page.evaluate(value => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value })
+    document.dispatchEvent(new Event('visibilitychange'))
+  }, hidden)
+  await page.goto('/e2e/fixtures/lines.html')
+  const panel = page.getByTestId('jegotrip-line')
+  await page.getByRole('button', { name: /无忧行.*1000/ }).click()
+  await panel.getByRole('button', { name: '查看短信' }).click()
+  await expect(panel.getByText('短信 first 1')).toBeVisible()
+  await page.clock.fastForward(10001)
+  await expect(panel.getByText('短信 first 2')).toBeVisible()
+  await visibility(true)
+  await expect(panel.getByText('短信 first 2')).toHaveCount(0)
+  await page.clock.fastForward(30000)
+  expect(reads).toBe(2)
+  await visibility(false)
+  await expect(panel.getByText('短信 first 3')).toBeVisible()
+  await page.clock.fastForward(10001)
+  await expect.poll(() => reads).toBe(4)
+  await page.getByRole('button', { name: /无忧行.*1001/ }).click()
+  await panel.getByRole('button', { name: '查看短信' }).click()
+  await expect(panel.getByText('短信 second 5')).toBeVisible()
+  finishLate()
+  await expect(panel.getByText(/短信 first/)).toHaveCount(0)
+  await panel.getByRole('button', { name: '隐藏短信' }).click()
+  await page.clock.fastForward(20000)
+  expect(reads).toBe(5)
+})
+
 test('scheduled reconnect can be cancelled after the old receiver has released all IO', async ({ page }) => {
   const writes: string[] = []
   const lineId = 'app-account-reconnect-fixture'

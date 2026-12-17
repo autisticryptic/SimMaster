@@ -100,6 +100,54 @@ async fn matched_tls_offline_pages_and_hint_ack_use_committed_position_before_th
     let state = reopen.get(&line, 100).await.unwrap(); assert_eq!(state.phase, "stopped"); assert!(!state.incoming_message_ready); assert_eq!(factory.build_count(), 1);
 }
 
+#[tokio::test]
+async fn reopened_receiver_skips_replayed_page_and_fetches_next_committed_position_once() {
+    let cert = Certificates::generate("DNS:fixture.invalid");
+    let database = TempDatabase::new();
+    let factory = Arc::new(QueuedFactory::default());
+    let (mut first, _, first_closed) = peer(&cert, &factory);
+    let (mut second, _, second_closed) = peer(&cert, &factory);
+    let manager = AccountManager::with_factory(database.database.clone(), factory.clone());
+    let line = manager.create(offline_config(&cert.root), 100).await.unwrap().account.line_id;
+    let serving = tokio::spawn(async move {
+        let one = message(b"early");
+        first.authenticate().await;
+        first.swap(Some(STATUS_REGISTER), true).await;
+        let id = next_get(&mut first, -1).await;
+        first.reply(id, &page(&[(1, &one)], 1)).await;
+        finish(&mut first).await;
+
+        second.authenticate().await;
+        second.swap(Some(STATUS_REGISTER), true).await;
+        let id = next_get(&mut second, -1).await;
+        // Only the matched reply establishes which persisted cursor applies.
+        // A duplicate page with new high-water must still fetch the tail.
+        second.reply(id, &page(&[(1, &one)], 3)).await;
+        let next = next_get(&mut second, 2).await;
+        let two = message(b"later");
+        let three = message(b"last");
+        second.reply(next, &page(&[(3, &three), (2, &two)], 3)).await;
+        finish(&mut second).await;
+    });
+    manager.start(&line, 1, 100).await.unwrap();
+    wait_messages(&manager, &line, 1).await;
+    manager.stop(&line, 1, 100).await.unwrap();
+    assert!(first_closed.load(Ordering::SeqCst));
+    drop(manager);
+    let reopened = Arc::new(Database::new(database.path.clone()).unwrap());
+    let manager = AccountManager::with_factory(reopened.clone(), factory.clone());
+    manager.start(&line, 1, 100).await.unwrap();
+    wait_messages(&manager, &line, 3).await;
+    let history = manager.messages(&line, 20).unwrap();
+    assert_eq!(history.iter().map(|r| r.message.content.as_str()).collect::<Vec<_>>(), ["last", "later", "early"]);
+    manager.stop(&line, 1, 100).await.unwrap();
+    serving.await.unwrap();
+    assert!(second_closed.load(Ordering::SeqCst));
+    assert_eq!(factory.build_count(), 2);
+    let next: i64 = reopened.with_conn(|c| c.query_row("SELECT next_position FROM app_voice_offline_cursors WHERE line_id=?1", [&line], |r| r.get(0)).map_err(|_| "fixture")).unwrap();
+    assert_eq!(next, 4);
+}
+
 #[test]
 fn offline_install_option_is_explicit_private_roundtripped_and_cannot_create_a_receiver() {
     let cert = Certificates::generate("DNS:fixture.invalid"); let mut original = config(&cert.root);
