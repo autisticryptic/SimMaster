@@ -5,12 +5,13 @@ test('original Invite status is bounded read-only metadata and not channel answe
     const request = route.request(); if (request.method() !== 'GET') writes.push(request.method())
     const path = new URL(request.url()).pathname; expect(path.endsWith('/calls')).toBe(true)
     const old = path.includes('0123456789abcdef0123456789abcdef')
-    await route.fulfill({ json: { status: 'ok', data: [{ history_id: old ? 91 : 92, phase: old ? 'ringing' : 'connected', media_active: true, sdk_invite_notification: old ? 'consumed' : undefined, peer: 'private-peer', sdp: 'private-sdp' },
+    await route.fulfill({ json: { status: 'ok', data: [{ history_id: old ? 91 : 92, phase: old ? 'ringing' : 'connected', media_active: true, rtp_uplink_packets: 17, rtp_downlink_packets: 15, sdk_invite_notification: old ? 'consumed' : undefined, peer: 'private-peer', sdp: 'private-sdp' },
       { history_id: 93, sdk_invite_notification: 'private-token' }, { history_id: '94', sdk_invite_notification: 'consumed' }] } })
   })
   await page.setViewportSize({ width: 1280, height: 1000 }); await page.goto('/e2e/fixtures/app-invite-notifications.html')
   await expect(page.getByText(/原通话记录 91.*原 SDK Invite 已消费并持久保存/)).toBeVisible()
   await expect(page.getByText('来电响铃中')).toBeVisible()
+  await expect(page.getByText(/本次 RTP 转发/)).toHaveCount(0)
   await expect(page.getByText('已接通 · 媒体已启动')).toHaveCount(0)
   await expect(page.getByText(/不代表渠道送达、来电已接听或媒体就绪/)).toBeVisible()
   for (const value of ['private-peer', 'private-sdp', 'private-token', '原通话记录 94']) await expect(page.getByText(value, { exact: false })).toHaveCount(0)
@@ -19,6 +20,7 @@ test('original Invite status is bounded read-only metadata and not channel answe
   await expect(page.getByText(/原通话记录 92.*未观察到原 SDK Invite 的已消费记录/)).toBeVisible()
   await expect(page.getByText(/原通话记录 91/)).toHaveCount(0)
   await expect(page.getByText('已接通 · 媒体已启动')).toBeVisible()
+  await expect(page.getByText(/双向（上行 17 包，下行 15 包）/)).toBeVisible()
   await expect(page.getByText('来电响铃中')).toHaveCount(0)
   await expect(page.getByText(/双向声音需在通话中确认/)).toBeVisible()
   expect(writes).toEqual([]); expect(errors).toEqual([])

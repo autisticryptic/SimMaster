@@ -27,8 +27,9 @@ export default function AppInviteNotificationsPane({ lineId, enabled }: { lineId
     <Typography variant="subtitle2">本次连接的来电</Typography>
     {rows.map((row) => <Stack key={row.historyId} spacing={0.25}>
       {row.phase && <Typography variant="body2" fontWeight={600}>{row.phase}</Typography>}
+      {row.traffic && <Typography variant="body2">{row.traffic}</Typography>}
       <Typography variant="caption" color="text.secondary">原通话记录 {row.historyId} · {row.label}</Typography>
     </Stack>)}
-    <Typography variant="caption" color="text.secondary">媒体已启动仅说明本机音频通道已打开，双向声音需在通话中确认。</Typography>
+    <Typography variant="caption" color="text.secondary">转发包数为本次通话累计值，双向声音需在通话中确认。</Typography>
   </Stack>
 }

@@ -10,16 +10,44 @@ function Messages({ lineId }: { lineId: string }) {
   const [error, setError] = useState(false)
   const [refresh, setRefresh] = useState(0)
   useEffect(() => {
-    let active = true
-    void api.getHostedSms(lineId).then(result => {
-      if (active) setRows(hostedSmsRows(result.data, lineId))
-    }).catch(() => { if (active) setError(true) })
-    return () => { active = false }
+    let request: AbortController | undefined
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const pause = () => {
+      clearTimeout(timer)
+      request?.abort()
+      request = undefined
+    }
+    const read = async () => {
+      if (document.hidden || request) return
+      const current = new AbortController()
+      request = current
+      try {
+        const result = await api.getHostedSms(lineId, current.signal)
+        if (current.signal.aborted) return
+        setRows(hostedSmsRows(result.data, lineId))
+        setError(false)
+      } catch {
+        if (!current.signal.aborted) { setRows(null); setError(true) }
+      } finally {
+        if (request === current) {
+          request = undefined
+          timer = setTimeout(() => { void read() }, 10000)
+        }
+      }
+    }
+    const visibilityChanged = () => {
+      pause()
+      if (document.hidden) { setRows(null); setError(false) }
+      else void read()
+    }
+    document.addEventListener('visibilitychange', visibilityChanged)
+    void read()
+    return () => { document.removeEventListener('visibilitychange', visibilityChanged); pause() }
   }, [lineId, refresh])
 
   return <Stack spacing={1.5} divider={<Divider />}>
     <Stack direction="row" alignItems="center" justifyContent="space-between">
-      <Typography variant="caption" color="text.secondary">本线路最近 20 条短信</Typography>
+      <Typography variant="caption" color="text.secondary">最近 20 条 · 每 10 秒刷新</Typography>
       <Button size="small" disabled={!rows && !error} onClick={() => { setError(false); setRows(null); setRefresh(v => v + 1) }}>刷新短信</Button>
     </Stack>
     {error ? <Alert severity="warning">暂时无法读取本线路的短信，请稍后刷新。</Alert>

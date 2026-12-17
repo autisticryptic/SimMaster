@@ -426,6 +426,12 @@ async function request<T>(
 ): Promise<T> {
   const { returnText, timeoutMs, skipAuthRedirect, imSendNonceTag, ...fetchOptions } = options
   const controller = timeoutMs ? new AbortController() : undefined
+  const externalSignal = fetchOptions.signal
+  const abort = () => controller?.abort(externalSignal?.reason)
+  if (controller && externalSignal) {
+    if (externalSignal.aborted) abort()
+    else externalSignal.addEventListener('abort', abort, { once: true })
+  }
   const timeoutId = controller
     ? window.setTimeout(() => controller.abort(), timeoutMs)
     : undefined
@@ -444,12 +450,13 @@ async function request<T>(
     // reset the connection can stall after the headers but before the JSON.
     return await readApiResponse<T>(response, url, { method: fetchOptions.method, returnText, skipAuthRedirect, imSendNonceTag })
   } catch (err) {
-    if (controller?.signal.aborted) {
+    if (controller?.signal.aborted && !externalSignal?.aborted) {
       throw new Error(`Request timed out after ${timeoutMs}ms`)
     }
     throw err
   } finally {
     if (timeoutId !== undefined) window.clearTimeout(timeoutId)
+    externalSignal?.removeEventListener('abort', abort)
   }
 }
 
@@ -1209,8 +1216,8 @@ class SimAdminCurrentAPI {
     return request<ApiResponse<unknown>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/calls`, { cache: 'no-store', timeoutMs: 10000 })
   }
 
-  async getHostedSms(lineId: string) {
-    return request<ApiResponse<unknown>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/messages?limit=20`, { cache: 'no-store', timeoutMs: 10000 })
+  async getHostedSms(lineId: string, signal?: AbortSignal) {
+    return request<ApiResponse<unknown>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/messages?limit=20`, { cache: 'no-store', timeoutMs: 10000, signal })
   }
 
   async getAppCallNotifications(lineId: string) {
