@@ -64,6 +64,8 @@ pub struct AccountView {
     pub incoming_answer_path: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_call_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rejected_invite: Option<super::account_calls::RejectedInvite>,
     pub incoming_message_ready: bool,
     pub outbound_authorized: bool,
     pub provider_availability: &'static str,
@@ -123,7 +125,7 @@ fn view(metadata: AccountMetadata, phase: Phase, cleanup: bool, error: Option<&'
         phase: phase_name(phase), io_cleanup_required: cleanup,
         // A hosted SDK acknowledgement is not verified SMS/call/media support.
         incoming_call_ready: false, incoming_message_ready: false, outbound_authorized: false,
-        incoming_answer_path: None, active_call_count: None,
+        incoming_answer_path: None, active_call_count: None, rejected_invite: None,
         provider_availability: "unsupported", manual_start_required: true, cleanup_on_disconnect: None, cleanup_error: None,
         reconnect_attempt: None, reconnect_state: None, reconnect_error: None, account_alive_state:None, startup_failure:None, startup_tls_detail:None, startup_connect_detail:None, im_user_read_supported:None, im_user_read_recipient_supported:None, im_read_status_supported:None, im_read_status_recipient_supported:None, im_send_supported:None, im_reconciliation_supported:None, user_entry_supported:None, user_entry_uid_local_supported:None, last_error: error }
 }
@@ -488,6 +490,7 @@ impl AccountManager {
         if observed_phase == Phase::Hosted && run.accepting.load(Ordering::SeqCst) && !run.stopping.load(Ordering::SeqCst) {
             snapshot.incoming_answer_path = Some(answer_path);
             snapshot.active_call_count = run.calls.as_ref().map(|calls| calls.active_count());
+            snapshot.rejected_invite = run.calls.as_ref().and_then(|calls| calls.rejected_invite());
         }
         Ok(snapshot)
     }

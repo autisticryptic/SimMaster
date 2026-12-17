@@ -2,7 +2,22 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { appLoginInput, canSubmitAppLogin, jegotripLoginInput, canSubmitJegotripLogin, emptyAppLoginDraft, validJegotripDeviceId, validPhoneAppUuid, deviceTrustQueryLabel, deviceSyncLabel, callForwardingQueryLabel, localReceiverTaskLabel, appLoginError, appBusinessLabel, appLoginPhase, appLoginNeedsPolling, type AppLoginDraft } from '../src/policies/appLogin.ts'
 import type { AppLoginAttempt } from '../src/api/current.ts'
-import { hostedSmsRows, incomingAnswerLabel, jegotripLines, receiverStatus } from '../src/policies/jegotripLines.ts'
+import { hostedSmsRows, incomingAnswerLabel, jegotripLines, receiverStatus, rejectedInviteLabel } from '../src/policies/jegotripLines.ts'
+
+void test('pre-ring declines show only known reasons from the current hosted run', () => {
+  const receiver = { line_id: 'line', provider_id: 'app_voice', phase: 'hosted', revision: 1, io_cleanup_required: true,
+    incoming_message_ready: true, incoming_call_ready: false, outbound_authorized: false }
+  const event = { reason: 'codec_mismatch' as const, received_at_unix_seconds: 1700000000, peer: 'private-peer', sdp: 'private-sdp' }
+  const label = rejectedInviteLabel({ ...receiver, rejected_invite: event })
+  assert.match(label ?? '', /来电未响铃.*编码不匹配/)
+  assert.doesNotMatch(label ?? '', /private/)
+  assert.equal(rejectedInviteLabel({ ...receiver, rejected_invite: event, phase: 'stopped' }), undefined)
+  assert.equal(rejectedInviteLabel({ ...receiver, rejected_invite: { ...event, received_at_unix_seconds: -1 } }), undefined)
+  const unknown = { ...event }
+  Object.assign(unknown, { reason: 'private-error' })
+  assert.equal(rejectedInviteLabel({ ...receiver, rejected_invite: unknown }), undefined)
+  assert.equal(rejectedInviteLabel(receiver), undefined)
+})
 
 void test('hosted answering path separates local availability, call activity and outbound permission', () => {
   const receiver = { line_id: 'line', provider_id: 'app_voice', phase: 'hosted', revision: 1, io_cleanup_required: true,
