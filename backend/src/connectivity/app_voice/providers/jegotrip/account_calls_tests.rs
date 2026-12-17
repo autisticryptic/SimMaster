@@ -64,6 +64,12 @@ async fn positive(operator_commands:bool){
     if operator_commands{link.send_command(OperatorCommand::AcceptCall{call_id:call.id.clone(),body:answer}).unwrap();phase(&manager,&line,&call.id,"connected").await;}
     else{let accepted=bounded(manager.answer_call(&line,revision,&call.id,answer,100)).await.unwrap();assert_eq!(accepted.phase,"connected");}
     assert_eq!(bounded(seen_answer).await.unwrap(),offered);let view=phase(&manager,&line,&call.id,"connected").await;assert!(view.media_active);
+    if operator_commands {
+        // A late duplicate final answer must not tear down the working relay.
+        let service = manager.original_call_service(&line).unwrap();
+        service.reject_invalid_operator_answer(&call.id, "jegotrip_media_configuration_invalid");
+        assert!(service.get(&call.id).unwrap().media_active);
+    }
     let public=serde_json::to_string(&view).unwrap();for private in ["fixture-original-content","#fixture-call","fixture-domain","phone_login_token","root_der_base64"]{assert!(!public.contains(private));}
     let mut bytes=[0;4096];let(count,source)=bounded(asterisk.recv_from(&mut bytes)).await.unwrap();assert_eq!(source,offered);assert_eq!(&bytes[..count],down);
     asterisk.send_to(&up,offered).await.unwrap();bounded(observed).await.unwrap();assert!(temp.database.get_call_by_id(call.history_id).unwrap().unwrap().answered);
