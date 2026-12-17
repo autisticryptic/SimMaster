@@ -19,6 +19,9 @@ void test('short calls keep final packet totals and display only known terminal 
   assert.match(failed.failure ?? '', /第二次媒体握手/)
   const [interrupted] = sdkInviteRows([{ ...ended, rtp_uplink_packets: 5, last_error: 'jegotrip_media_interrupted' }])
   assert.equal(interrupted.failure, '通话中音频连接意外断开。')
+  const missed = { history_id: 21, phase: 'ended', media_active: false, last_error: 'app_account_call_unanswered' }
+  assert.match(sdkInviteRows([missed])[0]?.failure ?? '', /无人接听/)
+  assert.equal(sdkInviteRows([{ ...missed, phase: 'accepting' }])[0]?.failure, undefined)
   assert.match(interrupted.traffic ?? '', /最终 RTP 转发 · 双向/)
   assert.equal(row.failure, undefined)
   for (const entry of [{ ...ended, last_error: 'private-address' }, { ...ended, phase: 'ringing', last_error: 'jegotrip_media_direct_rejected' },

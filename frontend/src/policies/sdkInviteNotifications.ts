@@ -25,6 +25,7 @@ function callFailure(entry: Record<string, unknown>): string | undefined {
     case 'jegotrip_media_interrupted': return '通话中音频连接意外断开。'
     case 'app_account_call_rejected': return '服务端拒绝了通话请求。'
     case 'app_account_call_timeout': return '通话请求超时。'
+    case 'app_account_call_unanswered': return '响铃超过 120 秒无人接听，已结束本地来电。'
     case 'app_account_call_release_failed': return '服务端未确认通话已释放。'
     default: return
   }
