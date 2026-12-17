@@ -1,6 +1,19 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { sdkInviteLabel, sdkInviteRows } from '../src/policies/sdkInviteNotifications.ts'
+void test('short calls keep final packet totals and display only known terminal errors', () => {
+  const ended = { history_id: 20, phase: 'ended', media_active: false, rtp_uplink_packets: 0, rtp_downlink_packets: 12 }
+  const [row] = sdkInviteRows([ended])
+  assert.match(row.traffic ?? '', /最终 RTP 转发 · 仅下行/)
+  assert.equal(row.active, false)
+  const [failed] = sdkInviteRows([{ ...ended, rtp_downlink_packets: 0, last_error: 'jegotrip_media_direct_rejected' }])
+  assert.equal(failed.traffic, undefined)
+  assert.match(failed.failure ?? '', /第二次媒体握手/)
+  for (const entry of [{ ...ended, last_error: 'private-address' }, { ...ended, phase: 'ringing', last_error: 'jegotrip_media_direct_rejected' },
+    Object.assign(Object.create({ last_error: 'jegotrip_media_direct_rejected' }), ended) as unknown]) {
+    assert.equal(sdkInviteRows([entry])[0]?.failure, undefined)
+  }
+})
 void test('RTP evidence is per connected relay and requires two exact packet counts', () => {
   const call = { history_id: 1, phase: 'connected', media_active: true, rtp_uplink_packets: 3, rtp_downlink_packets: 4 }
   const traffic = (fields: Record<string, unknown>) => sdkInviteRows([{ ...call, ...fields }])[0]?.traffic

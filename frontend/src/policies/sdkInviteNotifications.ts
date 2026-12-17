@@ -1,5 +1,5 @@
-// Local original-Invite consumption metadata only. Never a channel/answer/
-// media/hosting/device-trust grant and never a raw native ID/token/peer display.
+// Line-scoped call observations. Never render raw native IDs, tokens, remote
+// addresses, SDP, or error strings returned by the server.
 const consumed = '原 SDK Invite 已消费并持久保存；不代表渠道送达、来电已接听或媒体就绪'
 const absent = '未观察到原 SDK Invite 的已消费记录；不推断设备授信或接收成功'
 const unknown = '邀请消费状态未知；不反射服务原值，也不自动重发或重新登录'
@@ -8,14 +8,36 @@ export function sdkInviteLabel(value: unknown): string {
   if (value === undefined || value === null) return absent
   return unknown
 }
-export interface SdkInviteRow { historyId: number; label: string; phase: string; active: boolean; traffic?: string }
+export interface SdkInviteRow { historyId: number; label: string; phase: string; active: boolean; traffic?: string; failure?: string }
+function callFailure(entry: Record<string, unknown>): string | undefined {
+  if (!Object.hasOwn(entry, 'last_error') || !Object.hasOwn(entry, 'phase')) return
+  if (entry.phase !== 'ended' && entry.phase !== 'failed') return
+  switch (entry.last_error) {
+    case 'jegotrip_media_virtual_route': return '来电需要虚拟媒体路由，请核对 ContentDirect 配置。'
+    case 'jegotrip_media_direct_rejected': return 'ContentDirect 拒绝了第二次媒体握手。'
+    case 'jegotrip_media_endpoint_rejected': return '媒体端点拒绝了连接。'
+    case 'jegotrip_media_property_missing': return '服务端未返回完整的媒体路由信息。'
+    case 'jegotrip_media_reference_unsupported': return '媒体地址格式或目标与线路配置不匹配。'
+    case 'jegotrip_media_configuration_invalid': return '音频协商失败，请核对媒体和接听端配置。'
+    case 'jegotrip_media_protocol_invalid': return '媒体协议校验失败。'
+    case 'jegotrip_media_deadline_expired': return '媒体连接超时。'
+    case 'jegotrip_media_io_failed': return '媒体传输中断。'
+    case 'app_account_call_rejected': return '服务端拒绝了通话请求。'
+    case 'app_account_call_timeout': return '通话请求超时。'
+    case 'app_account_call_release_failed': return '服务端未确认通话已释放。'
+    default: return
+  }
+}
 function callTraffic(entry: Record<string, unknown>): string | undefined {
-  if (!Object.hasOwn(entry, 'phase') || entry.phase !== 'connected' || !Object.hasOwn(entry, 'media_active') || entry.media_active !== true) return
+  if (!Object.hasOwn(entry, 'phase') || !Object.hasOwn(entry, 'media_active')) return
+  const ended = entry.phase === 'ended' && entry.media_active === false
+  if (!ended && (entry.phase !== 'connected' || entry.media_active !== true)) return
   if (!Object.hasOwn(entry, 'rtp_uplink_packets') || !Object.hasOwn(entry, 'rtp_downlink_packets')) return
   const up = entry.rtp_uplink_packets, down = entry.rtp_downlink_packets
   if (typeof up !== 'number' || typeof down !== 'number' || !Number.isSafeInteger(up) || !Number.isSafeInteger(down) || up < 0 || down < 0) return
+  if (ended && !up && !down) return
   const direction = up && down ? '双向' : up ? '仅上行' : down ? '仅下行' : '暂无数据'
-  return `本次 RTP 转发 · ${direction}（上行 ${up} 包，下行 ${down} 包）`
+  return `${ended ? '最终' : '本次'} RTP 转发 · ${direction}（上行 ${up} 包，下行 ${down} 包）`
 }
 function callPhase(entry: Record<string, unknown>): Pick<SdkInviteRow, 'phase' | 'active'> {
   const unknownPhase = { phase: '', active: false }
@@ -40,7 +62,7 @@ export function sdkInviteRows(value: unknown): SdkInviteRow[] {
     if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0 || seen.has(id)) continue
     const state = Object.prototype.hasOwnProperty.call(entry, 'sdk_invite_notification') ? (entry as Record<string, unknown>).sdk_invite_notification : undefined
     const call = entry as Record<string, unknown>
-    seen.add(id); rows.push({ historyId: id, label: sdkInviteLabel(state), ...callPhase(call), traffic: callTraffic(call) })
+    seen.add(id); rows.push({ historyId: id, label: sdkInviteLabel(state), ...callPhase(call), traffic: callTraffic(call), failure: callFailure(call) })
   }
   // The server stores calls by opaque ID. Show live calls before history.
   return rows.sort((a, b) => Number(b.active) - Number(a.active) || Number(!!b.phase) - Number(!!a.phase)
