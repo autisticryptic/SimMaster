@@ -80,6 +80,9 @@ impl NetstreamPath{
     pub(super) fn logical_port(&self) -> Option<u16> {
         self.session.lease().address_for(&self.owner, &self.scope).map(|address| address.port)
     }
+    pub(super) fn enable_media_probes(&mut self) -> Result<(), NetstreamError> {
+        Ok(self.session.enable_media_probes(&self.owner, &self.scope)?)
+    }
     pub(super) fn enable_media(&mut self) -> Result<(), NetstreamError> {
         if !self.ready_for(&self.owner, &self.scope) || self.media.is_some() { return Err(NetstreamError::Scope); }
         self.media = Some(Vec::new());

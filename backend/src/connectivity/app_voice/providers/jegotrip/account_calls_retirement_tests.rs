@@ -103,7 +103,10 @@ async fn one_original_watcher_survives_ringing_to_connected_and_joins_failed_med
     let asterisk = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
     assert!(bounded(manager.answer_call(&account.line_id, account.revision, &view.id, sdp(asterisk.local_addr().unwrap()), 100)).await.unwrap().media_active);
     assert_eq!(call.watch.lock().await.as_ref().unwrap().id(), watch_id, "media may not replace/detach the original watcher");
-    fail.send(()).unwrap(); bounded(media_task).await.unwrap(); phase(&manager, &account.line_id, &view.id, "ended").await;
+    fail.send(()).unwrap(); bounded(media_task).await.unwrap();
+    let ended = phase(&manager, &account.line_id, &view.id, "ended").await;
+    assert_eq!(ended.last_error, Some("jegotrip_media_interrupted"));
+    assert!(!ended.media_active);
     assert!(call.ticket.connection_scope().is_open()); assert!(manager.get(&account.line_id, 100).await.unwrap().incoming_call_ready);
     let row = temp.database.get_call_by_id(view.history_id).unwrap().unwrap(); assert!(row.answered && row.end_time.is_some());
     let mut ends = 0; while let Ok(event) = events.try_recv() { if matches!(event, OperatorEvent::Ended { call_id } if call_id == view.id) { ends += 1; } } assert_eq!(ends, 1);

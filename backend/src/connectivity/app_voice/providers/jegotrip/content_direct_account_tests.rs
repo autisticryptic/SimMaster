@@ -7,7 +7,21 @@ const ENDPOINT: &[u8] = b"#fixture-ep:sarc -h 42 -p 98;";
 const DIRECT: &[u8] = b"#fixture-direct:sarc -h 43 -p 99;";
 
 #[derive(Clone, Copy, PartialEq)]
-enum Outcome { Duplex, Rejected, Cancelled }
+enum Outcome { Duplex, Interrupted, Rejected, Cancelled }
+
+async fn expect_idle_probe(peer: &mut CommonPeer) {
+    // Skip the immediate ACK for the handshake reply. No RPC or audio is
+    // allowed to substitute for an idle media Channel pulse.
+    let mut previous = peer.peer.client_high;
+    loop {
+        let frame = peer.peer.read_channel().await.unwrap();
+        assert_eq!(frame.kind, n::native_channel::PacketKind::Probe);
+        assert_eq!(frame.wire, previous.wrapping_add(1));
+        previous = frame.wire;
+        if frame.body.is_empty() { break; }
+        assert_eq!(frame.body, [0x89, 0x87, 0x22, 0x83]);
+    }
+}
 
 #[test]
 fn direct_media_is_private_opt_in_and_requires_the_native_router_profile() {
@@ -27,6 +41,7 @@ fn direct_media_is_private_opt_in_and_requires_the_native_router_profile() {
 }
 
 async fn scenario_direct(outcome: Outcome) {
+    let connected = matches!(outcome, Outcome::Duplex | Outcome::Interrupted);
     let cert = Certificates::generate("IP:127.0.0.1");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap().into_std().unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -107,10 +122,11 @@ async fn scenario_direct(outcome: Outcome) {
         pending.send(()).unwrap();
         if outcome != Outcome::Cancelled {
             response.await.unwrap();
-            media.send(&[reply(req.call_id, &[0, u8::from(outcome == Outcome::Duplex), 0,0,0,0])]).await;
+            media.send(&[reply(req.call_id, &[0, u8::from(connected), 0,0,0,0])]).await;
         }
-        if outcome == Outcome::Duplex {
+        if connected {
             sending.await.unwrap();
+            tokio::join!(expect_idle_probe(&mut ep), expect_idle_probe(&mut media));
             for (seq, from) in [(11,100), (12,99)] {
                 let (packets, _) = tcp_mpath::encode_payload(2, seq, 1200, 0, &audio(seq)).unwrap();
                 let wire = media.peer.datagram(packets[0].expose_to_transport(), from);
@@ -122,6 +138,11 @@ async fn scenario_direct(outcome: Outcome) {
                 else { panic!("expected direct RTP") };
             assert_eq!(header.path, 2); assert_eq!(payload.expose_to_transport(), audio(22));
             seen.send(()).unwrap();
+            if outcome == Outcome::Interrupted {
+                // A Common Release on the media path is not a native call
+                // release. The SDK must still release this call exactly once.
+                media.send(&[vec![4]]).await;
+            }
         }
         tokio::join!(ep.no_more_common(), media.no_more_common());
     });
@@ -148,13 +169,20 @@ async fn scenario_direct(outcome: Outcome) {
     } else {
         respond.send(()).unwrap();
         let result = answering.await.unwrap();
-        if outcome == Outcome::Duplex {
+        if connected {
             assert!(result.unwrap().media_active);
             send_audio.send(()).unwrap();
             let mut buffer = [0;2048]; let (size, from) = operator.recv_from(&mut buffer).await.unwrap();
             assert_eq!(from, offered); assert_eq!(&buffer[..size], audio(12));
             operator.send_to(&audio(22), offered).await.unwrap(); uplink.await.unwrap();
-            let done = manager.hangup_call(&line, 1, &call.id, 100).await.unwrap();
+            let done = if outcome == Outcome::Interrupted {
+                loop {
+                    let view = manager.call(&line, &call.id).await.unwrap();
+                    if view.phase == "ended" { break view; }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } else { manager.hangup_call(&line, 1, &call.id, 100).await.unwrap() };
+            assert_eq!(done.last_error, (outcome == Outcome::Interrupted).then_some("jegotrip_media_interrupted"));
             assert_eq!((done.rtp_uplink_packets, done.rtp_downlink_packets), (1,1));
         } else { assert_eq!(result.err(), Some("jegotrip_media_direct_rejected")); }
     }
@@ -168,6 +196,10 @@ async fn scenario_direct(outcome: Outcome) {
 #[tokio::test]
 async fn routed_inbound_call_waits_for_both_replies_and_forwards_only_bound_duplex_audio() {
     tokio::time::timeout(Duration::from_secs(15), Box::pin(scenario_direct(Outcome::Duplex))).await.unwrap();
+}
+#[tokio::test]
+async fn interrupted_media_after_silence_retains_traffic_and_releases_only_the_call() {
+    tokio::time::timeout(Duration::from_secs(15), Box::pin(scenario_direct(Outcome::Interrupted))).await.unwrap();
 }
 #[tokio::test]
 async fn rejected_direct_reply_cleanup_keeps_the_sdk_receiver_alive() {

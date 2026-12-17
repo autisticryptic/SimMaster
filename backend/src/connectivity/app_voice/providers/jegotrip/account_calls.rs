@@ -4,7 +4,7 @@
 use super::{
     account_call_history::{self as history, HistoryTicket}, account_runs::{self, RunToken}, account_store,
     call_control::CallControlTicket, call_delivery::IncomingCallDelivery, call_settings::CallSettings,
-    media_endpoint::MediaEndpointPlan, native_audio_sdp::PlainAudioOffer, rpc_calls::{CallNoticeKind, CallOperation},
+    media_endpoint::{MediaEndpointPlan, MediaError}, native_audio_sdp::PlainAudioOffer, rpc_calls::{CallNoticeKind, CallOperation},
     runtime_backend::NativeHostingBackend, session::AttemptOwner, rpc_pending::RpcConnectionScope,
     tcp_mpath_audio::{self as audio, AudioHandle, BoundAudioSocket}, rpc_stream::RpcProperty, transport_actor::RuntimeError,
 };
@@ -137,7 +137,7 @@ impl CallService {
             }
             if let Some(service) = weak.upgrade() {
                 let _guard = original.operation.lock().await;
-                if let Err(code) = service.finish(&original, true).await { lock(&original.state).error = Some(code); }
+                if let Err(code) = service.finish(&original, true).await { lock(&original.state).error.get_or_insert(code); }
             }
         }));
     }
@@ -327,20 +327,34 @@ impl CallService {
     async fn finish(&self,call:&Call,release:bool)->Result<(),&'static str>{
         let already_ended={lock(&call.state).phase==Phase::Ended};
         if already_ended{self.join_call_notifications(call).await?;return Ok(());}
-        let(media,answered,duration)={let mut state=lock(&call.state);if state.phase==Phase::Ended{return Ok(());}
+        let(media,answered,duration,interrupted)={let mut state=lock(&call.state);if state.phase==Phase::Ended{return Ok(());}
             let answered=state.connected.is_some();let duration=state.connected.map(|at|at.elapsed().as_secs().min(i64::MAX as u64)as i64).unwrap_or(0);
-            state.phase=Phase::Ending;state.socket.take();(state.media.clone(),answered,duration)};
+            // Capture the order before revoking anything. Both normal hangup
+            // and a failed relay eventually close the exact same media scope.
+            let interrupted = state.phase == Phase::Connected && state.media.as_ref().is_some_and(|m| !m.scope().is_open())
+                && call.ticket.is_live() && !call.ticket.remote_released() && !call.cancelled.load(Ordering::SeqCst);
+            state.phase=Phase::Ending;state.socket.take();(state.media.clone(),answered,duration,interrupted)};
         call.ticket.revoke(); lock(&self.invites).wake();
         self.join_call_notifications(call).await?;
         self.join_native_keepalive(call).await?;
-        if let Some(media)=media{let closed=media.close().await;if !closed.io_released{return Err("app_account_call_cleanup_unconfirmed");}}
+        if let Some(media) = media {
+            let closed = media.close().await;
+            if !closed.io_released { return Err("app_account_call_cleanup_unconfirmed"); }
+            if interrupted {
+                let code = match closed.reason {
+                    None | Some(MediaError::Closed | MediaError::Scope) => "jegotrip_media_interrupted",
+                    Some(error) => error.code(),
+                };
+                lock(&call.state).error.get_or_insert(code);
+            }
+        }
         let scope=call.ticket.connection_scope();let mut failed=None;
         let attempt_release={let mut state=lock(&call.state);let attempt=release&&scope.is_open()&&!call.ticket.remote_released()&&!state.release_attempted;
             if attempt{state.release_attempted=true;}attempt};
         if attempt_release{match self.backend.call(call.ticket.owner(),&scope,&call.ticket,CallOperation::Release,&[]).await{
             Ok(result)if result.accepted()=>{},Ok(_)=>failed=Some("app_account_call_rejected"),Err(_)=>failed=Some("app_account_call_release_failed"),}}
         history::ended(&self.database,&call.history,duration,answered)?;
-        {let mut state=lock(&call.state);state.phase=Phase::Ended;if failed.is_some(){state.error=failed;}}
+        {let mut state=lock(&call.state);state.phase=Phase::Ended;if state.error.is_none(){state.error=failed;}}
         self.operator.send_event(OperatorEvent::Ended{call_id:call.id.clone()});failed.map_or(Ok(()),Err)
     }
     pub(super) async fn close(self:&Arc<Self>)->Result<(),&'static str>{

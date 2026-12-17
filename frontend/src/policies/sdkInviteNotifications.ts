@@ -22,6 +22,7 @@ function callFailure(entry: Record<string, unknown>): string | undefined {
     case 'jegotrip_media_protocol_invalid': return '媒体协议校验失败。'
     case 'jegotrip_media_deadline_expired': return '媒体连接超时。'
     case 'jegotrip_media_io_failed': return '媒体传输中断。'
+    case 'jegotrip_media_interrupted': return '通话中音频连接意外断开。'
     case 'app_account_call_rejected': return '服务端拒绝了通话请求。'
     case 'app_account_call_timeout': return '通话请求超时。'
     case 'app_account_call_release_failed': return '服务端未确认通话已释放。'
