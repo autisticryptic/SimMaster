@@ -37,7 +37,7 @@ fn fixture(root: &str) -> AccountConfig {
         _relations:None,_management:None,_creation:None,_owner:None,_mixed:None,_alias:None,
         _preempt:None,_events:None,_sync:None,_roster:None,_buddy:None,
         connect_timeout_ms: 1000, handshake_timeout_ms: 3000, partial_timeout_ms: 300,
-        io_timeout_ms: 2000, rpc_timeout_ms: 2000,
+        io_timeout_ms: 2000, rpc_timeout_ms: 2000, idle_poll_timeout_ms: None,
     } }
 }
 fn id(number: u64) -> String { format!("app-account-{number:032x}") }

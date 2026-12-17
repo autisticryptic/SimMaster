@@ -95,6 +95,10 @@ impl OfflineBackend {
     }
     pub fn phase(&self) -> ArcPhase { self.protocol.phase() }
     pub(super) fn is_pending(&self, id: i32) -> bool { self.protocol.is_pending(id) }
+    pub(super) fn native_idle_window(&self) -> bool {
+        self.phase() == ArcPhase::Authenticated && self.protocol.native_setup().is_some()
+            && self.scheduler.as_ref().is_some_and(|scheduler| scheduler.idle_window().is_some())
+    }
     pub(super) fn pending_idle_poll(&self) -> Option<i32> {
         let window = self.scheduler.as_ref()?.idle_window()?;
         self.swaps.iter().find_map(|(&id, words)| {

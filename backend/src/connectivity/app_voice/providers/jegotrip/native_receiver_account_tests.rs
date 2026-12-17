@@ -69,6 +69,84 @@ async fn early_native_sms_waits_for_original_hosting_ack_without_new_deadline_or
 #[tokio::test]
 async fn rejected_hosting_drops_early_native_sms_without_ack_or_history() { early_message_before_hosting(false).await; }
 
+#[test]
+fn idle_poll_timeout_is_bounded_private_and_only_available_on_native_receivers() {
+    let cert = Certificates::generate("IP:127.0.0.1");
+    let mut cfg = account_config(&cert.root, 12345, false);
+    let legacy = cfg.encode_private().unwrap();
+    assert!(!std::str::from_utf8(&legacy).unwrap().contains("idle_poll_timeout_ms"));
+    assert_eq!(AccountConfig::decode_private(&legacy).unwrap().profile.idle_poll_timeout_ms, None);
+    for invalid in [0, 999, cfg.profile.rpc_timeout_ms - 1, 60_001, u64::MAX] {
+        cfg.profile.idle_poll_timeout_ms = Some(invalid);
+        assert!(cfg.validate(100).is_err());
+    }
+    cfg.profile.idle_poll_timeout_ms = Some(60_000);
+    let copy = AccountConfig::decode_private(&cfg.encode_private().unwrap()).unwrap();
+    assert_eq!(copy.profile.idle_poll_timeout_ms, Some(60_000));
+    assert_eq!(copy.runtime_profile().unwrap().idle_poll_timeout, Some(Duration::from_secs(60)));
+    cfg.profile.native_receivers = None;
+    cfg.profile.client_ex = false;
+    assert!(cfg.runtime_profile().is_err());
+    cfg.profile.idle_poll_timeout_ms = None;
+    assert!(cfg.runtime_profile().is_ok());
+}
+
+#[tokio::test]
+async fn hosted_idle_poll_waits_past_rpc_budget_and_receives_sms_without_a_second_login() {
+    tokio::time::timeout(Duration::from_secs(16), Box::pin(async {
+        let cert = Certificates::generate("IP:127.0.0.1");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = account_config(&cert.root, listener.local_addr().unwrap().port(), false);
+        cfg.profile.rpc_timeout_ms = 2000;
+        cfg.profile.idle_poll_timeout_ms = Some(9000);
+        let server = cert.server_config(&TLS13);
+        let temp = TempDatabase::new();
+        let manager = AccountManager::new(temp.database.clone());
+        let line = manager.create(cfg, 100).await.unwrap().account.line_id;
+        let (received, acked) = tokio::sync::oneshot::channel();
+        let serving = tokio::spawn(async move {
+            let mut peer = CommonPeer::open(listener, server).await;
+            let packet = peer.next().await.unwrap();
+            let login = decode_request(&packet[1..]).unwrap();
+            peer.send(&[reply(login.call_id, &login_result())]).await;
+            assert_eq!(hosting_call(&mut peer).await.1, b"4");
+            // Drain any pre-registration poll. The next fresh empty poll
+            // carries the server's acknowledged incarnation and no work.
+            let (poll, words) = loop {
+                let packet = peer.next().await.unwrap();
+                let request = decode_request(&packet[1..]).unwrap();
+                assert_eq!(request.method, n::rpc_batch::SWAP_CALLS_METHOD.as_bytes());
+                let mut reader = Reader::versioned(request.arguments).unwrap();
+                reader.bytes().unwrap(); reader.bytes().unwrap();
+                let batch = n::rpc_batch::read_payload(&mut reader).unwrap();
+                if batch.requests.is_empty() && batch.results.is_empty() && batch.fields[3] == 9 {
+                    break (request.call_id, batch.fields);
+                }
+                peer.send(&[reply(request.call_id, &super::super::super::tests::swap_result(None, true, batch.fields))]).await;
+            };
+            // The peer acknowledges the channel, but the poll stays open
+            // during a direct SMS and its committed consumer receipt.
+            tokio::time::sleep(Duration::from_millis(2450)).await;
+            peer.send(&[direct(91, n::rpc_incoming::ONLINE_MESSAGE_METHOD.as_bytes(), &sms_args(), b"MessageReceiver", None)]).await;
+            let packet = peer.next().await.unwrap();
+            assert_eq!(packet[0], 1, "a timer tick must not duplicate the poll");
+            let result = decode_reply(&packet[1..]).unwrap();
+            assert_eq!(result.call_id, 91);
+            assert_eq!(result.result_stream, [0, 1, 0, 0, 0, 0]);
+            peer.send(&[reply(poll, &super::super::super::tests::swap_result(None, true, words))]).await;
+            received.send(()).unwrap();
+            finish_account(&mut peer).await;
+        });
+        manager.start(&line, 1, 100).await.unwrap();
+        acked.await.unwrap();
+        let view = manager.get(&line, 100).await.unwrap();
+        assert!(view.incoming_message_ready);
+        assert_eq!(manager.messages(&line, 10).unwrap().len(), 1);
+        assert!(!manager.stop(&line, 1, 100).await.unwrap().io_cleanup_required);
+        serving.await.unwrap();
+    })).await.unwrap();
+}
+
 #[tokio::test]
 async fn native_account_direct_and_batch_sms_commit_before_their_own_ack_without_fabricated_domain() {
     let cert = Certificates::generate("IP:127.0.0.1"); let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap(); let port = listener.local_addr().unwrap().port();

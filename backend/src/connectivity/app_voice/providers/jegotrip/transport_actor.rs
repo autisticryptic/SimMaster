@@ -161,7 +161,7 @@ impl Gateway {
 }
 
 enum Operation {
-    PeriodicPoll(Vec<Property>),
+    PeriodicPoll(Vec<Property>, Option<Duration>),
     Login(Login, Vec<Property>), Bootstrap(Zeroizing<Vec<u8>>, Vec<Property>), Configure(u32, Option<Binding>), ArmClientEx(Binding), ConfigureClientEx, ConfigureCalls(CallBinding), Logout(Vec<Property>),
     Swap(Vec<Property>, Option<Gateway>), CompleteBatch(ServerRequestTicket, bool), CompleteDirect(DirectReplyTicket, bool), CompleteCall(CallReplyTicket,bool,Vec<Property>),
     CompleteInvite(super::native_invite_notifications::InviteReplyTicket, bool),
@@ -186,7 +186,7 @@ impl Operation {
                 &login.domain_id, &login.application_id, &login.cc].iter().map(|v| v.len()).sum::<usize>()
                 + login.properties.iter().chain(routing).map(|p| p.key.len() + p.value.len()).sum::<usize>(),
             Self::Bootstrap(key, routing) => key.len() + routing.iter().map(|p| p.key.len() + p.value.len()).sum::<usize>(),
-            Self::PeriodicPoll(routing) | Self::Logout(routing) | Self::GetOffline(_, routing) => routing.iter().map(|p| p.key.len() + p.value.len()).sum(),
+            Self::PeriodicPoll(routing, _) | Self::Logout(routing) | Self::GetOffline(_, routing) => routing.iter().map(|p| p.key.len() + p.value.len()).sum(),
             Self::Configure(_, incoming) => incoming.as_ref().map_or(0, |b| b.object.len() + b.domain.len() + b.receiver.len()),
             Self::Swap(routing, gateway) => routing.iter().map(|p| p.key.len() + p.value.len()).sum::<usize>()
                 + gateway.as_ref().map_or(0, |g| g.uri.len() + g.prefix.len() + g.channel.len() + g.int_code.len() + g.number.len() + g.password.len()
@@ -337,9 +337,9 @@ impl RuntimeCommands {
         self.submit(owner, scope, Operation::Swap(Property::capture(routing)?, None)).await
     }
     pub(super) async fn periodic_poll(&self, owner: &AttemptOwner, scope: &RpcConnectionScope,
-        routing: &[RpcProperty<'_>]) -> Result<RuntimeReceipt, RuntimeError> {
+        routing: &[RpcProperty<'_>], idle_timeout: Option<Duration>) -> Result<RuntimeReceipt, RuntimeError> {
         if !self.accepts(owner, scope) { return Err(RuntimeError::Scope); }
-        self.submit(owner, scope, Operation::PeriodicPoll(Property::capture(routing)?)).await
+        self.submit(owner, scope, Operation::PeriodicPoll(Property::capture(routing)?, idle_timeout)).await
     }
     pub async fn hosting(&self, owner: &AttemptOwner, scope: &RpcConnectionScope, uri: &str, status: i32, registration: GatewayRegistration<'_>,
         metadata: &[RpcProperty<'_>], routing: &[RpcProperty<'_>]) -> Result<RuntimeReceipt, RuntimeError> {
@@ -796,7 +796,7 @@ impl<I> Actor<I> where I: AsyncRead + AsyncWrite + Unpin + Send + 'static {
         if self.unhosting_pending.is_some() && matches!(&command.operation,Operation::CompleteImStatus(data) if data.1.is_some()){
             let _=command.completion.send(Err(RuntimeError::Closed));return Ok(());
         }
-        if self.logout_pending.is_some() || self.unhosting_pending.is_some() && !matches!(&command.operation, Operation::PeriodicPoll(_) | Operation::Swap(_, None) | Operation::CompleteBatch(_, _) | Operation::CompleteDirect(_, _) | Operation::CompleteCall(_,_,_) | Operation::CompleteOfflineHint(_, _) | Operation::CompleteInvite(_, _) | Operation::CompleteIm(_) | Operation::CompleteImStatus(_)) {
+        if self.logout_pending.is_some() || self.unhosting_pending.is_some() && !matches!(&command.operation, Operation::PeriodicPoll(..) | Operation::Swap(_, None) | Operation::CompleteBatch(_, _) | Operation::CompleteDirect(_, _) | Operation::CompleteCall(_,_,_) | Operation::CompleteOfflineHint(_, _) | Operation::CompleteInvite(_, _) | Operation::CompleteIm(_) | Operation::CompleteImStatus(_)) {
             let _ = command.completion.send(Err(RuntimeError::Closed)); return Ok(());
         }
         if !matches!(&command.operation, Operation::ArmClientEx(_) | Operation::ArmNativeReceivers(_)) && self.common.is_none() && self.tls.as_ref().is_none_or(|tls|tls.phase()!=TlsPhase::Verified) {
@@ -816,7 +816,7 @@ impl<I> Actor<I> where I: AsyncRead + AsyncWrite + Unpin + Send + 'static {
             if !proof.authorizes(&data.0,now){let _=command.completion.send(Err(RuntimeError::Scope));return Ok(());}
             im_gates.push(proof.gate());let end=data.0.deadline();invite_deadline=Some(invite_deadline.map_or(end,|original|original.min(end)));
         }}
-        if matches!(&command.operation, Operation::PeriodicPoll(_) | Operation::Swap(_, _) | Operation::ClientUserEntry(_)) {
+        if matches!(&command.operation, Operation::PeriodicPoll(..) | Operation::Swap(_, _) | Operation::ClientUserEntry(_)) {
             let (gates,deadline)=self.backend.im_write_guard();im_gates.extend(gates);
             if let Some(deadline)=deadline{invite_deadline=Some(invite_deadline.map_or(deadline,|original|original.min(deadline)));}
             let (claims, deadline) = self.backend.invite_write_guard(); invite_claims.extend(claims);
@@ -835,8 +835,9 @@ impl<I> Actor<I> where I: AsyncRead + AsyncWrite + Unpin + Send + 'static {
         // Only the native timer may share an identical, unanswered empty
         // request. Never renew its deadline or delay a ClientEx wake, new
         // result, gateway operation, or an outstanding unregistration.
-        if matches!(&command.operation, Operation::PeriodicPoll(_)) && self.common.is_some()
-            && self.unhosting_pending.is_none() {
+        let mut idle_reply_deadline = None;
+        if let (Operation::PeriodicPoll(_, idle_timeout), Some(_), None) =
+            (&command.operation, &self.common, &self.unhosting_pending) {
             if let Some(id) = self.backend.pending_idle_poll() {
                 if self.pending.get(&id).is_some_and(|deadline| now < *deadline) {
                     let receipt = RuntimeReceipt::new(self.owner.clone(), self.scope.clone(), Some(id));
@@ -844,8 +845,15 @@ impl<I> Actor<I> where I: AsyncRead + AsyncWrite + Unpin + Send + 'static {
                     return Ok(());
                 }
             }
+            // Only the original empty timer poll can wait beyond the RPC
+            // budget. Never renew an earlier poll, an IO write or a receipt.
+            if let Some(wait) = idle_timeout {
+                if invite_deadline.is_none() && self.backend.native_idle_window() {
+                    idle_reply_deadline = command.admitted.checked_add(*wait);
+                }
+            }
         }
-        if self.pending.len() >= MAX_PENDING_RPC && matches!(&command.operation, Operation::Login(_, _) | Operation::Bootstrap(_, _) | Operation::PeriodicPoll(_) | Operation::Swap(_, _) | Operation::Call(_,_,_,_) | Operation::GetOffline(_, _) | Operation::ImRead(_) | Operation::WriteReceived(_) | Operation::UserMarkRead(_) | Operation::ImSend(_) | Operation::ClientUserEntry(_)) {
+        if self.pending.len() >= MAX_PENDING_RPC && matches!(&command.operation, Operation::Login(_, _) | Operation::Bootstrap(_, _) | Operation::PeriodicPoll(..) | Operation::Swap(_, _) | Operation::Call(_,_,_,_) | Operation::GetOffline(_, _) | Operation::ImRead(_) | Operation::WriteReceived(_) | Operation::UserMarkRead(_) | Operation::ImSend(_) | Operation::ClientUserEntry(_)) {
             let _ = command.completion.send(Err(RuntimeError::Backpressure)); return Ok(());
         }
         let is_response = matches!(&command.operation, Operation::CompleteDirect(_, _) | Operation::CompleteCall(_,_,_) | Operation::CompleteOfflineHint(_, _) | Operation::CompleteInvite(_, _) | Operation::CompleteIm(_) | Operation::CompleteImStatus(_));
@@ -1035,7 +1043,7 @@ impl<I> Actor<I> where I: AsyncRead + AsyncWrite + Unpin + Send + 'static {
                 let properties = borrowed(&login.properties); let routing = borrowed(&routing);
                 self.backend.prepare_login(login.inputs(&properties), &routing)
             }
-            Operation::PeriodicPoll(routing) => self.backend.prepare_swap(elapsed_ms, &borrowed(&routing)),
+            Operation::PeriodicPoll(routing, _) => self.backend.prepare_swap(elapsed_ms, &borrowed(&routing)),
             Operation::Swap(routing, gateway) => {
                 let routing = borrowed(&routing);
                 if let Some(gateway) = gateway {
@@ -1110,7 +1118,10 @@ impl<I> Actor<I> where I: AsyncRead + AsyncWrite + Unpin + Send + 'static {
             if let Some(work)=&send_wait{work.permit.cancel();}
             self.backend.retire_request(packets.call_id); let _ = command.completion.send(Err(error)); return Err(error);
         }
-        let rpc_deadline=native_deadline.unwrap_or(Instant::now().checked_add(self.policy.rpc_timeout).ok_or(RuntimeError::Timeout)?);
+        let rpc_deadline = idle_reply_deadline
+            .filter(|_| !packets.has_business_work() && !packets.client_only())
+            .or(native_deadline)
+            .unwrap_or(Instant::now().checked_add(self.policy.rpc_timeout).ok_or(RuntimeError::Timeout)?);
         if packets.client_only()||client_wait.is_some()&&!packets.has_business_work(){
             let mut sequences=packets.client_sequences();if let Some((sequence,_))=&client_wait{if !sequences.contains(sequence){sequences.push(*sequence);}}
             self.backend.client_read_state_mut().client_read_outer.insert(packets.call_id,sequences);

@@ -220,6 +220,9 @@ pub struct ProfileConfig {
     pub partial_timeout_ms: u64,
     pub io_timeout_ms: u64,
     pub rpc_timeout_ms: u64,
+    /// Optional reply budget for an empty timer poll on a hosted native line.
+    #[serde(default)]
+    pub idle_poll_timeout_ms: Option<u64>,
 }
 impl fmt::Debug for ProfileConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("ProfileConfig(<redacted>)") }
@@ -354,6 +357,7 @@ impl AccountConfig {
             && (!p.client_ex || !p.native_call_control || self.call_media.is_none()) { return Err(INVALID); }
         if p.native_receivers.as_ref().is_some_and(|receiver| receiver.im_messages.is_some()) && !p.client_ex { return Err(INVALID); }
         let profile=profile.with_native_receivers(p.native_receivers.as_ref()).map_err(|_|INVALID)?;
+        let profile=profile.with_idle_poll_timeout(p.idle_poll_timeout_ms).map_err(|_|INVALID)?;
         let profile=profile.with_offline_reception(p.offline_reception).map_err(|_|INVALID)?;
         let profile=profile.with_client_ex(p.client_ex).map_err(|_|INVALID)?;
         let profile=profile.with_call_receiver(p.call_incoming.as_ref().map(|binding|super::call_binding::CallIncomingBinding{object_id:&binding.object_id,domain:&binding.domain})).map_err(|_|INVALID)?;
@@ -621,6 +625,8 @@ pub(super) struct PrivateProfileRef<'a> {
     im_send:Option<&'a super::im_send_policy::NativeImSendConfig>,
     connect_timeout_ms: u64, handshake_timeout_ms: u64, partial_timeout_ms: u64,
     io_timeout_ms: u64, rpc_timeout_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    idle_poll_timeout_ms: Option<u64>,
 }
 fn offline_disabled(value: &bool) -> bool { !value }
 fn private_properties(properties: &[ProfileProperty]) -> PrivateProperties<'_> {
@@ -667,6 +673,7 @@ impl<'a> PrivateConfigRef<'a> {
                 native_call_control:p.native_call_control,account_alive:p.account_alive.as_ref(),im_sync:p.im_sync.as_ref(),im_receipts:p.im_receipts.as_ref(),im_user_read:p.im_user_read.as_ref(),im_read_status:p.im_read_status.as_ref(),im_send:p.im_send.as_ref(),
                 connect_timeout_ms: p.connect_timeout_ms, handshake_timeout_ms: p.handshake_timeout_ms,
                 partial_timeout_ms: p.partial_timeout_ms, io_timeout_ms: p.io_timeout_ms, rpc_timeout_ms: p.rpc_timeout_ms,
+                idle_poll_timeout_ms: p.idle_poll_timeout_ms,
             },
             cleanup_on_disconnect: config.cleanup_on_disconnect,
             reconnect: config.reconnect,
@@ -706,6 +713,7 @@ pub(super) fn private_profile_ref(p: &ProfileConfig) -> PrivateProfileRef<'_> {
         native_call_control:p.native_call_control,account_alive:p.account_alive.as_ref(),im_sync:p.im_sync.as_ref(),im_receipts:p.im_receipts.as_ref(),im_user_read:p.im_user_read.as_ref(),im_read_status:p.im_read_status.as_ref(),im_send:p.im_send.as_ref(),
         connect_timeout_ms: p.connect_timeout_ms, handshake_timeout_ms: p.handshake_timeout_ms,
         partial_timeout_ms: p.partial_timeout_ms, io_timeout_ms: p.io_timeout_ms, rpc_timeout_ms: p.rpc_timeout_ms,
+        idle_poll_timeout_ms: p.idle_poll_timeout_ms,
     }
 }
 pub(super) fn private_bootstrap_ref(b: &BootstrapConfig) -> PrivateBootstrapRef<'_> {

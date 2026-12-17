@@ -57,6 +57,60 @@ async fn configured_receiver_keeps_its_channel_alive_without_im_or_business_repl
     })).await;
 }
 
+async fn unanswered_poll(explicit_wake: bool) {
+    let cert = Certificates::generate("IP:127.0.0.1");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let policy = router_policy(&cert.root, listener.local_addr().unwrap().port());
+    let server = cert.server_config(&TLS13);
+    let serving = tokio::spawn(async move {
+        let mut peer = CommonPeer::open(listener, server).await;
+        peer_login(&mut peer).await;
+        let last_id = if explicit_wake { 3 } else { 2 };
+        for id in 2..=last_id {
+            let packet = peer.next().await.unwrap();
+            let request = decode_request(&packet[1..]).unwrap();
+            assert_eq!(request.call_id, id);
+            assert_eq!(request.method, n::rpc_batch::SWAP_CALLS_METHOD.as_bytes());
+        }
+        peer.no_more_common().await;
+    });
+    let original = owner();
+    let mut conn = connected(&policy, original.clone(), Instant::now() + Duration::from_secs(6)).await;
+    conn.policy.as_mut().unwrap().rpc_timeout = Duration::from_secs(1);
+    let scope = conn.connection_scope();
+    let (mut handle, mut events) = conn.attach().unwrap();
+    auth(&handle, &mut events, &original, &scope, false).await;
+    let commands = handle.command_handle();
+    let idle = Duration::from_secs(if explicit_wake { 9 } else { 3 });
+    let first = commands.periodic_poll(&original, &scope, &[], Some(idle)).await.unwrap();
+    assert_eq!(first.call_id, Some(2));
+    if explicit_wake {
+        let wake = commands.poll(&original, &scope, &[]).await.unwrap();
+        assert_eq!(wake.call_id, Some(3));
+    } else {
+        tokio::time::sleep(Duration::from_millis(1350)).await;
+        let same = commands.periodic_poll(&original, &scope, &[], Some(Duration::from_secs(9))).await.unwrap();
+        assert_eq!(same.call_id, first.call_id);
+    }
+    // The longer second request must never replace the first absolute
+    // deadline. Explicit wakes keep their own shorter business budget.
+    tokio::time::timeout(Duration::from_secs(4), scope.closed()).await.unwrap();
+    let closed = handle.close().await;
+    assert_eq!(closed.reason, RuntimeError::Timeout);
+    assert!(closed.io_released());
+    serving.await.unwrap();
+}
+
+#[tokio::test]
+async fn idle_timer_reuse_cannot_renew_a_silent_poll() {
+    bounded(Box::pin(unanswered_poll(false))).await;
+}
+
+#[tokio::test]
+async fn explicit_wake_keeps_its_short_timeout_beside_a_long_idle_poll() {
+    bounded(Box::pin(unanswered_poll(true))).await;
+}
+
 #[test]
 fn im_interest_queued_cancel_cannot_write_or_close_other_sdk_operations(){let scope=RpcConnectionScope::fresh();let gate=ImReceiptGate::fresh();let interest=ImReadInterest::original(&scope);interest.cancel();assert!(!interest.begin_write(&gate));assert!(interest.is_retired());assert!(scope.is_open());}
 #[test]
