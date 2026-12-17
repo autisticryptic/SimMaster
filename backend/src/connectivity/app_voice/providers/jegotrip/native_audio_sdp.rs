@@ -28,7 +28,13 @@ impl PlainAudioOffer {
         if !ticket.is_live() || notice.kind() != super::rpc_calls::CallNoticeKind::Invited || notice.native_id() != ticket.native_id() { return Err(MediaError::Scope); }
         if !plain_media_enabled { return Err(MediaError::Configuration); }
         let data = notice.data_for(ticket.owner(), &ticket.connection_scope()).ok_or(MediaError::Scope)?;
-        let raw = data.properties.iter().find(|property| property.key == b"RseEx.SDP").ok_or(MediaError::MissingProperty)?.value;
+        let primary = data.properties.iter().find(|property| property.key == b"RseEx.SDP").map(|p| p.value);
+        let gateway = data.properties.iter().find(|property| property.key == b"rtpGateway.SDP").map(|p| p.value);
+        let raw = match (primary.filter(|v| !v.is_empty()), gateway.filter(|v| !v.is_empty())) {
+            (Some(a), Some(b)) if a != b => return Err(MediaError::Protocol),
+            (Some(v), _) | (_, Some(v)) => v,
+            _ => return Err(MediaError::MissingProperty),
+        };
         let (body, wire) = decode_native_sdp(raw)?;
         Self::parse(&body, true, false, wire)
     }

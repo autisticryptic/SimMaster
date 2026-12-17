@@ -82,9 +82,10 @@ pub(super) async fn page(run: &ManagedRun, controller: &HostingController, state
         Ok(proof) if proof.matches(&owner, &scope) && run.accepting.load(Ordering::SeqCst) => {
             if proof.more() && proof.next_position() <= position { fail(run, "app_account_offline_no_progress"); return; }
             state.cursor = proof.next_position();
-            // 仅本页真实 high-water 或本次请求之后的新提示可以继续；旧 hint
-            // 比服务器页更高时不重复自旋，也绝不把其位置写进持久 cursor。
-            state.wanted = proof.more() || state.hint_epoch != hint_epoch;
+            // A notification racing this request may already be covered by
+            // the committed page. Only recheck an uncovered new position once.
+            // The hint never advances the durable cursor by itself.
+            state.wanted = proof.more() || (state.hint_epoch != hint_epoch && state.highest_hint >= state.cursor);
             drive(run, controller, state).await;
         }
         Ok(_) => {}, // 原 scope 已退休：允许历史提交，不准入新连接或后续请求。

@@ -49,6 +49,7 @@ impl Call {
         let sdp=local.and_then(|local|self.offer.with_local_endpoint(&self.ticket,local).ok()).and_then(|body|std::str::from_utf8(&body).ok().map(str::to_owned));
         CallView{id:self.id.clone(),history_id:self.history.id(),phase:phase.name(),received_at_unix_seconds:self.received,peer:self.caller.clone(),peer_source:"native_invitation_peer",
             media_active:media_active&&self.ticket.is_live(),rtp_uplink_packets,rtp_downlink_packets,sdp,last_error:error,notification_error:*lock(&self.notice_error),
+            answered_elsewhere: (phase == Phase::Ended && self.ticket.answered_elsewhere()).then_some(true),
             sdk_invite_notification:self.invite_consumed.load(Ordering::SeqCst).then_some("consumed")}
     }
 }
@@ -56,6 +57,8 @@ impl Call {
 pub struct CallView { pub id:String,pub history_id:i64,pub phase:&'static str,pub received_at_unix_seconds:u64,pub peer:String,
     pub peer_source:&'static str,pub media_active:bool,pub sdp:Option<String>,pub last_error:Option<&'static str>,
     pub rtp_uplink_packets:u64,pub rtp_downlink_packets:u64,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub answered_elsewhere:Option<bool>,
     #[serde(skip_serializing_if="Option::is_none")]
     pub notification_error:Option<&'static str>,
     #[serde(skip_serializing_if="Option::is_none")]
@@ -158,6 +161,9 @@ impl CallService {
                 let Some(ticket)=incoming.control_ticket()else{
                     self.backend.complete_call(owner,&scope,incoming.ticket(),true,&[]).await.map_err(|_|SCOPE)?;return Ok(());
                 };
+                if ticket.answered_elsewhere() || ticket.remote_released() {
+                    self.backend.complete_call(owner,&scope,incoming.ticket(),true,&[]).await.map_err(|_|SCOPE)?;return Ok(());
+                }
                 let allow=self.settings.trunk.as_ref().map(|profile|profile.codec_allow.as_slice()).unwrap_or(&[]);
                 let offer=match PlainAudioOffer::native(incoming.notice(),ticket,true).and_then(|offer|offer.restrict(allow)){Ok(offer)=>offer,Err(_)=>{
                     self.backend.complete_call(owner,&scope,incoming.ticket(),false,&[]).await.map_err(|_|SCOPE)?;return Ok(());}};
@@ -349,12 +355,14 @@ impl CallService {
             }
         }
         let scope=call.ticket.connection_scope();let mut failed=None;
-        let attempt_release={let mut state=lock(&call.state);let attempt=release&&scope.is_open()&&!call.ticket.remote_released()&&!state.release_attempted;
+        let attempt_release={let mut state=lock(&call.state);let attempt=release&&scope.is_open()&&!call.ticket.remote_released()&&!call.ticket.answered_elsewhere()&&!state.release_attempted;
             if attempt{state.release_attempted=true;}attempt};
         if attempt_release{match self.backend.call(call.ticket.owner(),&scope,&call.ticket,CallOperation::Release,&[]).await{
             Ok(result)if result.accepted()=>{},Ok(_)=>failed=Some("app_account_call_rejected"),Err(_)=>failed=Some("app_account_call_release_failed"),}}
         history::ended(&self.database,&call.history,duration,answered)?;
-        {let mut state=lock(&call.state);state.phase=Phase::Ended;if state.error.is_none(){state.error=failed;}}
+        {let mut state=lock(&call.state);state.phase=Phase::Ended;
+            if call.ticket.answered_elsewhere() && matches!(state.error, Some(SCOPE | "app_account_call_rejected")) { state.error = None; }
+            if state.error.is_none(){state.error=failed;}}
         self.operator.send_event(OperatorEvent::Ended{call_id:call.id.clone()});failed.map_or(Ok(()),Err)
     }
     pub(super) async fn close(self:&Arc<Self>)->Result<(),&'static str>{
