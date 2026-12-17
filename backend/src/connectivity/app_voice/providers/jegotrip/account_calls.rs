@@ -16,6 +16,9 @@ const SCOPE: &str = "app_account_call_scope_invalid";
 const UNAVAILABLE: &str = "app_account_call_runtime_unavailable";
 const MAX_CALLS: usize = 128;
 const MAX_ACTIVE: usize = 16;
+// Local ceiling for a lost remote Release. It only runs while unattended,
+// independently of SIP/SDK transaction and notification deadlines.
+const MAX_RINGING: std::time::Duration = std::time::Duration::from_secs(120);
 #[path="account_call_maintenance.rs"]
 mod maintenance;
 #[path="account_call_notification_runtime.rs"]
@@ -31,13 +34,28 @@ fn call_error(error:RuntimeError)->&'static str{match error{
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase { Checking, Ringing, Accepting, Connected, Ending, Ended, Failed }
 impl Phase { fn name(self) -> &'static str { match self { Self::Checking=>"checking",Self::Ringing=>"ringing",Self::Accepting=>"accepting",Self::Connected=>"connected",Self::Ending=>"ending",Self::Ended=>"ended",Self::Failed=>"failed" } } }
-struct State { phase: Phase, error: Option<&'static str>, socket: Option<BoundAudioSocket>, local:Option<std::net::SocketAddr>, media: Option<Arc<AudioHandle>>, connected: Option<Instant>, release_attempted:bool, accept_queued:bool, end_queued:bool }
+struct State { phase: Phase, error: Option<&'static str>, socket: Option<BoundAudioSocket>, local:Option<std::net::SocketAddr>, media: Option<Arc<AudioHandle>>, connected: Option<Instant>, release_attempted:bool, accept_queued:bool, end_queued:bool, ring_deadline: Option<Instant> }
+impl State {
+    fn unattended_until(&self) -> Option<Instant> {
+        if self.phase == Phase::Ringing && !self.accept_queued && !self.end_queued { self.ring_deadline } else { None }
+    }
+}
 struct Call { id: String, ticket: CallControlTicket, offer: PlainAudioOffer, caller: String, history: HistoryTicket,
     received: u64, cancelled: AtomicBool, changed: tokio::sync::Notify, operation: AsyncMutex<()>, state: Mutex<State>, watch: AsyncMutex<Option<JoinHandle<()>>>,
     native_timing:Mutex<Option<super::native_call_lifecycle::NativeCallTiming>>,keepalive:AsyncMutex<Option<JoinHandle<()>>>,
     notice_snapshot:Mutex<Option<Result<Option<Box<dyn super::account_call_notifications::CallNoticeSnapshot>>,&'static str>>>,
     notice_task:AsyncMutex<Option<JoinHandle<()>>>,notice_error:Mutex<Option<&'static str>>,invite_consumed:AtomicBool }
 impl Call {
+    fn expire_unanswered(&self, now: Instant) -> bool {
+        // Serialize with answer and hangup admission. A stale timer must
+        // never terminate an already queued answer, even before its RPC.
+        let mut state = lock(&self.state);
+        if !self.ticket.is_live() || self.cancelled.load(Ordering::SeqCst)
+            || !state.unattended_until().is_some_and(|at| now >= at) { return false; }
+        state.end_queued = true;
+        state.error = Some("app_account_call_unanswered");
+        true
+    }
     fn retire(&self) { self.cancelled.store(true,Ordering::SeqCst); self.ticket.revoke(); let mut state=lock(&self.state);
         state.socket.take(); if let Some(media)=&state.media { media.retire(); } }
     fn view(&self) -> CallView {
@@ -159,10 +177,19 @@ impl CallService {
         *watch = Some(tokio::spawn(async move {
             loop {
                 let changed = original.changed.notified(); tokio::pin!(changed); changed.as_mut().enable();
-                let media = lock(&original.state).media.as_ref().map(|media| media.scope());
+                let (media, deadline) = {
+                    let state = lock(&original.state);
+                    (state.media.as_ref().map(|media| media.scope()), state.unattended_until())
+                };
                 tokio::select! { biased;
                     _ = original.ticket.revoked() => break,
                     _ = async { if let Some(scope) = media { scope.closed().await; } else { std::future::pending::<()>().await; } } => break,
+                    _ = async { if let Some(at) = deadline { tokio::time::sleep_until(at.into()).await; } else { std::future::pending::<()>().await; } } => {
+                        if original.expire_unanswered(Instant::now()) {
+                            original.retire();
+                            break;
+                        }
+                    }
                     _ = changed => {},
                 }
             }
@@ -243,7 +270,7 @@ impl CallService {
                 let history=history::insert(&self.database,&self.run,&id,&caller)?;
                 let native_timing=self.settings.native_lifecycle.map(|policy|policy.bind(ticket));
                 let call=Arc::new(Call{id:id.clone(),ticket:ticket.captured_copy(),offer,caller,history,received:super::account_runtime::unix_now(),cancelled:AtomicBool::new(false),changed:tokio::sync::Notify::new(),
-                    operation:AsyncMutex::new(()),state:Mutex::new(State{phase:Phase::Checking,error:None,socket:None,local:None,media:None,connected:None,release_attempted:false,accept_queued:false,end_queued:false}),watch:AsyncMutex::new(None),
+                    operation:AsyncMutex::new(()),state:Mutex::new(State{phase:Phase::Checking,error:None,socket:None,local:None,media:None,connected:None,release_attempted:false,accept_queued:false,end_queued:false,ring_deadline:None}),watch:AsyncMutex::new(None),
                     native_timing:Mutex::new(native_timing),keepalive:AsyncMutex::new(None),notice_snapshot:Mutex::new(Some(notice_snapshot)),notice_task:AsyncMutex::new(None),notice_error:Mutex::new(None),invite_consumed:AtomicBool::new(false)});
                 self.watch_original(&call);
                 // Clear in delivery order. A delayed Inform from an older call
@@ -323,7 +350,11 @@ impl CallService {
         let address=socket.address(&call.ticket).ok_or(SCOPE)?;let body=call.offer.with_local_endpoint(&call.ticket,address).map_err(|error|error.code())?;
         if !self.active(call){return Err(SCOPE);}
         let mut socket=Some(socket);
-        self.publish_state(call,|state|{state.socket=socket.take();state.local=Some(address);state.phase=Phase::Ringing;}).await?;
+        self.publish_state(call,|state|{
+            state.socket=socket.take();state.local=Some(address);state.phase=Phase::Ringing;
+            state.ring_deadline = Some(Instant::now() + MAX_RINGING);
+        }).await?;
+        call.changed.notify_waiters();
         self.start_call_notifications(call);
         call.ticket.with_media_gate(||self.operator.send_event(OperatorEvent::Incoming{call_id:call.id.clone(),caller:format!("sip:{}@app-account.invalid",if call.caller.is_empty(){"unknown"}else{call.caller.as_str()}),body:body.to_vec()})).ok_or(SCOPE)?;
         lock(&self.invites).wake(); Ok(())
@@ -437,7 +468,7 @@ impl CallService {
             Ok(result)if result.accepted()=>{},Ok(_)=>failed=Some("app_account_call_rejected"),Err(_)=>failed=Some("app_account_call_release_failed"),}}
         history::ended(&self.database,&call.history,duration,answered)?;
         {let mut state=lock(&call.state);state.phase=Phase::Ended;
-            if call.ticket.answered_elsewhere() && matches!(state.error, Some(SCOPE | "app_account_call_rejected")) { state.error = None; }
+            if call.ticket.answered_elsewhere() && matches!(state.error, Some(SCOPE | "app_account_call_rejected" | "app_account_call_unanswered")) { state.error = None; }
             if state.error.is_none(){state.error=failed;}}
         self.operator.send_event(OperatorEvent::Ended{call_id:call.id.clone()});failed.map_or(Ok(()),Err)
     }
