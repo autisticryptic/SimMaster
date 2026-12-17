@@ -341,6 +341,17 @@ impl ArcRpcSession {
         if self.phase()!=ArcPhase::Authenticated||!self.common_transport_claimed||self.connection.session_revoked(){return Err(CodecError::InvalidField);}
         self.call_book.configure_native()
     }
+    pub(super) fn reserve_create(&mut self, target: &str, sdp: &[u8], timer: super::native_call_lifecycle::NativeCallLifecycleConfig)
+        -> Result<super::rpc_calls::CreateAudioCall, CodecError> {
+        if !self.native_receiver_scope() { return Err(CodecError::InvalidField); }
+        let uri = self.login_uri.as_ref().ok_or(CodecError::InvalidField)?;
+        let request = super::rpc_calls::CreateAudioCall::prepare(&self.owner, &self.connection, uri, target, sdp, timer)?;
+        self.call_book.reserve_create()?;
+        Ok(request)
+    }
+    pub(super) fn finish_create(&mut self, id: Option<super::rpc_calls::NativeCallId>) -> Option<super::call_control::DialingCall> {
+        self.call_book.finish_create(id)
+    }
     pub(super) fn register_call_notice(&mut self,notice:&OwnedCallNotice)->Result<Option<CallControlTicket>,CodecError>{
         if self.phase()!=ArcPhase::Authenticated||!notice.matches(&self.owner,&self.connection){return Err(CodecError::InvalidField);}
         if self.call_book.is_configured(){self.call_book.register(notice)}else{Ok(None)}

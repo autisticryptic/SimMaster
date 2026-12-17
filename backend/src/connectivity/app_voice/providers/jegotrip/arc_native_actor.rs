@@ -116,9 +116,12 @@ impl<I:AsyncRead+AsyncWrite+Unpin+Send+'static> Actor<I>{
         if self.scope.session_revoked(){return Err(RuntimeError::SessionRevoked);}
         if !self.scope.is_open(){return Err(RuntimeError::Closed);}
         let now=Instant::now();self.retire_im_reads(now);self.pending.retain(|id,_|self.backend.is_pending(*id));
+        // Completed groups publish synchronously in deliver(). A tick only
+        // retires a nested create whose outer transport ACK already arrived.
+        if self.backend.publish_create(now).is_some() { return Err(RuntimeError::Protocol); }
         if self.logout_pending.as_ref().is_some_and(|p|p.completion.is_closed())
             ||self.unhosting_pending.as_ref().is_some_and(|p|p.completion.is_closed())
-            ||self.call_pending.values().any(|p|p.completion.is_closed()){return Err(RuntimeError::Cancelled);}
+            ||self.call_pending.values().any(|p|p.completion.as_ref().is_some_and(|tx|tx.is_closed())){return Err(RuntimeError::Cancelled);}
         self.common_io_end(None)?;
         if self.pending.values().any(|end|now>=*end){return Err(RuntimeError::Timeout);}Ok(())
     }

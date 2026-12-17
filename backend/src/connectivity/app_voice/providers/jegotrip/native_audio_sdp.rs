@@ -25,11 +25,21 @@ impl fmt::Debug for PlainAudioOffer {
 }
 impl PlainAudioOffer {
     pub(super) fn native(notice: &OwnedCallNotice, ticket: &CallControlTicket, plain_media_enabled: bool) -> Result<Self, MediaError> {
-        if !ticket.is_live() || notice.kind() != super::rpc_calls::CallNoticeKind::Invited || notice.native_id() != ticket.native_id() { return Err(MediaError::Scope); }
+        if ticket.outbound() || !ticket.is_live() || notice.kind() != super::rpc_calls::CallNoticeKind::Invited || notice.native_id() != ticket.native_id() { return Err(MediaError::Scope); }
         if !plain_media_enabled { return Err(MediaError::Configuration); }
         let data = notice.data_for(ticket.owner(), &ticket.connection_scope()).ok_or(MediaError::Scope)?;
-        let primary = data.properties.iter().find(|property| property.key == b"RseEx.SDP").map(|p| p.value);
-        let gateway = data.properties.iter().find(|property| property.key == b"rtpGateway.SDP").map(|p| p.value);
+        Self::from_native_properties(&data.properties)
+    }
+    pub(super) fn remote_answer(&self, answer: &super::call_control::RemoteAnswer, ticket: &CallControlTicket)
+        -> Result<Self, MediaError> {
+        let data = answer.properties_for(ticket).ok_or(MediaError::Scope)?;
+        let selected = Self::from_native_properties(&data)?;
+        self.matching_payloads(&selected)?;
+        Ok(selected)
+    }
+    fn from_native_properties(properties: &[super::rpc_stream::RpcProperty<'_>]) -> Result<Self, MediaError> {
+        let primary = properties.iter().find(|property| property.key == b"RseEx.SDP").map(|p| p.value);
+        let gateway = properties.iter().find(|property| property.key == b"rtpGateway.SDP").map(|p| p.value);
         let raw = match (primary.filter(|v| !v.is_empty()), gateway.filter(|v| !v.is_empty())) {
             (Some(a), Some(b)) if a != b => return Err(MediaError::Protocol),
             (Some(v), _) | (_, Some(v)) => v,

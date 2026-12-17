@@ -1,6 +1,8 @@
 //! Actions-only native control activation through the original ARC protocol.
 use super::*;
 use n::rpc_calls::CallOperation;
+#[path = "native_outbound_protocol_tests.rs"]
+mod outbound;
 const CALL_ID:u64=0x1234_5678_9abc;
 fn prepared_native_control(policy:Arc<NativeReceiverPolicy>)->(AttemptOwner,RpcConnectionScope,OfflineBackend){
     let original=owner();let mut backend=OfflineBackend::new(original.clone());backend.claim_common_transport().unwrap();backend.bind_common_identity(b"AccountEntry").unwrap();

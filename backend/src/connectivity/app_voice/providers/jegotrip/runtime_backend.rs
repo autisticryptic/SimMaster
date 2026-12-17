@@ -544,6 +544,7 @@ impl fmt::Debug for BackendEventPayload {
 
 #[derive(Default)]
 struct AttemptState {
+    hosted: bool,
     retired: bool, configured: bool, unregister_started: bool, unregister_result: Option<Result<(), BackendFailure>>,
     logout_started: bool, logout_result: Option<Result<(), BackendFailure>>, released: bool,
     /// Matched bootstrap observation only; never an armed keepalive or grant.
@@ -812,6 +813,18 @@ impl NativeHostingBackend {
     pub async fn call(&self,owner:&AttemptOwner,scope:&RpcConnectionScope,ticket:&CallControlTicket,operation:CallOperation,properties:&[RpcProperty<'_>])->Result<OwnedCallOperationReply,RuntimeError>{
         let attempt=self.original(owner).map_err(|_|RuntimeError::Scope)?;
         attempt.commands(owner,scope)?.call(owner,scope,ticket,operation,properties).await
+    }
+    pub(super) async fn create_call(&self, owner: &AttemptOwner, scope: &RpcConnectionScope, target: &str, local_sdp: &[u8],
+        timer: super::native_call_lifecycle::NativeCallLifecycleConfig) -> Result<super::call_control::DialingCall, RuntimeError> {
+        let attempt = self.original(owner).map_err(|_| RuntimeError::Scope)?;
+        let _work = attempt.work.try_lock().map_err(|_| RuntimeError::Backpressure)?;
+        let commands = attempt.commands(owner, scope)?;
+        {
+            let state = lock(&attempt.state);
+            if !self.profile.native_call_control || !state.configured || !state.hosted || state.retired
+                || state.unregister_started || state.logout_started { return Err(RuntimeError::CallNotReady); }
+        }
+        commands.create_call(owner, scope, target, local_sdp, timer, &borrowed(&self.profile.poll_routing)).await
     }
     fn login_common_original<'a>(&'a self, owner: AttemptOwner, request: SdkLoginRequest<'a>) -> BackendFuture<'a> {
         // Native/bootstrap IO state is boxed at its entrypoint. The original
@@ -1279,7 +1292,6 @@ async fn poll_for_client_ex(attempt: &Arc<Attempt>, profile: &RuntimeProfile) ->
 async fn event_pump(attempt: Arc<Attempt>, profile: Arc<RuntimeProfile>, sender: mpsc::Sender<BackendEvent>, mut events: mpsc::Receiver<RuntimeEvent>) {
     let mut timer = tokio::time::interval(POLL_CADENCE); timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut poll_requested = false;
-    let mut hosted = false;
     let mut last_poll: Option<Instant> = None;
     loop {
         // One bit coalesces hints. A flood cannot postpone a due poll by keeping
@@ -1359,7 +1371,7 @@ async fn event_pump(attempt: Arc<Attempt>, profile: Arc<RuntimeProfile>, sender:
                             if matches!(callback.callback, Callback::Channels { .. }) {
                                 terminal(&sender, &attempt, BackendFailure::Disconnected); return;
                             }
-                            if let Callback::HostingAck { success } = &callback.callback { hosted = *success; }
+                            if let Callback::HostingAck { success } = &callback.callback { lock(&attempt.state).hosted = *success; }
                             BackendEventPayload::Callback(callback)
                         }
                         OfflineEvent::ClientEx(notice) => {
@@ -1436,7 +1448,7 @@ async fn event_pump(attempt: Arc<Attempt>, profile: Arc<RuntimeProfile>, sender:
                     #[cfg(test)]
                     if state.polls_paused { continue; }
                     if !state.configured || state.retired || state.logout_started { continue; }
-                    if hosted && !state.unregister_started { profile.idle_poll_timeout } else { None }
+                    if state.hosted && !state.unregister_started { profile.idle_poll_timeout } else { None }
                 };
                 let commands = match attempt.commands(&attempt.owner, &attempt.scope) {
                     Ok(commands) => commands, Err(_) => { terminal(&sender, &attempt, BackendFailure::Disconnected); return; }

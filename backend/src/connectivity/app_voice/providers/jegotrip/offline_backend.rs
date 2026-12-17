@@ -6,7 +6,7 @@
 use super::{
     arc_protocol::{ArcProtocol, IncomingProtocolMessage, OwnedCallPackets, ProtocolError, ProtocolEvent},
     arc_session::{ArcLoginInputs, ArcPhase, ArcReply, OwnedBootstrapReply, OwnedLogoutReply},
-    batch_scheduler::{BatchScheduler, BatchWords, ServerRequestTicket},
+    batch_scheduler::{BatchScheduler, BatchWords, ServerRequestTicket, CreateOutcome},
     call_binding::{CallIncomingBinding,CallDispatcher},
     call_delivery::{IncomingCallDelivery,CallReplyTicket,CallReplySource},
     call_control::{CallControlTicket,OwnedCallOperationReply},
@@ -59,10 +59,18 @@ impl fmt::Debug for OfflineEvent {
 
 pub(super) enum CallCompletion{Direct(OwnedCallPackets),BatchQueued}
 
+type CreateResult = Result<super::call_control::DialingCall, super::transport_actor::RuntimeError>;
+struct PendingCreate {
+    reply: tokio::sync::oneshot::Sender<CreateResult>,
+    deadline: std::time::Instant,
+    completed: Option<CreateResult>,
+}
+
 pub struct OfflineBackend {
     protocol: ArcProtocol,
     tracker: HostingRpcTracker,
     scheduler: Option<BatchScheduler>,
+    create: Option<Box<PendingCreate>>,
     dispatcher: Option<IncomingDispatcher>,
     call_dispatcher:Option<CallDispatcher>,
     client_ex: Option<super::rpc_client_ex::ClientExDispatcher>,
@@ -91,7 +99,7 @@ impl OfflineBackend {
     pub fn new(owner: AttemptOwner) -> Self {
         let mut protocol = ArcProtocol::new(owner);
         let tracker = protocol.take_hosting_tracker().expect("fresh ARC tracker");
-        Self { protocol, tracker, scheduler: None, dispatcher: None, call_dispatcher:None,client_ex:None,im_binding:None,im_pending:BTreeMap::new(),im_completed:BTreeMap::new(),status_pending:BTreeMap::new(),status_completed:BTreeMap::new(),call_pending:BTreeMap::new(),invite_pending:BTreeMap::new(),invite_completed:BTreeMap::new(),offline_hints:std::collections::BTreeSet::new(),call_acks:BTreeMap::new(),swaps: BTreeMap::new(),client_actor:super::transport_actor::ClientReadState::default() }
+        Self { protocol, tracker, scheduler: None, create: None, dispatcher: None, call_dispatcher:None,client_ex:None,im_binding:None,im_pending:BTreeMap::new(),im_completed:BTreeMap::new(),status_pending:BTreeMap::new(),status_completed:BTreeMap::new(),call_pending:BTreeMap::new(),invite_pending:BTreeMap::new(),invite_completed:BTreeMap::new(),offline_hints:std::collections::BTreeSet::new(),call_acks:BTreeMap::new(),swaps: BTreeMap::new(),client_actor:super::transport_actor::ClientReadState::default() }
     }
     pub fn phase(&self) -> ArcPhase { self.protocol.phase() }
     pub(super) fn is_pending(&self, id: i32) -> bool { self.protocol.is_pending(id) }
@@ -142,6 +150,7 @@ impl OfflineBackend {
         Ok(events)
     }
     pub fn close(&mut self) {
+        self.create = None;
         self.protocol.close(); if let Some(s) = &mut self.scheduler { s.close(); }
         self.tracker.retire_all();self.client_actor.clear();
         self.call_dispatcher=None;self.client_ex=None;self.call_pending.clear();self.invite_pending.clear();self.invite_completed.clear();self.call_acks.clear();self.offline_hints.clear();
@@ -156,7 +165,7 @@ impl OfflineBackend {
     pub fn prepare_login(&mut self, inputs: ArcLoginInputs<'_>, routing: &[RpcProperty<'_>])
         -> Result<OwnedCallPackets, ProtocolError> { self.protocol.prepare_login(inputs, routing) }
     pub fn prepare_logout(&mut self, routing: &[RpcProperty<'_>]) -> Result<OwnedCallPackets, ProtocolError> {
-        let packets=self.protocol.prepare_logout(routing)?;self.status_pending.clear();self.status_completed.clear();self.im_binding=None;self.im_pending.clear();self.im_completed.clear();self.call_dispatcher=None;self.client_ex=None;self.call_pending.clear();self.invite_pending.clear();self.invite_completed.clear();self.call_acks.clear();self.offline_hints.clear();Ok(packets)
+        let packets=self.protocol.prepare_logout(routing)?;self.create=None;self.status_pending.clear();self.status_completed.clear();self.im_binding=None;self.im_pending.clear();self.im_completed.clear();self.call_dispatcher=None;self.client_ex=None;self.call_pending.clear();self.invite_pending.clear();self.invite_completed.clear();self.call_acks.clear();self.offline_hints.clear();Ok(packets)
     }
     pub fn prepare_bootstrap(&mut self, key: &[u8], routing: &[RpcProperty<'_>])
         -> Result<OwnedCallPackets, ProtocolError> { self.protocol.prepare_bootstrap(key, routing) }
@@ -254,8 +263,64 @@ impl OfflineBackend {
         Ok(call.sequence)
     }
 
-    /// No live loop: a future backend chooses scheduling/transport deadlines.
-    /// All retransmits preserve retained nested sequences; never auto-login.
+    pub(super) fn prepare_create(&mut self, now_ms: u64, routing: &[RpcProperty<'_>], target: &str,
+        sdp: &[u8], timer: super::native_call_lifecycle::NativeCallLifecycleConfig, deadline: std::time::Instant,
+        reply: tokio::sync::oneshot::Sender<CreateResult>) -> Result<OwnedCallPackets, ProtocolError> {
+        if self.create.is_some() { return Err(super::batch_scheduler::BatchError::Backpressure.into()); }
+        if self.call_dispatcher.is_none() || reply.is_closed() || std::time::Instant::now() >= deadline {
+            return Err(CodecError::InvalidField.into());
+        }
+        let scheduler = self.scheduler.as_mut().ok_or(CodecError::InvalidField)?;
+        let request = self.protocol.reserve_create(target, sdp, timer)?;
+        let seq = match scheduler.queue_create(&mut self.tracker, request, deadline) {
+            Ok(seq) => seq,
+            Err(error) => { self.protocol.finish_create(None); return Err(error.into()); }
+        };
+        let packets = match self.prepare_swap(now_ms, routing) {
+            Ok(packets) => packets,
+            Err(error) => {
+                if let Some(scheduler) = &mut self.scheduler { scheduler.retire_client_request(seq); }
+                self.protocol.finish_create(None);
+                return Err(error);
+            }
+        };
+        self.create = Some(Box::new(PendingCreate { reply, deadline, completed: None }));
+        Ok(packets)
+    }
+
+    fn finish_create(&mut self, outcome: CreateOutcome) {
+        use super::transport_actor::RuntimeError;
+        let id = match &outcome { CreateOutcome::Created(id) => Some(*id), _ => None };
+        let call = self.protocol.finish_create(id);
+        if let Some(work) = &mut self.create {
+            work.completed = Some(match outcome {
+                CreateOutcome::Created(_) => call.ok_or(RuntimeError::Protocol),
+                CreateOutcome::Rejected => Err(RuntimeError::CallRejected),
+                CreateOutcome::TimedOut => Err(RuntimeError::Timeout),
+                CreateOutcome::Uncertain => Err(RuntimeError::Protocol),
+            });
+        }
+    }
+
+    /// Publish only after the entire group was parsed and delivered. Keep a
+    /// known ID for one Release if its waiter left or lost the deadline race.
+    pub(super) fn publish_create(&mut self, now: std::time::Instant) -> Option<CallControlTicket> {
+        use super::transport_actor::RuntimeError;
+        if self.create.is_none() { return None; }
+        if let Some(outcome) = self.scheduler.as_mut()?.finish_create(None, now) { self.finish_create(outcome); }
+        let result = self.create.as_mut()?.completed.take()?;
+        let work = self.create.take()?;
+        if now >= work.deadline {
+            let _ = work.reply.send(Err(RuntimeError::Timeout));
+            return result.ok().map(|call| call.ticket);
+        }
+        if result.as_ref().is_ok_and(|call| !call.ticket.is_live()) {
+            let _ = work.reply.send(Err(RuntimeError::CallRejected));
+            return None;
+        }
+        work.reply.send(result).err()?.ok().map(|call| call.ticket)
+    }
+
     pub(super) fn invite_write_guard(&self) -> (Vec<std::sync::Arc<super::native_invite_notifications::ConsumerClaim>>, Option<std::time::Instant>) {
         let claims = self.invite_completed.values().filter_map(|ticket| ticket.consumer_claim()).collect();
         let deadline = self.invite_completed.values().map(|ticket| ticket.completion_deadline()).min();
@@ -321,6 +386,7 @@ impl OfflineBackend {
     pub fn on_plaintext_packet(&mut self, owner: &AttemptOwner, scope: &RpcConnectionScope,
         packet: &[u8], now_ms: u64) -> Result<Vec<OfflineEvent>, ProtocolError> {
         let mut events = Vec::new(); let mut processing_error = None;
+        let mut create_outcome = None;
         let scheduler = &mut self.scheduler; let tracker = &mut self.tracker;
         let dispatcher = &self.dispatcher;let call_dispatcher=&self.call_dispatcher;let call_pending=&mut self.call_pending;let swaps = &mut self.swaps;
         let offline_hints = &mut self.offline_hints;
@@ -341,6 +407,7 @@ impl OfflineBackend {
                         Err(error) => { processing_error = Some(error.into()); return; }
                     };
                     let retirement = delivery.retirement.take();
+                    create_outcome = scheduler.finish_create(Some(&delivery), std::time::Instant::now());
                     for callback in tracker.on_scheduled_delivery(&delivery) { events.push(OfflineEvent::Callback(callback)); }
                     tracker.consume_scheduled_client_results(&mut delivery);
                     for reply in tracker.take_unhosting_replies() { events.push(OfflineEvent::Unhosting(reply)); }
@@ -481,6 +548,7 @@ impl OfflineBackend {
         });
         if let Err(error) = result { self.close(); return Err(error); }
         if let Some(error) = processing_error { self.close(); return Err(error); }
+        if let Some(outcome) = create_outcome { self.finish_create(outcome); }
         for event in &mut events{
             if scope.session_revoked() { break; }
             if let OfflineEvent::Call(call)=event{

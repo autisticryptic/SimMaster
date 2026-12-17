@@ -161,6 +161,7 @@ impl Gateway {
 }
 
 enum Operation {
+    Create(Box<CreateWork>),
     PeriodicPoll(Vec<Property>, Option<Duration>),
     Login(Login, Vec<Property>), Bootstrap(Zeroizing<Vec<u8>>, Vec<Property>), Configure(u32, Option<Binding>), ArmClientEx(Binding), ConfigureClientEx, ConfigureCalls(CallBinding), Logout(Vec<Property>),
     Swap(Vec<Property>, Option<Gateway>), CompleteBatch(ServerRequestTicket, bool), CompleteDirect(DirectReplyTicket, bool), CompleteCall(CallReplyTicket,bool,Vec<Property>),
@@ -182,6 +183,7 @@ enum Operation {
 impl Operation {
     fn byte_length(&self) -> usize {
         match self {
+            Self::Create(work) => work.target.len() + work.sdp.len() + work.routing.iter().map(|p| p.key.len() + p.value.len()).sum::<usize>(),
             Self::Login(login, routing) => [&login.identity, &login.domain, &login.selector, &login.phone, &login.key,
                 &login.domain_id, &login.application_id, &login.cc].iter().map(|v| v.len()).sum::<usize>()
                 + login.properties.iter().chain(routing).map(|p| p.key.len() + p.value.len()).sum::<usize>(),
@@ -209,7 +211,12 @@ impl Operation {
 struct ImReadWork{query:Arc<ImQuery>,gate:Arc<ImReceiptGate>,interest:Arc<ImReadInterest>,reply:oneshot::Sender<Result<OwnedImReply,RuntimeError>>}
 struct ImReadPending{query:Arc<ImQuery>,gate:Arc<ImReceiptGate>,interest:Arc<ImReadInterest>,deadline:Instant,reply:oneshot::Sender<Result<OwnedImReply,RuntimeError>>}
 struct Command { operation: Operation, completion: oneshot::Sender<Result<RuntimeReceipt, RuntimeError>>, admitted: Instant }
-struct CallPending{ticket:CallControlTicket,operation:CallOperation,deadline:Instant,completion:oneshot::Sender<Result<OwnedCallOperationReply,RuntimeError>>}
+struct CreateWork {
+    target: Zeroizing<String>, sdp: Zeroizing<Vec<u8>>, routing: Vec<Property>,
+    timer: super::native_call_lifecycle::NativeCallLifecycleConfig,
+    reply: oneshot::Sender<Result<super::call_control::DialingCall, RuntimeError>>,
+}
+struct CallPending{ticket:CallControlTicket,operation:CallOperation,deadline:Instant,completion:Option<oneshot::Sender<Result<OwnedCallOperationReply,RuntimeError>>>}
 struct CallRetirement{scope:RpcConnectionScope,ticket:CallControlTicket,done:bool}
 impl Drop for CallRetirement{fn drop(&mut self){if !self.done{self.ticket.revoke();self.scope.close();}}}
 struct LogoutPending { id: i32, completion: oneshot::Sender<Result<RuntimeReceipt, RuntimeError>> }
@@ -429,6 +436,17 @@ impl RuntimeCommands {
     pub async fn configure_call_control(&self,owner:&AttemptOwner,scope:&RpcConnectionScope,routing:&[RpcProperty<'_>])->Result<RuntimeReceipt,RuntimeError>{
         if !self.accepts(owner,scope){return Err(RuntimeError::Scope);}
         self.submit(owner,scope,Operation::ConfigureCallControl(logout_properties(routing)?)).await
+    }
+    pub(super) async fn create_call(&self, owner: &AttemptOwner, scope: &RpcConnectionScope, target: &str, sdp: &[u8],
+        timer: super::native_call_lifecycle::NativeCallLifecycleConfig, routing: &[RpcProperty<'_>])
+        -> Result<super::call_control::DialingCall, RuntimeError> {
+        if !self.accepts(owner, scope) { return Err(RuntimeError::Scope); }
+        if target.len() > 16 || sdp.len() > 16_384 { return Err(RuntimeError::InvalidConfiguration); }
+        let (reply, result) = oneshot::channel();
+        let work = CreateWork { target: Zeroizing::new(target.to_owned()), sdp: Zeroizing::new(sdp.to_vec()),
+            timer, routing: Property::capture(routing)?, reply };
+        self.submit(owner, scope, Operation::Create(Box::new(work))).await?;
+        result.await.map_err(|_| RuntimeError::Closed)?
     }
     pub async fn call(&self,owner:&AttemptOwner,scope:&RpcConnectionScope,ticket:&CallControlTicket,operation:CallOperation,properties:&[RpcProperty<'_>])->Result<OwnedCallOperationReply,RuntimeError>{
         if !self.accepts(owner,scope)||!ticket.matches(owner,scope)||operation!=CallOperation::Release&&!ticket.is_live(){return Err(RuntimeError::Scope);}
@@ -660,7 +678,7 @@ impl<I> Actor<I> where I: AsyncRead + AsyncWrite + Unpin + Send + 'static {
                         if pending.completion.is_closed() { return RuntimeError::Cancelled; }
                         if now >= pending.deadline { return RuntimeError::Timeout; }
                     }
-                    if self.call_pending.values().any(|pending|pending.completion.is_closed()||now>=pending.deadline){return RuntimeError::Timeout;}
+                    if self.call_pending.values().any(|pending|pending.completion.as_ref().is_some_and(|tx|tx.is_closed())||now>=pending.deadline){return RuntimeError::Timeout;}
                     if self.pending.values().any(|deadline| now >= *deadline) { return RuntimeError::Timeout; }
                 }
                 received = self.io.as_mut().expect("owned IO").read(&mut read) => {
@@ -694,9 +712,10 @@ impl<I> Actor<I> where I: AsyncRead + AsyncWrite + Unpin + Send + 'static {
         for reply in call_replies{
             let pending=self.call_pending.remove(&reply.request_id()).ok_or(RuntimeError::Protocol)?;
             if !reply.matches(&self.owner,&self.scope)||reply.native_id()!=pending.ticket.native_id()||reply.operation()!=pending.operation{return Err(RuntimeError::Protocol);}
-            if Instant::now()>=pending.deadline||!self.scope.is_open(){let _=pending.completion.send(Err(RuntimeError::Timeout));return Err(RuntimeError::Timeout);}
+            let Some(completion) = pending.completion else { continue; };
+            if Instant::now()>=pending.deadline||!self.scope.is_open(){let _=completion.send(Err(RuntimeError::Timeout));return Err(RuntimeError::Timeout);}
             let result=outcome.and_then(|()|if reply.accepted(){Ok(reply)}else{Err(RuntimeError::CallRejected)});
-            if pending.completion.send(result).is_err(){return Err(RuntimeError::Cancelled);}
+            if completion.send(result).is_err(){return Err(RuntimeError::Cancelled);}
         }
         for reply in self.backend.take_im_replies(){
             let id=reply.request().call_id();let Some(pending)=self.im_pending.remove(&id)else{continue;};self.pending.remove(&id);
@@ -727,7 +746,19 @@ impl<I> Actor<I> where I: AsyncRead + AsyncWrite + Unpin + Send + 'static {
                 if let Some(error) = error { return Err(error); }
             }
         }
-        outcome
+        outcome?;
+        if let Some(ticket) = self.backend.publish_create(Instant::now()) {
+            // Submitted once, caller cancelled before receiving the ID. Only
+            // the original actor can release it. Never retry a create.
+            if ticket.is_live() {
+                let deadline = Instant::now() + self.policy.rpc_timeout;
+                let packets = self.backend.prepare_call(&ticket, CallOperation::Release, &[]).map_err(|_| RuntimeError::Protocol)?;
+                self.send_packets(&packets.packets, None, Some(deadline)).await?;
+                self.pending.insert(packets.call_id, deadline);
+                self.call_pending.insert(packets.call_id, CallPending { ticket, operation: CallOperation::Release, deadline, completion: None });
+            }
+        }
+        Ok(())
     }
     async fn deliver_events(&mut self, events: Vec<OfflineEvent>, unhosting_accepted: &mut bool,call_replies:&mut Vec<OwnedCallOperationReply>) -> Result<(), RuntimeError> {
         let mut visible = Vec::new();
@@ -816,7 +847,7 @@ impl<I> Actor<I> where I: AsyncRead + AsyncWrite + Unpin + Send + 'static {
             if !proof.authorizes(&data.0,now){let _=command.completion.send(Err(RuntimeError::Scope));return Ok(());}
             im_gates.push(proof.gate());let end=data.0.deadline();invite_deadline=Some(invite_deadline.map_or(end,|original|original.min(end)));
         }}
-        if matches!(&command.operation, Operation::PeriodicPoll(..) | Operation::Swap(_, _) | Operation::ClientUserEntry(_)) {
+        if matches!(&command.operation, Operation::PeriodicPoll(..) | Operation::Swap(_, _) | Operation::ClientUserEntry(_) | Operation::Create(_)) {
             let (gates,deadline)=self.backend.im_write_guard();im_gates.extend(gates);
             if let Some(deadline)=deadline{invite_deadline=Some(invite_deadline.map_or(deadline,|original|original.min(deadline)));}
             let (claims, deadline) = self.backend.invite_write_guard(); invite_claims.extend(claims);
@@ -853,7 +884,7 @@ impl<I> Actor<I> where I: AsyncRead + AsyncWrite + Unpin + Send + 'static {
                 }
             }
         }
-        if self.pending.len() >= MAX_PENDING_RPC && matches!(&command.operation, Operation::Login(_, _) | Operation::Bootstrap(_, _) | Operation::PeriodicPoll(..) | Operation::Swap(_, _) | Operation::Call(_,_,_,_) | Operation::GetOffline(_, _) | Operation::ImRead(_) | Operation::WriteReceived(_) | Operation::UserMarkRead(_) | Operation::ImSend(_) | Operation::ClientUserEntry(_)) {
+        if self.pending.len() >= MAX_PENDING_RPC && matches!(&command.operation, Operation::Login(_, _) | Operation::Bootstrap(_, _) | Operation::PeriodicPoll(..) | Operation::Swap(_, _) | Operation::Call(_,_,_,_) | Operation::GetOffline(_, _) | Operation::ImRead(_) | Operation::WriteReceived(_) | Operation::UserMarkRead(_) | Operation::ImSend(_) | Operation::ClientUserEntry(_) | Operation::Create(_)) {
             let _ = command.completion.send(Err(RuntimeError::Backpressure)); return Ok(());
         }
         let is_response = matches!(&command.operation, Operation::CompleteDirect(_, _) | Operation::CompleteCall(_,_,_) | Operation::CompleteOfflineHint(_, _) | Operation::CompleteInvite(_, _) | Operation::CompleteIm(_) | Operation::CompleteImStatus(_));
@@ -910,6 +941,22 @@ impl<I> Actor<I> where I: AsyncRead + AsyncWrite + Unpin + Send + 'static {
                 let result=self.backend.configure_call_control(&borrowed(&routing)).map_err(|_|RuntimeError::InvalidConfiguration);
                 if command.completion.send(result.map(|()|RuntimeReceipt::new(self.owner.clone(),self.scope.clone(),None))).is_err(){return Err(RuntimeError::Cancelled);}
                 return Ok(());
+            }
+            Operation::Create(work) => {
+                if self.common.is_none() || work.reply.is_closed() {
+                    let _ = command.completion.send(Err(RuntimeError::CallNotReady)); return Ok(());
+                }
+                match self.backend.prepare_create(elapsed_ms, &borrowed(&work.routing), &work.target, &work.sdp,
+                    work.timer, native_deadline.ok_or(RuntimeError::Timeout)?, work.reply) {
+                    Ok(packets) => Ok(packets),
+                    Err(error) => {
+                        let reason = match error {
+                            super::arc_protocol::ProtocolError::Batch(super::batch_scheduler::BatchError::Backpressure) => RuntimeError::Backpressure,
+                            _ => RuntimeError::InvalidConfiguration,
+                        };
+                        let _ = command.completion.send(Err(reason)); return Ok(());
+                    }
+                }
             }
             Operation::Call(ticket,operation,properties,reply)=>{
                 if operation==CallOperation::Inform&&!self.backend.call_acknowledgement_ready(&ticket){
@@ -1164,7 +1211,7 @@ impl<I> Actor<I> where I: AsyncRead + AsyncWrite + Unpin + Send + 'static {
         if let Some(work)=send_wait{if !work.permit.submitted()||!work.permit.current(packets.call_id)||work.reply.is_closed(){work.permit.cancel();self.backend.retire_im_send(packets.call_id);let _=work.reply.send(Err(RuntimeError::Cancelled));let _=command.completion.send(Err(RuntimeError::Cancelled));return Err(RuntimeError::Cancelled);}self.pending.insert(packets.call_id,rpc_deadline);self.im_send_pending.insert(packets.call_id,ImSendPending{permit:work.permit,deadline:rpc_deadline,reply:work.reply});if command.completion.send(Ok(RuntimeReceipt::new(self.owner.clone(),self.scope.clone(),Some(packets.call_id)))).is_err(){self.retire_im_sends(Instant::now());return Err(RuntimeError::Cancelled);}return Ok(());}
         if !is_response { self.pending.insert(packets.call_id,rpc_deadline); }
         if let Some((ticket,operation,completion))=call_wait{
-            self.call_pending.insert(packets.call_id,CallPending{ticket,operation,deadline:rpc_deadline,completion});
+            self.call_pending.insert(packets.call_id,CallPending{ticket,operation,deadline:rpc_deadline,completion:Some(completion)});
         }
         if let Some(sequence) = unhosting_sequence {
             self.unhosting_pending = Some(UnhostingPending { sequence, outer_id: packets.call_id,

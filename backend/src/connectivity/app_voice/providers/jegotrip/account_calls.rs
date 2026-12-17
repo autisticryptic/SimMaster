@@ -222,7 +222,11 @@ impl CallService {
                 }
                 self.backend.complete_call(owner,&scope,incoming.ticket(),true,&[]).await.map_err(|_|SCOPE)?;Ok(())
             }
-            CallNoticeKind::Accepted=>{self.backend.complete_call(owner,&scope,incoming.ticket(),true,&[]).await.map_err(|_|SCOPE)?;Ok(())}
+            CallNoticeKind::Accepted=>{
+                self.backend.complete_call(owner,&scope,incoming.ticket(),true,&[]).await.map_err(|_|SCOPE)?;
+                if let Some(ticket) = incoming.control_ticket().filter(|t| t.outbound()) { ticket.deliver_answer(incoming); }
+                Ok(())
+            }
             CallNoticeKind::Invited=>{
                 if !self.ready(){return self.decline_invite(incoming, InviteRejection::NotReady).await;}
                 let Some(ticket)=incoming.control_ticket()else{

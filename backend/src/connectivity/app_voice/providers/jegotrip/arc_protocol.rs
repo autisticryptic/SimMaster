@@ -229,6 +229,14 @@ impl ArcProtocol {
 
     pub(super) fn alive_link(&self)->std::sync::Arc<super::alive_session::AliveLink>{self.rpc.alive_link()}
     pub(super) fn configure_call_control(&mut self,routing:&[RpcProperty<'_>])->Result<(),ProtocolError>{Ok(self.rpc.configure_call_control(routing)?)}
+    pub(super) fn reserve_create(&mut self, target: &str, sdp: &[u8], timer: super::native_call_lifecycle::NativeCallLifecycleConfig)
+        -> Result<super::rpc_calls::CreateAudioCall, ProtocolError> {
+        if !self.native_setup().is_some_and(|setup| setup.native_call_control) { return Err(CodecError::InvalidField.into()); }
+        Ok(self.rpc.reserve_create(target, sdp, timer)?)
+    }
+    pub(super) fn finish_create(&mut self, id: Option<NativeCallId>) -> Option<super::call_control::DialingCall> {
+        self.rpc.finish_create(id)
+    }
     pub(super) fn register_call_notice(&mut self,notice:&super::call_binding::OwnedCallNotice)->Result<Option<CallControlTicket>,ProtocolError>{Ok(self.rpc.register_call_notice(notice)?)}
     pub(super) fn call_acknowledged(&mut self,ticket:&CallControlTicket,accepted:bool)->Result<(),ProtocolError>{Ok(self.rpc.call_acknowledged(ticket,accepted)?)}
     pub(super) fn call_acknowledgement_ready(&self,ticket:&CallControlTicket)->bool{self.rpc.call_acknowledgement_ready(ticket)}
