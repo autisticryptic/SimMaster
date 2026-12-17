@@ -27,6 +27,7 @@ export default function AppInviteNotificationsPane({ lineId, enabled }: { lineId
     <Typography variant="subtitle2">本次连接的来电</Typography>
     {rows.map((row) => <Stack key={row.historyId} spacing={0.25}>
       {row.phase && <Typography variant="body2" fontWeight={600}>{row.phase}</Typography>}
+      {row.failure && <Typography variant="body2" color="warning.main">{row.failure}</Typography>}
       {row.traffic && <Typography variant="body2">{row.traffic}</Typography>}
       <Typography variant="caption" color="text.secondary">原通话记录 {row.historyId} · {row.label}</Typography>
     </Stack>)}
