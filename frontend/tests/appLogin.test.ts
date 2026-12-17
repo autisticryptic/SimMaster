@@ -2,7 +2,29 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { appLoginInput, canSubmitAppLogin, jegotripLoginInput, canSubmitJegotripLogin, emptyAppLoginDraft, validJegotripDeviceId, validPhoneAppUuid, deviceTrustQueryLabel, deviceSyncLabel, callForwardingQueryLabel, localReceiverTaskLabel, appLoginError, appBusinessLabel, appLoginPhase, appLoginNeedsPolling, type AppLoginDraft } from '../src/policies/appLogin.ts'
 import type { AppLoginAttempt } from '../src/api/current.ts'
-import { hostedSmsRows, incomingAnswerLabel, jegotripLines, receiverStatus, rejectedInviteLabel } from '../src/policies/jegotripLines.ts'
+import { hostedSmsRows, incomingAnswerLabel, jegotripLines, offlineSmsLabel, receiverStatus, rejectedInviteLabel } from '../src/policies/jegotripLines.ts'
+
+void test('offline SMS counts belong to the current ready receiver and never echo unknown fields', () => {
+  const receiver = { line_id: 'line', provider_id: 'app_voice', phase: 'hosted', revision: 1, io_cleanup_required: true,
+    incoming_message_ready: true, incoming_call_ready: false, outbound_authorized: false }
+  const progress = { state: 'caught_up' as const, received_sms: 2, cursor: 'private-position', sender: 'private-sender' }
+  const ready = { ...receiver, offline_progress: progress }
+  assert.equal(offlineSmsLabel(ready), '离线短信已同步 · 本次连接补收 2 条')
+  assert.equal(offlineSmsLabel({ ...ready, phase: 'stopped' }), undefined)
+  assert.equal(offlineSmsLabel({ ...ready, reconnect_state: 'scheduled' }), undefined)
+  assert.equal(offlineSmsLabel({ ...ready, incoming_message_ready: false }), undefined)
+  assert.equal(offlineSmsLabel(receiver), undefined)
+  for (const received_sms of [-1, 1.5, NaN, 2 ** 32]) {
+    assert.equal(offlineSmsLabel({ ...receiver, offline_progress: { ...progress, received_sms } }), undefined)
+  }
+  assert.match(offlineSmsLabel({ ...receiver, offline_progress: { state: 'syncing', received_sms: 1 } }) ?? '', /正在补收/)
+  assert.match(offlineSmsLabel({ ...receiver, offline_progress: { state: 'waiting', received_sms: 1 } }) ?? '', /等待服务端/)
+  assert.match(offlineSmsLabel({ ...receiver, offline_progress: { state: 'disabled', received_sms: 0 } }) ?? '', /未开启/)
+  assert.match(offlineSmsLabel({ ...receiver, offline_progress: { state: 'caught_up', received_sms: 0 } }) ?? '', /暂无新增/)
+  const warning = appLoginError('app_account_offline_stream_unsupported private-envelope')
+  assert.match(warning, /补收位置保持不变/)
+  assert.doesNotMatch(warning, /private/)
+})
 
 void test('pre-ring declines show only known reasons from the current hosted run', () => {
   const receiver = { line_id: 'line', provider_id: 'app_voice', phase: 'hosted', revision: 1, io_cleanup_required: true,

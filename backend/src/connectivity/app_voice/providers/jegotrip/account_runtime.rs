@@ -51,6 +51,14 @@ impl AccountBackendFactory for ExplicitNativeFactory {
     }
 }
 
+/// Count only newly committed offline SMS in this connection. Never expose
+/// the provider's position, receiver identity or message bytes here.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+pub struct OfflineProgress {
+    pub state: &'static str,
+    pub received_sms: u32,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct AccountView {
     #[serde(flatten)]
@@ -67,6 +75,8 @@ pub struct AccountView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rejected_invite: Option<super::account_calls::RejectedInvite>,
     pub incoming_message_ready: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offline_progress: Option<OfflineProgress>,
     pub outbound_authorized: bool,
     pub provider_availability: &'static str,
     pub manual_start_required: bool,
@@ -124,7 +134,7 @@ fn view(metadata: AccountMetadata, phase: Phase, cleanup: bool, error: Option<&'
     AccountView { account: metadata, line_kind: "app_account", access: "application_data",
         phase: phase_name(phase), io_cleanup_required: cleanup,
         // A hosted SDK acknowledgement is not verified SMS/call/media support.
-        incoming_call_ready: false, incoming_message_ready: false, outbound_authorized: false,
+        incoming_call_ready: false, incoming_message_ready: false, offline_progress: None, outbound_authorized: false,
         incoming_answer_path: None, active_call_count: None, rejected_invite: None,
         provider_availability: "unsupported", manual_start_required: true, cleanup_on_disconnect: None, cleanup_error: None,
         reconnect_attempt: None, reconnect_state: None, reconnect_error: None, account_alive_state:None, startup_failure:None, startup_tls_detail:None, startup_connect_detail:None, im_user_read_supported:None, im_user_read_recipient_supported:None, im_read_status_supported:None, im_read_status_recipient_supported:None, im_send_supported:None, im_reconciliation_supported:None, user_entry_supported:None, user_entry_uid_local_supported:None, last_error: error }
@@ -227,6 +237,7 @@ struct ManagedRun {
     terminal_observation: Mutex<Option<TerminalObservation>>,
     cleanup_error: Mutex<Option<&'static str>>,
     messaging_readiness: Mutex<Option<MessagingReadiness>>,
+    offline_progress: Mutex<OfflineProgress>,
     calls: Option<Arc<CallService>>,
     controller: AsyncMutex<HostingController>,
     backend: Arc<NativeHostingBackend>,
@@ -482,6 +493,7 @@ impl AccountManager {
         if controller.phase() == Phase::Hosted && run.message_ready(now) {
             snapshot.incoming_message_ready = true;
             snapshot.provider_availability = "available";
+            snapshot.offline_progress = Some(*lock(&run.offline_progress));
         }
         if controller.phase() == Phase::Hosted && run.call_ready(now) {
             snapshot.incoming_call_ready = true;
@@ -719,6 +731,9 @@ impl AccountManager {
         let alive_timeout = config.profile.account_alive.as_ref().and_then(|p| p.outage_timeout_seconds)
             .map(|seconds| Duration::from_secs(u64::from(seconds)));
         let cleanup_on_disconnect = config.cleanup_on_disconnect;
+        let offline_progress = OfflineProgress {
+            state: if config.profile.offline_reception { "syncing" } else { "disabled" }, received_sms: 0,
+        };
         let reconnect = config.reconnect;
         let reconnect_attempt = previous.map_or(1, |(_, attempt)| attempt);
         let call_settings = config.runtime_calls()?;
@@ -737,7 +752,8 @@ impl AccountManager {
             reconnect_task: Mutex::new(None), reconnect_state: Mutex::new(None), reconnect_error: Mutex::new(None),
             cleanup_work: AsyncMutex::new(()), cleanup_changed: tokio::sync::Notify::new(), cleanup_task: AsyncMutex::new(None),
             manual_cleanup: AtomicBool::new(false), terminal_observation: Mutex::new(None), cleanup_error: Mutex::new(None),
-            messaging_readiness: Mutex::new(None), calls, controller: AsyncMutex::new(controller), backend,
+            messaging_readiness: Mutex::new(None), offline_progress: Mutex::new(offline_progress),
+            calls, controller: AsyncMutex::new(controller), backend,
             im_gate,read_status_targets,
             #[cfg(test)]
             im_original_queue_admissions:std::sync::atomic::AtomicUsize::new(0),

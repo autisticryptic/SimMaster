@@ -57,13 +57,17 @@ pub(super) fn initialize_schema(conn: &Connection) -> Result<(), &'static str> {
     tx.commit().map_err(|_| STORAGE)
 }
 
-pub(super) struct CommittedOfflineCursor { owner: AttemptOwner, scope: RpcConnectionScope, next_position: i64, server_position: i64 }
+pub(super) struct CommittedOfflineCursor {
+    owner: AttemptOwner, scope: RpcConnectionScope, next_position: i64, server_position: i64, new_sms: u32,
+}
 impl fmt::Debug for CommittedOfflineCursor { fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { formatter.write_str("CommittedOfflineCursor(<redacted>)") } }
 impl CommittedOfflineCursor {
     pub(super) fn matches(&self, owner: &AttemptOwner, scope: &RpcConnectionScope) -> bool {
         &self.owner == owner && self.scope.matches(scope) && scope.is_open()
     }
     pub(super) fn next_position(&self) -> i64 { self.next_position }
+    pub(super) fn server_position(&self) -> i64 { self.server_position }
+    pub(super) fn new_sms(&self) -> u32 { self.new_sms }
     pub(super) fn more(&self) -> bool { self.next_position <= self.server_position }
 }
 
@@ -126,7 +130,7 @@ impl InboxScope {
             }
         }
         let receiver = self.receiver.as_ref().ok_or(SCOPE)?;
-        let (next_position, events) = database.with_conn(|conn| {
+        let (next_position, new_sms, events) = database.with_conn(|conn| {
             let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(|_| STORAGE)?;
             account_inbox::require_account(&tx, &self.line_id, self.revision)?;
             account_runs::require_live(&tx, &self.line_id, self.revision, &self.nonce)?;
@@ -136,6 +140,7 @@ impl InboxScope {
             if page.requested_position() > current || result.server_position + 1 < current { return Err("app_account_offline_cursor_conflict"); }
             if current >= 0 { compact_prior(&tx, &self.line_id, self.revision, &key, current)?; }
             let mut events = Vec::new();
+            let mut new_sms = 0u32;
             for (record, decoded) in result.records.iter().zip(&decoded) {
                 if record.position < current { continue; } // 已提交的原位置 fence，绝不再投影。
                 let find = |name: &[u8]| decoded.properties.iter().find(|property| property.key == name).map(|property| property.value.to_vec());
@@ -163,6 +168,7 @@ impl InboxScope {
                 if let Some(text) = classified {
                     let notices = self.notifications.as_ref().map_err(|code| *code)?;
                     events.push(account_sms::promote_new(&tx, id, &self.line_id, self.revision, &text, &stamp, notices.as_deref())?);
+                    new_sms += 1;
                 }
             }
             // 原非空集合按最大实际位置+1，空页才使用服务器位置+1；不因 hint 跳过消息。
@@ -176,10 +182,10 @@ impl InboxScope {
                 ON CONFLICT(line_id,revision,identity_key) DO UPDATE SET next_position=MAX(next_position,excluded.next_position)",
                 params![self.line_id, self.revision as i64, key, next]).map_err(|_| STORAGE)?;
             tx.commit().map_err(|_| STORAGE)?;
-            Ok((next, events))
+            Ok((next, new_sms, events))
         })?;
         for event in events { database.publish_committed_app_event(event); }
-        Ok(CommittedOfflineCursor { owner: self.owner.clone(), scope: self.scope.clone(), next_position, server_position: result.server_position })
+        Ok(CommittedOfflineCursor { owner: self.owner.clone(), scope: self.scope.clone(), next_position, server_position: result.server_position, new_sms })
     }
 }
 

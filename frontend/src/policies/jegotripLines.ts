@@ -48,6 +48,20 @@ export function jegotripLines(summaries: JegotripAccountView[], accounts: AppAcc
   return lines
 }
 
+export function offlineSmsLabel(receiver: AppAccountView): string | undefined {
+  if (receiver.phase !== 'hosted' || receiver.incoming_message_ready !== true || receiver.cleanup_error || receiver.reconnect_state === 'scheduled') return
+  const sync = receiver.offline_progress
+  if (!sync || typeof sync !== 'object' || !Object.hasOwn(sync, 'state') || !Object.hasOwn(sync, 'received_sms')) return
+  const count = sync.received_sms
+  if (!Number.isSafeInteger(count) || count < 0 || count > 0xffffffff) return
+  switch (sync.state) {
+    case 'disabled': return count === 0 ? '仅接收在线短信，未开启离线补收' : undefined
+    case 'syncing': return `正在补收离线短信 · 本次连接已补收 ${count} 条`
+    case 'waiting': return `等待服务端更新积压短信 · 本次连接已补收 ${count} 条`
+    case 'caught_up': return count === 0 ? '离线短信已检查，暂无新增' : `离线短信已同步 · 本次连接补收 ${count} 条`
+  }
+}
+
 export function rejectedInviteLabel(receiver: AppAccountView): string | undefined {
   if (receiver.phase !== 'hosted' || receiver.cleanup_error || receiver.reconnect_state === 'scheduled') return
   const event = receiver.rejected_invite

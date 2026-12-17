@@ -410,6 +410,7 @@ export interface AppAccountView {
     received_at_unix_seconds: number
   }
   incoming_message_ready: boolean
+  offline_progress?: { state: 'disabled' | 'syncing' | 'waiting' | 'caught_up'; received_sms: number }
   outbound_authorized: boolean
   last_error?: string
   account_alive_state?: 'absent' | 'disabled' | 'unsupported' | 'starting' | 'registering' | 'registered' | 'retrying' | 'blocked' | 'unapproved' | 'session_invalid' | 'stopped'

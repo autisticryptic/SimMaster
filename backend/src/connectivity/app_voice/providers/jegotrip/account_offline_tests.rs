@@ -108,6 +108,58 @@ async fn racing_offline_hints_only_fetch_the_uncovered_tail_and_never_skip_the_c
 }
 
 #[tokio::test]
+async fn one_hint_covers_multiple_short_pages_and_a_stale_page_waits_for_notification() {
+    tokio::time::timeout(Duration::from_secs(12), Box::pin(async {
+        let cert = Certificates::generate("DNS:fixture.invalid");
+        let database = TempDatabase::new();
+        let factory = Arc::new(QueuedFactory::default());
+        let (mut endpoint, _, _) = peer(&cert, &factory);
+        let manager = AccountManager::with_factory(database.database.clone(), factory);
+        let line = manager.create(offline_config(&cert.root), 100).await.unwrap().account.line_id;
+        let (waiting, checked) = oneshot::channel();
+        let serving = tokio::spawn(async move {
+            endpoint.authenticate().await;
+            endpoint.swap(Some(STATUS_REGISTER), true).await;
+            let first = next_get(&mut endpoint, -1).await;
+            send_hint_and_expect_receipt(&mut endpoint, 800001, 3).await;
+            endpoint.reply(first, &page(&[(1, &message(b"first"))], 1)).await;
+            let second = next_get(&mut endpoint, 2).await;
+            endpoint.reply(second, &page(&[(2, &message(b"second"))], 2)).await;
+            // The only hint arrived before the first page. Keep the target.
+            let third = next_get(&mut endpoint, 3).await;
+            endpoint.reply(third, &page(&[], 2)).await;
+            checked.await.unwrap();
+            // The receipt must precede the next read. A tight loop or a
+            // permanently ignored duplicate notification fails this fixture.
+            send_hint_and_expect_receipt(&mut endpoint, 800002, 3).await;
+            let retry = next_get(&mut endpoint, 3).await;
+            endpoint.reply(retry, &page(&[(3, &message(b"third"))], 3)).await;
+            finish(&mut endpoint).await;
+        });
+        manager.start(&line, 1, unix_now()).await.unwrap();
+        loop {
+            let view = manager.get(&line, unix_now()).await.unwrap();
+            assert!(view.last_error.is_none());
+            if let Some(progress) = view.offline_progress {
+                if progress.state == "waiting" {
+                    assert_eq!(progress.received_sms, 2);
+                    assert!(view.incoming_message_ready);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        waiting.send(()).unwrap();
+        wait_messages(&manager, &line, 3).await;
+        let view = manager.get(&line, unix_now()).await.unwrap();
+        assert_eq!(view.offline_progress, Some(OfflineProgress { state: "caught_up", received_sms: 3 }));
+        let stopped = manager.stop(&line, 1, unix_now()).await.unwrap();
+        assert!(stopped.offline_progress.is_none());
+        serving.await.unwrap();
+    })).await.unwrap();
+}
+
+#[tokio::test]
 async fn matched_tls_offline_pages_and_hint_ack_use_committed_position_before_the_next_request() {
     let cert = Certificates::generate("DNS:fixture.invalid"); let database = TempDatabase::new();
     let factory = Arc::new(QueuedFactory::default()); let (mut endpoint, connector, dropped) = peer(&cert, &factory);
@@ -217,9 +269,12 @@ async fn supervised_disconnect_replays_once_catches_up_then_accepts_online_sms()
         wait_messages(&manager, &line, 2).await;
         assert!(!first_connector.captured_scope_is_open());
         assert!(second_connector.captured_scope_is_open());
-        assert!(manager.get(&line, unix_now()).await.unwrap().incoming_message_ready);
+        let fresh = manager.get(&line, unix_now()).await.unwrap();
+        assert!(fresh.incoming_message_ready);
+        assert_eq!(fresh.offline_progress, Some(OfflineProgress { state: "caught_up", received_sms: 1 }));
         send_online.send(()).unwrap();
         received.await.unwrap();
+        assert_eq!(manager.get(&line, unix_now()).await.unwrap().offline_progress, fresh.offline_progress);
         let rows = manager.messages(&line, 20).unwrap();
         assert_eq!(rows.iter().map(|r| r.message.content.as_str()).collect::<Vec<_>>(), ["live", "missed", "original"]);
         let events = database.database.get_recent_app_events(Some(&line), 20).unwrap();
