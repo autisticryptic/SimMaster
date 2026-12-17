@@ -12,6 +12,24 @@ use super::rpc_stream::{
 use std::fmt;
 
 pub const CONNECT_ENDPOINT_METHOD: &str = "connect.Endpoint.Endpoint";
+pub(super) const CONNECT_DIRECT_METHOD: &[u8] = b"connect.ContentDirect.Content";
+
+pub(super) fn encode_direct_connect(endpoint: &super::media_endpoint::VirtualRoute) -> Result<RpcBytes, CodecError> {
+    let mut writer = Writer::versioned()?;
+    writer.bytes(endpoint.raw())?;
+    writer.u32(0)?;
+    Ok(writer.finish())
+}
+
+pub(super) fn decode_direct_connect(code: u32, body: &[u8]) -> Result<(), CodecError> {
+    if code != 0 { return Err(CodecError::RemoteFailure); }
+    let mut reader = Reader::new(body)?;
+    let accepted = reader.boolean()?;
+    let reason = reader.bytes()?;
+    reader.finish()?;
+    if !accepted || !reason.is_empty() { return Err(CodecError::RemoteFailure); }
+    Ok(())
+}
 
 pub struct EndpointConnectInputs<'a> {
     pub content: &'a [u8],

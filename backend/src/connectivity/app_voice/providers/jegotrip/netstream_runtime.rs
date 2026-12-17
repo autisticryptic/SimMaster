@@ -22,6 +22,7 @@ impl Drop for CancelGuard{fn drop(&mut self){if self.armed{self.scope.close();}}
 pub(super) struct NetstreamPath{
     owner:AttemptOwner,scope:RpcConnectionScope,router:RouterPath,session:ChannelSession,
     incoming:Vec<ScopedRecords>,incoming_bytes:usize,
+    media: Option<Vec<TransportBytes>>,
 }
 impl fmt::Debug for NetstreamPath{fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.write_str("NetstreamPath(<redacted>)")}}
 impl Drop for NetstreamPath{fn drop(&mut self){self.close();}}
@@ -33,22 +34,29 @@ impl NetstreamPath{
     pub fn received_for(&self,owner:&AttemptOwner,scope:&RpcConnectionScope,group:&ScopedRecords)->Option<Instant>{
         if !self.original(owner,scope){return None;}group.received_for(owner,scope,&self.session)
     }
-    pub async fn open(mut router:RouterPath,endpoint:&ReferenceEndpoint,index:usize,deadline:Instant,
-        partial_timeout:Duration)->Result<Self,NetstreamError>{
+    pub fn open(router:RouterPath,endpoint:&ReferenceEndpoint,index:usize,deadline:Instant,
+        partial_timeout:Duration)->impl std::future::Future<Output=Result<Self,NetstreamError>> + '_ {
+        Self::open_reserved(router,endpoint,index,deadline,partial_timeout,None)
+    }
+    pub(super) async fn open_reserved(mut router:RouterPath, endpoint:&ReferenceEndpoint, index:usize,
+        deadline:Instant, partial_timeout:Duration, reserved:Option<super::router_ports::PortLease>) -> Result<Self,NetstreamError> {
         let owner=router.owner();let scope=router.scope();
         let mut cancelled=CancelGuard{scope:scope.clone(),armed:true};
         let now=Instant::now();let end=deadline.min(now.checked_add(MAX_RECORD_WAIT).ok_or(NetstreamError::Configuration)?);
         if now>=end{return Err(NetstreamError::Timeout);}
         if partial_timeout.is_zero()||partial_timeout>MAX_RECORD_WAIT{return Err(NetstreamError::Configuration);}
         let peer=router.connect_peer(&owner,&scope,endpoint,index,end).await?.ok_or(NetstreamError::Scope)?;
-        let lease=router.listen(&owner,&scope,ListenProtocol::Arc,None,false,end).await?.ok_or(NetstreamError::Scope)?;
+        let lease = match reserved {
+            Some(lease) => lease,
+            None => router.listen(&owner,&scope,ListenProtocol::Arc,None,false,end).await?.ok_or(NetstreamError::Scope)?,
+        };
         let clock=router.channel_clock(&owner,&scope,&lease,&peer).ok_or(NetstreamError::Scope)?;
         let mut random=[0u8;6];SystemRandom::new().fill(&mut random).map_err(|_|NetstreamError::Entropy)?;
         let sequence=u16::from_ne_bytes([random[0],random[1]]);let seed=u32::from_ne_bytes([random[2],random[3],random[4],random[5]]);
         let admitted=Instant::now();if admitted>=end{return Err(NetstreamError::Timeout);}
         let session=ChannelSession::for_original(owner.clone(),scope.clone(),clock,&lease,peer,endpoint,sequence,seed,CHANNEL_MTU,end,
             partial_timeout,admitted)?;
-        let mut path=Self{owner,scope,router,session,incoming:Vec::new(),incoming_bytes:0};
+        let mut path=Self{owner,scope,router,session,incoming:Vec::new(),incoming_bytes:0,media:None};
         while !path.session.ready_for(&path.owner,&path.scope){path.step(end).await?;}
         // Complete the peer-facing Start ACK on the same physical IO before
         //returning a Channel-ready owner. This still does not log in the SDK.
@@ -58,6 +66,7 @@ impl NetstreamPath{
         &self.owner==owner&&self.scope.matches(scope)&&self.scope.is_open()
     }
     pub fn close(&mut self){
+        self.media = None;
         self.scope.close();self.session.close();self.incoming.clear();self.incoming_bytes=0;self.router.close();
     }
     #[cfg(test)]
@@ -68,8 +77,31 @@ impl NetstreamPath{
     pub fn records_for<'a>(&self,owner:&AttemptOwner,scope:&RpcConnectionScope,group:&'a ScopedRecords)->Option<&'a [TransportBytes]>{
         if !self.original(owner,scope){return None;}group.records_for(owner,scope,&self.session)
     }
+    pub(super) fn logical_port(&self) -> Option<u16> {
+        self.session.lease().address_for(&self.owner, &self.scope).map(|address| address.port)
+    }
+    pub(super) fn enable_media(&mut self) -> Result<(), NetstreamError> {
+        if !self.ready_for(&self.owner, &self.scope) || self.media.is_some() { return Err(NetstreamError::Scope); }
+        self.media = Some(Vec::new());
+        Ok(())
+    }
+    pub(super) fn drain_media(&mut self) -> Result<Vec<TransportBytes>, NetstreamError> {
+        if !self.ready_for(&self.owner, &self.scope) { return Err(NetstreamError::Scope); }
+        self.media.as_mut().map(std::mem::take).ok_or(NetstreamError::Configuration)
+    }
+    pub(super) async fn send_media(&mut self, packet: &[u8], deadline: Instant) -> Result<(), NetstreamError> {
+        if self.media.is_none() || !self.ready_for(&self.owner, &self.scope) { return Err(NetstreamError::Scope); }
+        let end = self.session.bound_io_deadline(&self.owner, &self.scope, deadline).ok_or(NetstreamError::Scope)?;
+        if !self.router.send_datagram(&self.owner, &self.scope, self.session.lease(), self.session.peer(), 0, 0, packet, end).await? {
+            return Err(NetstreamError::Scope);
+        }
+        self.ingest_pending()
+    }
     fn ingest_pending(&mut self)->Result<(),NetstreamError>{
-        let deliveries=self.router.take_deliveries(&self.owner,&self.scope).ok_or(NetstreamError::Scope)?;
+        let mut deliveries=self.router.take_deliveries(&self.owner,&self.scope).ok_or(NetstreamError::Scope)?;
+        if let Some(queue) = self.media.as_mut() {
+            self.session.split_media(&self.owner, &self.scope, &mut deliveries, queue)?;
+        }
         if let Some(group)=self.session.on_deliveries(&self.owner,&self.scope,&deliveries,Instant::now())?{
             let records=group.records_for(&self.owner,&self.scope,&self.session).ok_or(NetstreamError::Scope)?;
             if !records.is_empty(){

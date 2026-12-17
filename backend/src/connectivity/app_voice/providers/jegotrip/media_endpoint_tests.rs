@@ -10,6 +10,65 @@ use super::super::{
 };
 
 #[test]
+fn alternate_accept_fields_preserve_binary_content_and_refuse_conflicting_routes() {
+    let cert = Certificates::generate("DNS:fixture.invalid");
+    let supplied = profile(&cert.root, "fixture.invalid");
+    let aliases = [RpcProperty { key:b"calleeEp",value:ENDPOINT }, RpcProperty { key:b"rtpGateway.cp",value:CONTENT }];
+    for fields in [aliases.to_vec(), vec![aliases[0],aliases[1],RpcProperty { key:b"content",value:b"" }],
+        vec![aliases[0],aliases[1],RpcProperty { key:b"endpoint",value:ENDPOINT }]] {
+        let (_rpc, _, _, ticket, accepted) = accepted_with_properties(&fields);
+        let plan = MediaEndpointPlan::prepare(&accepted, &ticket, supplied.clone(), 15001).unwrap();
+        assert_endpoint_request(plan.request().unwrap(), CONTENT, 15001);
+    }
+    for conflict in [RpcProperty { key:b"endpoint", value:b"#other:sarc -h 1 -p 2;" },
+        RpcProperty { key:b"content", value:b"different" }] {
+        let (_rpc, _, _, ticket, accepted) = accepted_with_properties(&[aliases[0], aliases[1], conflict]);
+        assert_eq!(MediaEndpointPlan::prepare_mpath(&accepted, &ticket, supplied.clone()).err(), Some(MediaError::Protocol));
+        assert_eq!(MediaEndpointPlan::prepare_routed(&accepted, &ticket, supplied.clone()).err(), Some(MediaError::Protocol));
+    }
+}
+
+#[test]
+fn routed_accept_is_bound_to_one_original_call_and_cannot_become_a_tcp_target() {
+    let cert = Certificates::generate("DNS:fixture.invalid");
+    let supplied = profile(&cert.root, "fixture.invalid");
+    let ep = b"#first:sarc -h 42 -p 98;";
+    let (_rpc, _, account, ticket, accepted) = accepted_context(ep, CONTENT);
+    let (_other_rpc, _, _, other, _) = accepted_context(ep, CONTENT);
+    assert_eq!(MediaEndpointPlan::prepare_routed(&accepted, &other, supplied.clone()).err(), Some(MediaError::Scope));
+    assert_eq!(MediaEndpointPlan::prepare_mpath(&accepted, &ticket, supplied.clone()).err(), Some(MediaError::VirtualRoute));
+    let plan = MediaEndpointPlan::prepare_routed(&accepted, &ticket, supplied.clone()).unwrap();
+    assert_eq!(plan.connection().err(), Some(MediaError::VirtualRoute));
+    assert_eq!(MediaEndpointPlan::prepare_routed(&accepted, &ticket, supplied).err(), Some(MediaError::AlreadyStarted));
+    assert!(plan.routed_request(0).is_err());
+    ticket.revoke();
+    assert!(plan.routed_request(10001).is_err());
+    assert!(account.is_open());
+}
+
+#[test]
+fn content_direct_requires_one_canonical_numeric_route_and_a_matching_success() {
+    use super::super::rpc_endpoint::{encode_direct_connect, decode_direct_connect};
+    let ep = b"#ep:sarc -h 42 -p 98;";
+    let route = VirtualRoute::parse(ep).unwrap();
+    let mut bytes = vec![0, 0, 1, 0, 0];
+    bytes.extend_from_slice(&(ep.len() as u32).to_be_bytes()); bytes.extend_from_slice(ep);
+    bytes.extend_from_slice(&[0;4]);
+    assert_eq!(encode_direct_connect(&route).unwrap().expose_to_transport(), bytes);
+    for malformed in [b"#ep:tcp -h 42 -p 98;".as_slice(), b"#ep:sarc -h 0 -p 98;", b"#ep:sarc -h 65536 -p 98;",
+        b"#ep:sarc -h 42 -p 0;", b"#ep:sarc -h 0x2a -p 98;", b"#ep:sarc -h 42.7 -p 98;",
+        b"#ep:sarc -h host.invalid -p 98;", b"#ep:sarc -h 42 -p 98;sarc -h 12 -p 11;", b"#ep@adapter"] {
+        assert!(VirtualRoute::parse(malformed).is_err());
+    }
+    let ok = [0,1,0,0,0,0];
+    assert!(decode_direct_connect(0, &ok).is_ok());
+    assert!(decode_direct_connect(1, &ok).is_err());
+    for bad in [&[0,0,0,0,0,0][..], &[0,1,0,0,0,1,42], &[0,1,0,0,0,0,0], &ok[..5]] {
+        assert!(decode_direct_connect(0, bad).is_err());
+    }
+}
+
+#[test]
 fn actual_original_accept_is_the_only_endpoint_content_source_and_new_sequence_is_one() {
     let cert = Certificates::generate("DNS:fixture.invalid");
     let (rpc, owner, account, ticket, accepted) = accepted_context(ENDPOINT, CONTENT);

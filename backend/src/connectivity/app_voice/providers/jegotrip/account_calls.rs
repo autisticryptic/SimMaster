@@ -292,9 +292,16 @@ impl CallService {
         let result=if self.settings.native_lifecycle.is_some(){self.accept_control(call,&body).await?}
             else{self.backend.call(call.ticket.owner(),&scope,&call.ticket,CallOperation::Accept,&[RpcProperty{key:b"RseEx.SDP",value:&body}]).await.map_err(call_error)?};
         if !result.accepted()||!self.active(call){return Err("app_account_call_rejected");}
-        let plan=MediaEndpointPlan::prepare_mpath(&result,&call.ticket,self.settings.profile.clone()).map_err(|error|error.code())?;
         let relay=socket.for_peer(&call.ticket,&call.offer,&answer,Some(self.operator.media_metrics())).map_err(|error|error.code())?;
-        let(handle,ready)=audio::spawn(plan,self.settings.connector.clone(),relay).map_err(|error|error.code())?;let handle=Arc::new(handle);
+        let (handle, ready) = if self.settings.content_direct {
+            let router = self.backend.media_profile(&call.ticket).ok_or(SCOPE)?;
+            let plan = MediaEndpointPlan::prepare_routed(&result, &call.ticket, self.settings.profile.clone()).map_err(|e| e.code())?;
+            audio::spawn_routed(plan, router, relay)
+        } else {
+            let plan=MediaEndpointPlan::prepare_mpath(&result,&call.ticket,self.settings.profile.clone()).map_err(|error|error.code())?;
+            audio::spawn(plan,self.settings.connector.clone(),relay)
+        }.map_err(|error|error.code())?;
+        let handle=Arc::new(handle);
         lock(&call.state).media=Some(handle.clone());
         call.changed.notify_waiters();
         let ready=ready.await.map_err(|error|error.code())?;

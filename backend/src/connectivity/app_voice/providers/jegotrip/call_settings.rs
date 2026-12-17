@@ -5,6 +5,7 @@ use super::{media_endpoint::{MediaEndpointProfile, MediaEndpointProfileInputs}, 
 use crate::platform::config::{TrunkIncomingMode, TrunkProfileConfig};
 use std::{fmt, net::IpAddr, sync::Arc, time::Duration};
 pub(super) struct CallSettings {
+    pub content_direct: bool,
     pub profile: Arc<MediaEndpointProfile>, pub connector: Arc<dyn RuntimeConnector>, pub bind_ip: IpAddr, pub trunk: Option<TrunkProfileConfig>,
     pub native_lifecycle:Option<super::native_call_lifecycle::NativeCallPolicy>,
     pub call_notifications:bool,
@@ -12,6 +13,7 @@ pub(super) struct CallSettings {
 impl fmt::Debug for CallSettings { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("CallSettings(<redacted>)") } }
 impl Drop for CallSettings { fn drop(&mut self) { use zeroize::Zeroize; if let Some(trunk) = &mut self.trunk { trunk.secret.zeroize(); } } }
 pub(super) struct Inputs<'a> {
+    pub content_direct: bool,
     pub authority: &'a str, pub root: &'a str, pub enable_sni: bool, pub routing: &'a [RpcProperty<'a>],
     pub features: &'a [&'a [u8]], pub properties: &'a [RpcProperty<'a>], pub key: Option<ConfigDecodeKey>,
     pub connect_timeout: Duration, pub handshake_timeout: Duration, pub partial_timeout: Duration, pub io_timeout: Duration, pub rpc_timeout: Duration,
@@ -41,6 +43,6 @@ impl CallSettings {
             io_timeout: input.io_timeout, rpc_timeout: input.rpc_timeout }).map_err(|_| INVALID)?);
         let connector = Arc::new(TcpRuntimeConnector::new(input.connect_timeout).map_err(|_| INVALID)?);
         let native_lifecycle=input.native_lifecycle.map(super::native_call_lifecycle::NativeCallPolicy::capture).transpose()?;
-        Ok(Self { profile, connector, bind_ip: input.bind_ip, trunk: input.trunk.cloned(),native_lifecycle,call_notifications:input.call_notifications })
+        Ok(Self { profile, connector, content_direct: input.content_direct, bind_ip: input.bind_ip, trunk: input.trunk.cloned(),native_lifecycle,call_notifications:input.call_notifications })
     }
 }
