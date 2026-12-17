@@ -222,6 +222,7 @@ pub struct RuntimeProfile {
     login_routing: Vec<Property>, gateway_uri: Option<Zeroizing<String>>, gateway_metadata: Vec<Property>,
     poll_routing: Vec<Property>, logout_routing: Vec<Property>, incoming: Option<Binding>, offline_reception: bool, client_ex: bool,
     native_receivers: Option<Arc<super::native_receiver::NativeReceiverPolicy>>,
+    idle_poll_timeout: Option<Duration>,
     reference_decode_key: Option<ConfigDecodeKey>, handshake_timeout: Duration, partial_timeout: Duration,
     account_alive:Option<super::alive_profile::AlivePolicy>,
     im_sync:Option<super::im_sync_policy::NativeImSyncConfig>,
@@ -274,6 +275,15 @@ impl RuntimeProfile {
         let policy = super::native_receiver::NativeReceiverPolicy::capture(config).map_err(|_| ProfileError::InvalidConfiguration)?;
         add_bytes(&mut self.byte_length, policy.retained_bytes())?;
         self.native_receivers = Some(policy); Ok(self)
+    }
+    pub(super) fn with_idle_poll_timeout(mut self, millis: Option<u64>) -> Result<Self, ProfileError> {
+        if let Some(ms) = millis {
+            let timeout = Duration::from_millis(ms);
+            if self.common.is_none() || self.native_receivers.is_none() || !(1_000..=60_000).contains(&ms)
+                || timeout < self.rpc_timeout { return Err(ProfileError::InvalidConfiguration); }
+            self.idle_poll_timeout = Some(timeout);
+        }
+        Ok(self)
     }
     pub fn with_call_receiver(mut self,binding:Option<CallIncomingBinding<'_>>)->Result<Self,ProfileError>{
         if self.native_receivers.is_some() && binding.is_some() { return Err(ProfileError::InvalidConfiguration); }
@@ -434,7 +444,7 @@ impl RuntimeProfile {
             login_routing, gateway_uri: if derived_uri{None}else{Some(text(input.gateway_uri, false, &mut total)?)},
             gateway_metadata,
             poll_routing, logout_routing, incoming, offline_reception: false, client_ex: false, reference_decode_key: input.reference_decode_key,
-            native_receivers: None,
+            native_receivers: None, idle_poll_timeout: None,
             handshake_timeout: input.handshake_timeout, partial_timeout: input.partial_timeout,
             account_alive:None,im_sync:None,im_receipts:None,im_user_read:None,im_read_status:None,im_send:None,io_timeout: input.io_timeout, rpc_timeout: input.rpc_timeout, bootstrap, common, common_bootstrap, call_incoming:None,call_control:None,native_call_control:false,byte_length:total,
         })
@@ -1269,6 +1279,7 @@ async fn poll_for_client_ex(attempt: &Arc<Attempt>, profile: &RuntimeProfile) ->
 async fn event_pump(attempt: Arc<Attempt>, profile: Arc<RuntimeProfile>, sender: mpsc::Sender<BackendEvent>, mut events: mpsc::Receiver<RuntimeEvent>) {
     let mut timer = tokio::time::interval(POLL_CADENCE); timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut poll_requested = false;
+    let mut hosted = false;
     let mut last_poll: Option<Instant> = None;
     loop {
         // One bit coalesces hints. A flood cannot postpone a due poll by keeping
@@ -1348,6 +1359,7 @@ async fn event_pump(attempt: Arc<Attempt>, profile: Arc<RuntimeProfile>, sender:
                             if matches!(callback.callback, Callback::Channels { .. }) {
                                 terminal(&sender, &attempt, BackendFailure::Disconnected); return;
                             }
+                            if let Callback::HostingAck { success } = &callback.callback { hosted = *success; }
                             BackendEventPayload::Callback(callback)
                         }
                         OfflineEvent::ClientEx(notice) => {
@@ -1419,13 +1431,13 @@ async fn event_pump(attempt: Arc<Attempt>, profile: Arc<RuntimeProfile>, sender:
                 // to obtain its nested result after the outer ACK retired.
                 // Only serialize poll ADMISSION with starting SDK logout.
                 let _poll_admission = attempt.poll_work.lock().await;
-                let poll = {
+                let idle_timeout = {
                     let state = lock(&attempt.state);
                     #[cfg(test)]
                     if state.polls_paused { continue; }
-                    state.configured && !state.retired && !state.logout_started
+                    if !state.configured || state.retired || state.logout_started { continue; }
+                    if hosted && !state.unregister_started { profile.idle_poll_timeout } else { None }
                 };
-                if !poll { continue; }
                 let commands = match attempt.commands(&attempt.owner, &attempt.scope) {
                     Ok(commands) => commands, Err(_) => { terminal(&sender, &attempt, BackendFailure::Disconnected); return; }
                 };
@@ -1433,7 +1445,7 @@ async fn event_pump(attempt: Arc<Attempt>, profile: Arc<RuntimeProfile>, sender:
                 let result = if poll_requested {
                     commands.poll(&attempt.owner, &attempt.scope, &routing).await
                 } else {
-                    commands.periodic_poll(&attempt.owner, &attempt.scope, &routing).await
+                    commands.periodic_poll(&attempt.owner, &attempt.scope, &routing, idle_timeout).await
                 };
                 match result {
                     Ok(receipt) if receipt.matches(&attempt.owner, &attempt.scope) => {

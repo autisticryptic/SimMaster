@@ -161,7 +161,7 @@ async fn native_idle_ticks_share_one_request_but_explicit_wake_and_registration_
         handle.configure(&original, &scope, 7, None).await.unwrap();
         let commands = handle.command_handle();
         for _ in 0..8 {
-            let receipt = commands.periodic_poll(&original, &scope, &[]).await.unwrap();
+            let receipt = commands.periodic_poll(&original, &scope, &[], None).await.unwrap();
             assert_eq!(receipt.call_id, Some(2));
         }
         assert_eq!(commands.poll(&original, &scope, &[]).await.unwrap().call_id, Some(3));
