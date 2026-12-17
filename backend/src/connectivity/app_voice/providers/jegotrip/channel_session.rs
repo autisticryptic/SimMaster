@@ -87,9 +87,10 @@ impl ChannelSession {
             permit: self.claim.permit(&self.owner, &self.scope, &self.clock).ok_or(SessionError::Scope)? })
     }
     pub fn ready_for(&self, owner: &AttemptOwner, scope: &RpcConnectionScope) -> bool { self.original(owner, scope) && self.core.ready() }
-    pub(super) fn enable_media_probes(&mut self, owner: &AttemptOwner, scope: &RpcConnectionScope) -> Result<(), SessionError> {
+    pub(super) fn enable_idle_probes(&mut self, owner: &AttemptOwner, scope: &RpcConnectionScope,
+        mode: super::reliable_channel::ProbeMode) -> Result<(), SessionError> {
         if !self.ready_for(owner, scope) { return Err(SessionError::Scope); }
-        Ok(self.core.enable_media_probes(Instant::now())?)
+        Ok(self.core.enable_idle_probes(mode, Instant::now())?)
     }
     pub fn has_queued(&self, owner: &AttemptOwner, scope: &RpcConnectionScope) -> bool { self.original(owner, scope) && self.core.has_queued() }
     pub fn peer(&self) -> &PeerBinding { &self.peer }

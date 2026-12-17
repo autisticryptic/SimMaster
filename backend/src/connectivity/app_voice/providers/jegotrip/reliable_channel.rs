@@ -17,7 +17,14 @@ const MAX_BYTES: usize = 1024 * 1024;
 const MAX_RECORDS: usize = 256;
 const MAX_WAIT: Duration = Duration::from_secs(30);
 const PROBE_MAGIC: [u8; 4] = [0x89, 0x87, 0x22, 0x83];
-const MEDIA_PROBE_INTERVAL: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy)]
+pub(super) enum ProbeMode { Media, Receiver }
+impl ProbeMode {
+    fn interval(self) -> Duration {
+        Duration::from_secs(match self { Self::Media => 1, Self::Receiver => 3 })
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ChannelError { Configuration, Protocol, Unsupported, Window, Timeout, ClockRollback, PeerReset, Closed }
@@ -57,7 +64,7 @@ pub(super) struct ChannelCore {
     seen: BTreeSet<u64>, wire_hashes: BTreeMap<u64, Fingerprint>, root_hashes: BTreeMap<u64, Fingerprint>,
     received: BTreeMap<u64, ReceivedRoot>, records: Records, partial_end: Option<Instant>, gap_end: Option<Instant>,
     ack_pending: bool, reset_reply: Option<u16>, rto: Duration, closed: bool,
-    media_probe_at: Option<Instant>,
+    idle_probe: Option<(ProbeMode, Instant)>,
 }
 impl fmt::Debug for ChannelCore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("ChannelCore")
@@ -81,23 +88,26 @@ impl ChannelCore {
             sent: BTreeMap::new(), roots, queued: VecDeque::new(), start_rx: None, highest_rx: None, delivered_rx: None,
             seen: BTreeSet::new(), wire_hashes: BTreeMap::new(), root_hashes: BTreeMap::new(), received: BTreeMap::new(),
             records: Records::default(), partial_end: None, gap_end: None, ack_pending: false, reset_reply: None,
-            rto: Duration::from_millis(200), closed: false, media_probe_at: None })
+            rto: Duration::from_millis(200), closed: false, idle_probe: None })
     }
     pub fn ready(&self) -> bool { !self.closed && self.start_acked && self.start_rx.is_some() }
-    /// Only the two dedicated, established media channels opt into periodic
-    /// ACKs. A probe is never a record, an RPC or a delivery confirmation.
-    pub(super) fn enable_media_probes(&mut self, now: Instant) -> Result<(), ChannelError> {
+    /// Only established paths opt in. An idle ACK is never a record, an RPC
+    /// or a delivery confirmation, and cannot renew any hard deadline.
+    pub(super) fn enable_idle_probes(&mut self, mode: ProbeMode, now: Instant) -> Result<(), ChannelError> {
         self.tick(now)?;
-        if !self.ready() || self.media_probe_at.is_some() { return Err(ChannelError::Configuration); }
-        self.media_probe_at = Some(now + MEDIA_PROBE_INTERVAL);
+        if !self.ready() || self.idle_probe.is_some() { return Err(ChannelError::Configuration); }
+        self.idle_probe = Some((mode, now + mode.interval()));
         Ok(())
+    }
+    fn defer_probe(&mut self) {
+        if let Some((mode, at)) = &mut self.idle_probe { *at = self.last_now + mode.interval(); }
     }
     pub fn has_queued(&self) -> bool { !self.closed && !self.queued.is_empty() }
     pub fn close(&mut self) {
         self.closed = true; self.sent.clear(); self.roots.clear(); self.queued.clear(); self.received.clear();
         self.seen.clear(); self.wire_hashes.clear(); self.root_hashes.clear(); self.records.close();
         self.partial_end = None; self.gap_end = None; self.ack_pending = false; self.reset_reply = None;
-        self.media_probe_at = None;
+        self.idle_probe = None;
     }
     pub fn has_partial(&self) -> bool { self.records.has_partial() || !self.received.is_empty() }
     pub fn set_echoed_delay(&mut self, milliseconds: Option<u16>) {
@@ -136,7 +146,7 @@ impl ChannelCore {
     pub fn next_wake(&self) -> Option<Instant> {
         if self.closed { return None; }
         let mut end = self.hard_deadline();
-        if let Some(at) = self.media_probe_at { end = Some(end.map_or(at, |old| old.min(at))); }
+        if let Some((_, at)) = self.idle_probe { end = Some(end.map_or(at, |old| old.min(at))); }
         if self.ack_pending || self.reset_reply.is_some() || self.ready() && !self.queued.is_empty() && self.roots.len() < MAX_PENDING {
             return Some(self.last_now);
         }
@@ -194,7 +204,7 @@ impl ChannelCore {
         self.next_tx = self.next_tx.checked_add(1).ok_or(ChannelError::Window)?;
         self.sent.insert(sequence, root);
         let floor = self.next_tx.saturating_sub(HISTORY); self.sent.retain(|key, _| *key >= floor);
-        if self.media_probe_at.is_some() { self.media_probe_at = Some(self.last_now + MEDIA_PROBE_INTERVAL); }
+        self.defer_probe();
         self.ack_pending = false; Ok(bytes)
     }
     pub fn next_packet(&mut self, now: Instant) -> Result<Option<TransportBytes>, ChannelError> {
@@ -244,14 +254,14 @@ impl ChannelCore {
             }
         }
         if self.ack_pending && self.start_rx.is_some() { return Ok(Some(self.frame(PacketKind::Probe, 0, &PROBE_MAGIC, None)?)); }
-        if self.media_probe_at.is_some_and(|at| now >= at) {
+        if self.idle_probe.is_some_and(|(_, at)| now >= at) {
             // Leave room for required ACKs and the next DATA reference even
             // during very long silence. Never evict a live root for a pulse.
             let oldest = self.roots.keys().next().copied().unwrap_or(self.last_data_tx).min(self.last_data_tx);
             if self.next_tx.saturating_sub(oldest) < HISTORY - 64 {
                 return Ok(Some(self.frame(PacketKind::Probe, 0, &[], None)?));
             }
-            self.media_probe_at = Some(now + MEDIA_PROBE_INTERVAL);
+            self.defer_probe();
         }
         Ok(None)
     }
@@ -339,10 +349,10 @@ impl ChannelCore {
         if packet.kind == PacketKind::Fec { return Err(ChannelError::Unsupported); }
         let (original, back) = native_channel::original_packet_distance(&packet)?;
         if original.kind == PacketKind::Probe {
-            // Bare ACKs are used on established media streams. The reserved
+            // Bare ACKs are used on established opt-in streams. The reserved
             // reset marker above and all other probe formats remain strict.
-            let media_ack = self.media_probe_at.is_some() && self.ready() && original.data_gap == 0 && original.body.is_empty();
-            if !media_ack { Self::validate_probe(&original)?; }
+            let idle_ack = self.idle_probe.is_some() && self.ready() && original.data_gap == 0 && original.body.is_empty();
+            if !idle_ack { Self::validate_probe(&original)?; }
         }
         if original.kind == PacketKind::Start && original.data_gap != 0 { return Err(ChannelError::Protocol); }
         if back >= 0x4000 { return Err(ChannelError::Window); }

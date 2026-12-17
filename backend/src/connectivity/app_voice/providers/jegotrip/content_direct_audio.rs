@@ -6,7 +6,7 @@ use crate::connectivity::app_voice::providers::jegotrip::{
     netstream_runtime::{NetstreamError, NetstreamPath}, router_ports::{ListenProtocol, PortLease},
     router_runtime::{RouterIoError, RouterPath}, rpc_endpoint::{self, CONNECT_DIRECT_METHOD},
     rpc_envelope::{decode_reply, encode_request}, rpc_stream::{CodecError, RpcProperty},
-    runtime_backend::RuntimeProfile, transport_packets::TransportBytes,
+    reliable_channel::ProbeMode, runtime_backend::RuntimeProfile, transport_packets::TransportBytes,
 };
 
 const DIRECT_ID: i32 = 2;
@@ -117,8 +117,8 @@ async fn connect(plan: &mut MediaEndpointPlan, profile: &RuntimeProfile, end: In
     direct.drain_media().map_err(common_error)?;
     // Both channels need their own ACK-only maintenance even in silence.
     // The forward loop pumps their existing bounded flush paths every 10 ms.
-    endpoint.enable_media_probes().map_err(common_error)?;
-    direct.enable_media_probes().map_err(common_error)?;
+    endpoint.enable_idle_probes(ProbeMode::Media).map_err(common_error)?;
+    direct.enable_idle_probes(ProbeMode::Media).map_err(common_error)?;
     service(plan, &mut endpoint, end).await?;
     Ok((Channels { endpoint, direct }, accepted))
 }

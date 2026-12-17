@@ -97,7 +97,7 @@ fn netstream_error(error:NetstreamError)->RuntimeError{match error{
     NetstreamError::Session(super::super::channel_session::SessionError::Channel(super::super::reliable_channel::ChannelError::Timeout))=>RuntimeError::Timeout,
     _=>RuntimeError::Protocol,
 }}
-fn common_error(error:CommonIoError)->RuntimeError{match error{
+pub(super) fn common_error(error:CommonIoError)->RuntimeError{match error{
     CommonIoError::Scope=>RuntimeError::Closed,CommonIoError::Timeout|CommonIoError::Packet(CommonError::Timeout)|CommonIoError::Control(ControlError::Timeout)=>RuntimeError::Timeout,
     CommonIoError::Configuration=>RuntimeError::InvalidConfiguration,CommonIoError::Control(ControlError::RemoteReleased)=>RuntimeError::Closed,
     CommonIoError::Netstream(error)=>netstream_error(error),_=>RuntimeError::Protocol,

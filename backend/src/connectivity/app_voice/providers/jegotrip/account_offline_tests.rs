@@ -156,6 +156,90 @@ async fn matched_tls_offline_pages_and_hint_ack_use_committed_position_before_th
 }
 
 #[tokio::test]
+async fn supervised_disconnect_replays_once_catches_up_then_accepts_online_sms() {
+    use super::super::account_config::ReconnectPolicy;
+    tokio::time::timeout(Duration::from_secs(24), Box::pin(async {
+        let cert = Certificates::generate("DNS:fixture.invalid");
+        let database = TempDatabase::new();
+        let factory = Arc::new(QueuedFactory::default());
+        let (mut first, first_connector, retired) = peer(&cert, &factory);
+        let (mut second, second_connector, closed) = peer(&cert, &factory);
+        let manager = Arc::new(AccountManager::with_factory(database.database.clone(), factory.clone()));
+        manager.enable_reconnect_supervisor();
+        let mut config = offline_config(&cert.root);
+        config.cleanup_on_disconnect = true;
+        config.reconnect = Some(ReconnectPolicy { max_attempts: 3, initial_delay_ms: 1000, max_delay_ms: 2000 });
+        let line = manager.create(config, unix_now()).await.unwrap().account.line_id;
+        let (disconnect, release) = oneshot::channel();
+        let (caught_up, resumed) = oneshot::channel();
+        let (send_online, ready) = oneshot::channel();
+        let (acked, received) = oneshot::channel();
+        let serving = tokio::spawn(async move {
+            let one = message(b"original");
+            first.authenticate().await;
+            first.swap(Some(STATUS_REGISTER), true).await;
+            let id = next_get(&mut first, -1).await;
+            first.reply(id, &page(&[(1, &one)], 1)).await;
+            release.await.unwrap();
+            drop(first);
+
+            second.authenticate().await;
+            assert!(retired.load(Ordering::SeqCst));
+            second.swap(Some(STATUS_REGISTER), true).await;
+            let id = next_get(&mut second, -1).await;
+            second.reply(id, &page(&[(1, &one)], 2)).await;
+            let id = next_get(&mut second, 2).await;
+            let mut sms = Writer::new();
+            sms.bytes(b"Sip.Request").unwrap();
+            sms.properties(&[
+                RpcProperty { key: b"MtcSmgwMessageFromKey", value: b"fixture-sender" },
+                RpcProperty { key: b"MtcSmgwMessageKey", value: b"missed" },
+            ]).unwrap();
+            sms.bytes(b"").unwrap();
+            let tail = sms.finish();
+            second.reply(id, &page(&[(2, tail.expose_to_transport())], 2)).await;
+            caught_up.send(()).unwrap();
+            ready.await.unwrap();
+            second.incoming_with_fields(91, b"Sip.Request", b"live", Some(b"fixture-sender"), None).await;
+            let packet = next_non_poll(&mut second).await;
+            assert_eq!(packet.kind, CallKind::Reply);
+            let reply = decode_reply(packet.payload.expose_to_transport()).unwrap();
+            assert_eq!(reply.call_id, 91);
+            assert_eq!(reply.result_stream, &[0, 1, 0, 0, 0, 0]);
+            acked.send(()).unwrap();
+            finish(&mut second).await;
+        });
+        manager.start(&line, 1, unix_now()).await.unwrap();
+        wait_messages(&manager, &line, 1).await;
+        assert_eq!(manager.get(&line, unix_now()).await.unwrap().phase, "hosted");
+        disconnect.send(()).unwrap();
+        resumed.await.unwrap();
+        wait_messages(&manager, &line, 2).await;
+        assert!(!first_connector.captured_scope_is_open());
+        assert!(second_connector.captured_scope_is_open());
+        assert!(manager.get(&line, unix_now()).await.unwrap().incoming_message_ready);
+        send_online.send(()).unwrap();
+        received.await.unwrap();
+        let rows = manager.messages(&line, 20).unwrap();
+        assert_eq!(rows.iter().map(|r| r.message.content.as_str()).collect::<Vec<_>>(), ["live", "missed", "original"]);
+        let events = database.database.get_recent_app_events(Some(&line), 20).unwrap();
+        for kind in ["app_voice.inbox_stored", "sms.received"] {
+            assert_eq!(events.iter().filter(|event| event.event_type == kind).count(), 3);
+        }
+        let cursor: i64 = database.database.with_conn(|conn| conn.query_row(
+            "SELECT next_position FROM app_voice_offline_cursors WHERE line_id=?1", [&line], |row| row.get(0)
+        ).map_err(|_| "fixture")).unwrap();
+        assert_eq!(cursor, 3);
+        assert!(!manager.stop(&line, 1, unix_now()).await.unwrap().io_cleanup_required);
+        serving.await.unwrap();
+        assert!(closed.load(Ordering::SeqCst));
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+        assert_eq!(factory.build_count(), 2);
+        assert_eq!(manager.get(&line, unix_now()).await.unwrap().phase, "stopped");
+    })).await.unwrap();
+}
+
+#[tokio::test]
 async fn reopened_receiver_skips_replayed_page_and_fetches_next_committed_position_once() {
     let cert = Certificates::generate("DNS:fixture.invalid");
     let database = TempDatabase::new();

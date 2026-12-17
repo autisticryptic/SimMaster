@@ -35,9 +35,9 @@ impl CommonPath{
     pub fn scope(&self)->RpcConnectionScope{self.scope.clone()}
     pub fn owner(&self)->AttemptOwner{self.owner.clone()}
     pub(super) fn logical_port(&self) -> Option<u16> { self.stream.logical_port() }
-    pub(super) fn enable_media_probes(&mut self) -> Result<(), CommonIoError> {
+    pub(super) fn enable_idle_probes(&mut self, mode: super::reliable_channel::ProbeMode) -> Result<(), CommonIoError> {
         if !self.original(&self.owner, &self.scope) { return Err(CommonIoError::Scope); }
-        Ok(self.stream.enable_media_probes()?)
+        Ok(self.stream.enable_idle_probes(mode)?)
     }
     pub(super) fn enable_media(&mut self) -> Result<(), CommonIoError> { Ok(self.stream.enable_media()?) }
     pub(super) fn drain_media(&mut self) -> Result<Vec<TransportBytes>, CommonIoError> { Ok(self.stream.drain_media()?) }
