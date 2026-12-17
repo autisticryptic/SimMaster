@@ -34,12 +34,18 @@ async fn real_trunk(native_hangup:bool){
         assert_eq!(payload.expose_to_transport(),native_up);passed.send(()).unwrap();peer.eof().await;
     }).await});
     bounded(manager.start(&account.line_id,account.revision,100)).await.unwrap();ready(&manager,&account.line_id).await;let link=manager.call_operator(&account.line_id).await.unwrap();
+    let idle = manager.get(&account.line_id, 100).await.unwrap();
+    assert_eq!(idle.incoming_answer_path, Some("trunk_listening"));
+    assert_eq!(idle.active_call_count, Some(0));
+    let public = serde_json::to_string(&idle).unwrap();
+    assert!(!public.contains("127.0.0.1") && !public.contains("incoming_binding"));
     go.send(()).unwrap();let(invite,sip_addr)=sip_frame_from(&asterisk).await;assert!(invite.starts_with(b"INVITE sip:6108@127.0.0.1:"));assert_eq!(sip_addr.port(),sip_port);
     let offered=PlainAudioOffer::trunk(sip_frame::body(&invite),true).unwrap().endpoint().unwrap();assert!(sip_frame::body(&invite).windows(12).any(|window|window==b"a=rtcp-mux\r\n"));
     let via=sip_frame::header_value(&invite,"Via").unwrap();let from=sip_frame::header_value(&invite,"From").unwrap();assert!(from.contains("sip:fixture-caller@app-account.invalid"));let to=sip_frame::header_value(&invite,"To").unwrap();let call_id=sip_frame::header_value(&invite,"Call-ID").unwrap();let cseq=sip_frame::header_value(&invite,"CSeq").unwrap();
     let answer=sdp(rtp_peer.local_addr().unwrap());let response=format!("SIP/2.0 200 OK\r\nVia: {via}\r\nFrom: {from}\r\nTo: {to};tag=fixture-pbx\r\nCall-ID: {call_id}\r\nCSeq: {cseq}\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{}",answer.len(),std::str::from_utf8(&answer).unwrap());
     asterisk.send_to(response.as_bytes(),sip_addr).await.unwrap();let(ack,_)=sip_frame_from(&asterisk).await;assert!(ack.starts_with(b"ACK sip:"));assert_eq!(bounded(local_seen).await.unwrap(),offered);
     let call=bounded(async{loop{if let Some(call)=manager.calls(&account.line_id).await.unwrap().into_iter().find(|call|call.phase=="connected"){return call;}tokio::task::yield_now().await;}}).await;assert!(call.media_active);
+    assert_eq!(manager.get(&account.line_id, 100).await.unwrap().active_call_count, Some(1));
     let mut bytes=[0;4096];let(count,source)=bounded(rtp_peer.recv_from(&mut bytes)).await.unwrap();assert_eq!(source,offered);assert_eq!(&bytes[..count],down);rtp_peer.send_to(&up,offered).await.unwrap();bounded(saw_audio).await.unwrap();
     // Same valid SIP peer still cannot turn basic receive readiness into an
     // outbound SDK call or paid IMS/CS fallback.
@@ -108,6 +114,7 @@ async fn ringing_disconnect_sends_original_asterisk_cancel_before_opt_in_trunk_s
     }}).await;
     assert_eq!(ended.phase, "disconnected"); assert_eq!(ended.cleanup_on_disconnect, Some(true)); assert!(ended.cleanup_error.is_none());
     assert!(!ended.incoming_call_ready && !ended.incoming_message_ready && !ended.outbound_authorized);
+    assert_eq!((ended.incoming_answer_path, ended.active_call_count), (None, None));
     bounded(sdk_task).await.unwrap(); assert!(dropped.load(Ordering::SeqCst)); assert!(service.resources_released());
     assert!(!link.has_trunk_consumer()); assert!(link.trunk_local_ip().is_none());
     let row = temp.database.get_call_by_id(view.history_id).unwrap().unwrap(); assert!(!row.answered && row.end_time.is_some());

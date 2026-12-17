@@ -2,7 +2,20 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { appLoginInput, canSubmitAppLogin, jegotripLoginInput, canSubmitJegotripLogin, emptyAppLoginDraft, validJegotripDeviceId, validPhoneAppUuid, deviceTrustQueryLabel, deviceSyncLabel, callForwardingQueryLabel, localReceiverTaskLabel, appLoginError, appBusinessLabel, appLoginPhase, appLoginNeedsPolling, type AppLoginDraft } from '../src/policies/appLogin.ts'
 import type { AppLoginAttempt } from '../src/api/current.ts'
-import { hostedSmsRows, jegotripLines, receiverStatus } from '../src/policies/jegotripLines.ts'
+import { hostedSmsRows, incomingAnswerLabel, jegotripLines, receiverStatus } from '../src/policies/jegotripLines.ts'
+
+void test('hosted answering path separates local availability, call activity and outbound permission', () => {
+  const receiver = { line_id: 'line', provider_id: 'app_voice', phase: 'hosted', revision: 1, io_cleanup_required: true,
+    incoming_message_ready: true, incoming_call_ready: true, outbound_authorized: false }
+  assert.equal(incomingAnswerLabel(receiver), undefined)
+  assert.equal(incomingAnswerLabel({ ...receiver, incoming_answer_path: 'external_rtp', active_call_count: 0 }), '需外部 RTP 接听端 · 线路空闲')
+  assert.equal(incomingAnswerLabel({ ...receiver, incoming_answer_path: 'trunk_listening', active_call_count: 2 }), '静态 Trunk 已监听 · 线路占用中（2 路）')
+  assert.equal(incomingAnswerLabel({ ...receiver, incoming_answer_path: 'trunk_registered', active_call_count: -1 }), 'Trunk 已注册 · 占用状态未知')
+  assert.match(incomingAnswerLabel({ ...receiver, incoming_answer_path: 'trunk_degraded' }) ?? '', /连接异常/)
+  assert.match(incomingAnswerLabel({ ...receiver, incoming_answer_path: 'trunk_registered', incoming_call_ready: false }) ?? '', /未就绪/)
+  assert.equal(incomingAnswerLabel({ ...receiver, incoming_answer_path: 'trunk_registered', phase: 'stopped' }), undefined)
+  assert.equal(incomingAnswerLabel({ ...receiver, incoming_answer_path: 'external_rtp', reconnect_state: 'scheduled' }), undefined)
+})
 
 void test('hosted SMS displays only classified incoming records from the selected receiver', () => {
   const sms = { id: 1, line_id: 'line-a', transport: 'app_voice', classification: 'smgw_text', direction: 'incoming',
