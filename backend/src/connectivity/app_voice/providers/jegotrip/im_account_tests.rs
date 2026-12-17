@@ -23,7 +23,10 @@ fn message(rpc:i32,index:i64,valid:bool)->Vec<u8>{
     let mut args=Writer::versioned().unwrap();args.bytes(n::im_data::MORE_MESSAGE_KIND).unwrap();args.properties(&[RpcProperty{key:b"Box",value:b"P2P/1_2"}]).unwrap();args.bytes(raw.finish().expose_to_transport()).unwrap();direct(rpc,n::rpc_incoming::ONLINE_MESSAGE_METHOD.as_bytes(),args.finish().expose_to_transport(),b"MessageReceiver",None)
 }
 async fn next_reply(peer:&mut CommonPeer,id:i32,accepted:bool){
-    loop{let p=peer.next().await.unwrap();if p[0]==1{let r=decode_reply(&p[1..]).unwrap();assert_eq!(r.call_id,id);assert_eq!(r.result_code,0);assert_eq!(r.result_stream,if accepted{[0,1,0,0,0,0]}else{[0;6]},"unexpected receipt for fixture RPC {id}");return;}
+    assert_eq!(receipt_id(peer,accepted).await,id);
+}
+async fn receipt_id(peer:&mut CommonPeer,accepted:bool)->i32{
+    loop{let p=peer.next().await.unwrap();if p[0]==1{let r=decode_reply(&p[1..]).unwrap();assert_eq!(r.result_code,0);assert_eq!(r.result_stream,if accepted{[0,1,0,0,0,0]}else{[0;6]},"unexpected receipt for fixture RPC {}",r.call_id);return r.call_id;}
         let request=decode_request(&p[1..]).unwrap();assert_eq!(request.method,n::rpc_batch::SWAP_CALLS_METHOD.as_bytes(),"IM consumes original inbound data, not fabricated reads/outbound sends");let mut r=Reader::versioned(request.arguments).unwrap();assert_eq!(r.bytes().unwrap(),b"fixture-user");assert_eq!(r.bytes().unwrap(),b"fixture-original-selector");let payload=n::rpc_batch::read_payload(&mut r).unwrap();assert!(payload.results.is_empty());peer.send(&[reply(request.call_id,&n::runtime_backend::tests::swap_result(None,true,payload.fields))]).await;
     }
 }
@@ -34,7 +37,19 @@ async fn scenario(mode:u8){
     let serving=tokio::spawn(async move{bounded(async move{
         let mut peer=CommonPeer::open(listener,server).await;let p=peer.next().await.unwrap();let login=decode_request(&p[1..]).unwrap();peer.send(&[reply(login.call_id,&login_result())]).await;let(_,status)=hosting_call(&mut peer).await;assert_eq!(status,b"4");wait.await.unwrap();
         if mode==1{peer.send(&[message(91,0x1_2345_6789,true)]).await;next_reply(&mut peer,91,true).await;peer.send(&[hint(92,0xf123_4567_89ab_cdef,0x1_2345_6789)]).await;next_reply(&mut peer,92,true).await;}
-        else{peer.send(&[hint(91,0xf123_4567_89ab_cdef,0x1_2345_6789)]).await;if mode!=2{peer.send(&[message(92,0x1_2345_6789,mode!=3)]).await;next_reply(&mut peer,92,mode!=3).await;}next_reply(&mut peer,91,mode<2).await;}
+        else {
+            peer.send(&[hint(91,0xf123_4567_89ab_cdef,0x1_2345_6789)]).await;
+            if mode == 3 {
+                // The 100 ms hint expiry may precede the malformed payload's
+                // rejection. Require both distinct negative replies either way.
+                peer.send(&[message(92,0x1_2345_6789,false)]).await;
+                let mut rejected = [receipt_id(&mut peer,false).await, receipt_id(&mut peer,false).await];
+                rejected.sort_unstable(); assert_eq!(rejected, [91, 92]);
+            } else {
+                if mode != 2 { peer.send(&[message(92,0x1_2345_6789,true)]).await; next_reply(&mut peer,92,true).await; }
+                next_reply(&mut peer,91,mode<2).await;
+            }
+        }
         assert_eq!(count(&db),i64::from(mode<2));ready.send(()).unwrap();send_replay.await.unwrap();
         if mode<2{peer.send(&[message(93,0x1_2345_6789,true),hint(94,0xf123_4567_89ab_cdef,0x1_2345_6789)]).await;next_reply(&mut peer,93,true).await;next_reply(&mut peer,94,true).await;assert_eq!(count(&db),1);}
         done.send(()).unwrap();stopping.await.unwrap();finish_account(&mut peer).await;

@@ -5,6 +5,7 @@ import { incomingAnswerLabel, offlineSmsLabel, receiverStatus, rejectedInviteLab
 import AppCallNotificationsPane from './AppCallNotificationsPane'
 import AppInviteNotificationsPane from './AppInviteNotificationsPane'
 import HostedSmsInbox from './HostedSmsInbox'
+import HostedDialer from './HostedDialer'
 
 type Props = { line: JegotripLine; state: ReturnType<typeof useJegotripLines>; onLogin: () => void; onSettings: () => void }
 
@@ -66,7 +67,8 @@ export default function AppAccountsPanel({ line, state, onLogin, onSettings }: P
         {receiver && <>
           <Typography variant="caption" color="text.secondary">停止接收仅注销本客户端，保留服务端托管和呼转设置。</Typography>
           <AppCallNotificationsPane lineId={receiver.line_id} />
-          {current && receiver.incoming_call_ready && <AppInviteNotificationsPane key={`${receiver.line_id}:${receiver.revision}`} lineId={receiver.line_id} enabled />}
+          {current && receiver.manual_outbound_enabled === true && <HostedDialer key={`dial:${receiver.line_id}:${receiver.revision}`} lineId={receiver.line_id} revision={receiver.revision} busy={busy || !!receiver.active_call_count} />}
+          {current && receiver.incoming_call_ready && <AppInviteNotificationsPane key={`${receiver.line_id}:${receiver.revision}`} lineId={receiver.line_id} enabled revision={receiver.manual_outbound_enabled ? receiver.revision : undefined} />}
         </>}
       </Stack>
     </Paper>
