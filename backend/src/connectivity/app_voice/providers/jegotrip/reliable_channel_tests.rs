@@ -19,6 +19,48 @@ fn send(c:&mut ChannelCore,body:&[u8],now:Instant)->TransportBytes{
 }
 
 #[test]
+fn media_probe_is_opt_in_does_not_ack_itself_or_extend_a_deadline() {
+    let now = Instant::now();
+    let mut c = ready(now, 0x9000);
+    assert!(c.next_packet(now + Duration::from_secs(1)).unwrap().is_none());
+    let start = now + Duration::from_secs(1);
+    c.enable_media_probes(start).unwrap();
+    assert!(c.enable_media_probes(start).is_err());
+    assert_eq!(c.next_wake(), Some(start + Duration::from_secs(1)));
+    assert_eq!(c.hard_deadline(), None);
+    assert!(c.next_packet(start + Duration::from_millis(999)).unwrap().is_none());
+    let due = start + Duration::from_secs(1);
+    let bytes = c.next_packet(due).unwrap().unwrap();
+    let pulse = native_channel::decode_packet(HeaderMode::Basic, bytes.expose_to_transport()).unwrap();
+    assert_eq!(pulse.kind, PacketKind::Probe);
+    assert_eq!((pulse.sequence, pulse.ack_sequence, pulse.delivered_sequence), (0x4002, 0x9000, 0x9000));
+    assert!(pulse.body.is_empty());
+    let ack = wire(0x9001, PacketKind::Probe, 0, pulse.sequence, 0x4000, &[], false, &[]);
+    assert!(c.on_packet(ack.expose_to_transport(), due).unwrap().is_empty());
+    assert!(c.next_packet(due).unwrap().is_none());
+    let next = send(&mut c, b"real-data", due);
+    let data = native_channel::decode_packet(HeaderMode::Basic, next.expose_to_transport()).unwrap();
+    assert_eq!(native_channel::previous_data(&data).unwrap().0, 0x4000);
+    assert_eq!(c.hard_deadline(), Some(due + Duration::from_secs(5)));
+    assert_eq!(c.tick(due + Duration::from_secs(5)), Err(ChannelError::Timeout));
+}
+
+#[test]
+fn optional_media_probe_never_exhausts_the_control_history_during_silence() {
+    let now = Instant::now();
+    let mut c = ready(now, 0x9000);
+    c.enable_media_probes(now).unwrap();
+    c.next_tx = c.last_data_tx + HISTORY - 64;
+    let later = now + Duration::from_secs(7200);
+    assert!(c.next_packet(later).unwrap().is_none());
+    let next = send(&mut c, b"resumed", later);
+    let frame = native_channel::decode_packet(HeaderMode::Basic, next.expose_to_transport()).unwrap();
+    assert_eq!(native_channel::previous_data(&frame).unwrap().0, 0x4000);
+    let marker = wire(0x9001, PacketKind::Probe, 0, 0x9001, 0, &[0;4], false, &[]);
+    assert_eq!(c.on_packet(marker.expose_to_transport(), later).err(), Some(ChannelError::PeerReset));
+}
+
+#[test]
 fn native_start_vector_uses_fresh_incarnation_not_rpc_sequence_one(){
  let now=Instant::now();for seed in [0,1,0x3fff,0xffff]{
   let mut c=ChannelCore::new(seed,1460,now+Duration::from_secs(1),Duration::from_secs(1),now).unwrap();

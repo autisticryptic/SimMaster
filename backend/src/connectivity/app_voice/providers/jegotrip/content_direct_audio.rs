@@ -2,8 +2,8 @@
 //! accepted call. Both channels and the local RTP socket live in one task.
 use super::*;
 use crate::connectivity::app_voice::providers::jegotrip::{
-    common_runtime::{CommonIoError, CommonPath}, media_endpoint::VirtualRoute,
-    netstream_runtime::NetstreamPath, router_ports::{ListenProtocol, PortLease},
+    common_control::ControlError, common_runtime::{CommonIoError, CommonPath}, media_endpoint::VirtualRoute,
+    netstream_runtime::{NetstreamError, NetstreamPath}, router_ports::{ListenProtocol, PortLease},
     router_runtime::{RouterIoError, RouterPath}, rpc_endpoint::{self, CONNECT_DIRECT_METHOD},
     rpc_envelope::{decode_reply, encode_request}, rpc_stream::{CodecError, RpcProperty},
     runtime_backend::RuntimeProfile, transport_packets::TransportBytes,
@@ -15,7 +15,9 @@ const DIRECT_PATH: u8 = 2;
 fn common_error(err: CommonIoError) -> MediaError {
     match err {
         CommonIoError::Scope => MediaError::Scope,
-        CommonIoError::Timeout => MediaError::Timeout,
+        CommonIoError::Timeout | CommonIoError::Control(ControlError::Timeout)
+            | CommonIoError::Netstream(NetstreamError::Timeout | NetstreamError::Router(RouterIoError::Timeout)) => MediaError::Timeout,
+        CommonIoError::Control(ControlError::RemoteReleased) => MediaError::Closed,
         CommonIoError::Netstream(_) => MediaError::Io,
         _ => MediaError::Protocol,
     }
@@ -113,6 +115,10 @@ async fn connect(plan: &mut MediaEndpointPlan, profile: &RuntimeProfile, end: In
     })?;
     // Never deliver media retained before the positive ContentDirect reply.
     direct.drain_media().map_err(common_error)?;
+    // Both channels need their own ACK-only maintenance even in silence.
+    // The forward loop pumps their existing bounded flush paths every 10 ms.
+    endpoint.enable_media_probes().map_err(common_error)?;
+    direct.enable_media_probes().map_err(common_error)?;
     service(plan, &mut endpoint, end).await?;
     Ok((Channels { endpoint, direct }, accepted))
 }

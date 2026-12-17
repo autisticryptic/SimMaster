@@ -7,7 +7,7 @@ test('original Invite status is bounded read-only metadata and not channel answe
     const old = path.includes('0123456789abcdef0123456789abcdef')
     await route.fulfill({ json: { status: 'ok', data: [{ history_id: old ? 91 : 92, phase: old ? 'ringing' : 'connected', media_active: true, rtp_uplink_packets: 17, rtp_downlink_packets: 15, sdk_invite_notification: old ? 'consumed' : undefined, peer: 'private-peer', sdp: 'private-sdp' },
       { history_id: 93, sdk_invite_notification: 'private-token', phase: 'ended', last_error: 'private-address' },
-      { history_id: 95, phase: 'ended', media_active: false, last_error: old ? 'jegotrip_media_direct_rejected' : null,
+      { history_id: 95, phase: 'ended', media_active: false, last_error: old ? 'jegotrip_media_direct_rejected' : 'jegotrip_media_interrupted',
         rtp_uplink_packets: 0, rtp_downlink_packets: old ? 0 : 7 }, { history_id: '94', sdk_invite_notification: 'consumed' }] } })
   })
   await page.setViewportSize({ width: 1280, height: 1000 }); await page.goto('/e2e/fixtures/app-invite-notifications.html')
@@ -26,6 +26,7 @@ test('original Invite status is bounded read-only metadata and not channel answe
   await expect(page.getByText('已接通 · 媒体已启动')).toBeVisible()
   await expect(page.getByText(/双向（上行 17 包，下行 15 包）/)).toBeVisible()
   await expect(page.getByText(/最终 RTP 转发 · 仅下行/)).toBeVisible()
+  await expect(page.getByText('通话中音频连接意外断开。')).toBeVisible()
   await expect(page.getByText(/第二次媒体握手/)).toHaveCount(0)
   await expect(page.getByText('来电响铃中')).toHaveCount(0)
   await expect(page.getByText(/双向声音需在通话中确认/)).toBeVisible()
