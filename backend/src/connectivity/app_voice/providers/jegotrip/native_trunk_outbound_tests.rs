@@ -84,6 +84,9 @@ impl Pbx {
     pub(super) async fn ack(&self, local: SocketAddr) {
         let response = self.next(200).await;
         assert_eq!(PlainAudioOffer::trunk(sip_frame::body(&response), true).unwrap().endpoint().unwrap(), local);
+        // Lose the first answer. The same dialog must recover on the wire
+        // without sending a second create, changing media ports or tags.
+        assert_eq!(self.next(200).await, response);
         self.to.set(sip_frame::header_value(&response, "To").unwrap()).unwrap();
         self.send("ACK", 5, "6108", &[]).await;
     }

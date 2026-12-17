@@ -34,6 +34,8 @@ use crate::{
 
 const MAX_INVITE_DIGEST_ROUNDS: u32 = 2;
 const FINAL_INVITE_RESPONSE_TTL: Duration = Duration::from_secs(64);
+const HOSTED_T1: Duration = Duration::from_millis(500);
+const HOSTED_T2: Duration = Duration::from_secs(4);
 
 #[allow(dead_code)] // EventDriven is enabled when the IMS live adapter is attached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,11 +245,22 @@ impl std::fmt::Display for BridgeError {
 
 impl std::error::Error for BridgeError {}
 
+// RFC 3261 §13.3.1.4. Keep only the original SIP 200, never an operator
+// command. Resending the response cannot create a second charged call.
+#[derive(Debug, Clone)]
+struct HostedAnswer {
+    frame: Vec<u8>,
+    next: Instant,
+    expires: Instant,
+    interval: Duration,
+}
+
 #[derive(Debug, Clone)]
 struct BridgedCall {
     // The driver owns the only sender. CANCEL, BYE and driver teardown all
     // invalidate the same pending approval, even before command dispatch.
     hosted_dialog: Option<tokio::sync::watch::Sender<()>>,
+    hosted_answer: Option<HostedAnswer>,
     dialog: SipDialog,
     operator_call_id: String,
     invite_digest_rounds: u32,
@@ -317,6 +330,41 @@ impl TrunkBridge {
     pub(super) fn hosted_dialog(&self, operator_id: &str) -> Option<tokio::sync::watch::Receiver<()>> {
         let call = self.calls.values().find(|call| call.operator_call_id == operator_id)?;
         Some(call.hosted_dialog.as_ref()?.subscribe())
+    }
+
+    pub(super) fn next_hosted_answer(&self) -> Option<Instant> {
+        if !self.hosted_invites { return None; }
+        self.calls.values().filter_map(|c| c.hosted_answer.as_ref())
+            .map(|answer| answer.next.min(answer.expires)).min()
+    }
+
+    pub(super) fn due_hosted_answers(&mut self, now: Instant) -> Result<Vec<Vec<u8>>, BridgeError> {
+        let mut frames = Vec::new();
+        let mut expired = Vec::new();
+        for (id, call) in &mut self.calls {
+            let Some(answer) = &mut call.hosted_answer else { continue; };
+            if now >= answer.expires {
+                expired.push(id.clone());
+            } else if now >= answer.next {
+                frames.push(answer.frame.clone());
+                answer.interval = (answer.interval * 2).min(HOSTED_T2);
+                answer.next = now + answer.interval;
+            }
+        }
+        for id in expired {
+            // Removing the bridge's original watch sender wakes the account
+            // watcher even if the peer cannot receive the final BYE.
+            let Some(mut call) = self.calls.remove(&id) else { continue; };
+            call.hosted_dialog.take();
+            let dialog = &call.dialog;
+            frames.push(sip::build_dialog_request(&DialogRequest {
+                method: "BYE", request_uri: &dialog.remote_target, local_addr: self.local_addr,
+                from_uri: &dialog.local_uri, from_tag: &dialog.local_tag, to_uri: &dialog.remote_uri,
+                to_tag: dialog.remote_tag.as_deref(), call_id: &dialog.call_id,
+                cseq: dialog.next_local_cseq, contact_uri: None, body: &[],
+            }).map_err(BridgeError::MalformedRequest)?);
+        }
+        Ok(frames)
     }
 
     pub fn with_asterisk_target(mut self, target: impl Into<String>) -> Self {
@@ -396,6 +444,7 @@ impl TrunkBridge {
             call_id,
             BridgedCall {
                 hosted_dialog: None,
+                hosted_answer: None,
                 dialog,
                 operator_call_id,
                 invite_digest_rounds: 0,
@@ -564,17 +613,14 @@ impl TrunkBridge {
                         .map_err(BridgeError::InvalidState)?;
                 }
                 let contact = SipHeader::new("Contact", format!("<{}>", self.local_aor));
-                output.asterisk_frames.push(
-                    sip::build_response_with_body(
-                        &response_request,
-                        200,
-                        "OK",
-                        Some(&call.dialog.local_tag),
-                        &[contact],
-                        &body,
-                    )
-                    .map_err(BridgeError::MalformedRequest)?,
-                );
+                let frame = sip::build_response_with_body(&response_request, 200, "OK",
+                    Some(&call.dialog.local_tag), &[contact], &body).map_err(BridgeError::MalformedRequest)?;
+                if call.hosted_dialog.is_some() {
+                    let now = Instant::now();
+                    call.hosted_answer = Some(HostedAnswer { frame: frame.clone(), next: now + HOSTED_T1,
+                        expires: now + HOSTED_T1 * 64, interval: HOSTED_T1 });
+                }
+                output.asterisk_frames.push(frame);
                 call.pending_invite = None;
             }
             OperatorEvent::Renegotiate { body, .. } => {
@@ -970,6 +1016,11 @@ impl TrunkBridge {
             if call.hosted_dialog.is_some() {
                 // An INVITE retransmission while the user reviews the charge
                 // must never produce a second approval or a new native call.
+                if let Some(answer) = &call.hosted_answer {
+                    if frame == call.dialog.initial_invite.as_slice() && Instant::now() < answer.expires {
+                        return Ok(BridgeOutput { asterisk_frames: vec![answer.frame.clone()], ..BridgeOutput::default() });
+                    }
+                }
                 if call.dialog.state == InviteTransactionState::Proceeding && frame == call.dialog.initial_invite.as_slice() {
                     return Ok(BridgeOutput {
                         asterisk_frames: vec![sip::build_response_with_body(frame, 100, "Trying", Some(&call.dialog.local_tag), &[], &[])
@@ -1069,6 +1120,7 @@ impl TrunkBridge {
             call_id.clone(),
             BridgedCall {
                 hosted_dialog,
+                hosted_answer: None,
                 dialog,
                 operator_call_id: operator_id.clone(),
                 invite_digest_rounds: 0,
@@ -1087,6 +1139,10 @@ impl TrunkBridge {
     }
 
     fn handle_ack(&mut self, frame: &[u8]) -> Result<BridgeOutput, BridgeError> {
+        self.handle_ack_at(frame, Instant::now())
+    }
+
+    fn handle_ack_at(&mut self, frame: &[u8], now: Instant) -> Result<BridgeOutput, BridgeError> {
         let call_id = dialog::call_id(frame)
             .ok_or_else(|| BridgeError::MalformedRequest("trunk_ack_call-id_missing".into()))?;
         let invite_cseq =
@@ -1104,8 +1160,15 @@ impl TrunkBridge {
             if call.hosted_dialog.is_some() && !call.dialog.matches_hosted_request(frame, "ACK") {
                 return Ok(BridgeOutput::default());
             }
+            // An ACK can win the socket poll at the timer boundary. Use the
+            // same absolute deadline as the driver so a late ACK cannot revive it.
+            if call.hosted_answer.as_ref().is_some_and(|answer| now >= answer.expires) {
+                output.asterisk_frames = self.due_hosted_answers(now)?;
+                return Ok(output);
+            }
             if call.dialog.state == InviteTransactionState::AcceptedAwaitingAck {
                 call.dialog.on_ack().map_err(BridgeError::InvalidState)?;
+                call.hosted_answer = None;
                 if call.hangup_after_ack {
                     let cseq = call
                         .dialog
@@ -1829,6 +1892,86 @@ mod tests {
         );
         frame.extend_from_slice(sdp());
         frame
+    }
+
+    #[test]
+    fn hosted_missing_ack_replays_only_the_original_response_then_retires_the_dialog() {
+        let mut bridge = TrunkBridge::new(SocketAddr::from((Ipv4Addr::LOCALHOST, 5062)), "sip:41000@localhost")
+            .with_operator(OperatorAvailability::EventDriven);
+        bridge.enable_hosted_invites();
+        let request = invite();
+        let initial = bridge.handle_asterisk(&request).unwrap();
+        let [OperatorCommand::StartCall { call_id, .. }] = initial.operator_commands.as_slice() else { panic!("one call") };
+        let dialog = bridge.hosted_dialog(call_id).unwrap();
+        let answer = bridge.handle_operator_event(OperatorEvent::Answered { call_id: call_id.clone(), body: sdp().to_vec() }).unwrap();
+        let first = bridge.next_hosted_answer().unwrap();
+        let start = first - HOSTED_T1;
+        let replay = bridge.handle_asterisk(&request).unwrap();
+        assert_eq!(replay.asterisk_frames, answer.asterisk_frames);
+        assert!(replay.operator_commands.is_empty());
+        assert_eq!(bridge.next_hosted_answer(), Some(first));
+        assert!(bridge.due_hosted_answers(first - Duration::from_millis(1)).unwrap().is_empty());
+        for ms in [500, 1500, 3500, 7500, 11500, 15500, 19500, 23500, 27500, 31500] {
+            let at = start + Duration::from_millis(ms);
+            assert_eq!(bridge.next_hosted_answer(), Some(at));
+            assert_eq!(bridge.due_hosted_answers(at).unwrap(), answer.asterisk_frames);
+            assert!(dialog.has_changed().is_ok());
+        }
+        let end = start + Duration::from_secs(32);
+        assert_eq!(bridge.next_hosted_answer(), Some(end));
+        let bye = bridge.due_hosted_answers(end).unwrap();
+        assert_eq!(bye.len(), 1);
+        assert!(bye[0].starts_with(b"BYE sip:6108@pbx SIP/2.0\r\n"));
+        assert!(dialog.has_changed().is_err());
+        assert!(bridge.next_hosted_answer().is_none());
+        assert!(bridge.due_hosted_answers(end + HOSTED_T2).unwrap().is_empty());
+        assert_eq!(bridge.active_call_count(), 0);
+    }
+
+    #[test]
+    fn hosted_ack_at_or_after_deadline_cannot_revive_the_original_call() {
+        for late in [Duration::ZERO, Duration::from_millis(1)] {
+            let mut bridge = TrunkBridge::new(SocketAddr::from((Ipv4Addr::LOCALHOST, 5062)), "sip:41000@localhost")
+                .with_operator(OperatorAvailability::EventDriven);
+            bridge.enable_hosted_invites();
+            let initial = bridge.handle_asterisk(&invite()).unwrap();
+            let [OperatorCommand::StartCall { call_id, .. }] = initial.operator_commands.as_slice() else { panic!("one call") };
+            let dialog = bridge.hosted_dialog(call_id).unwrap();
+            let answer = bridge.handle_operator_event(OperatorEvent::Answered { call_id: call_id.clone(), body: sdp().to_vec() }).unwrap();
+            let to = sip_frame::header_value(&answer.asterisk_frames[0], "To").unwrap();
+            let ack = format!("ACK sip:41000@simadmin SIP/2.0\r\nFrom: <sip:6108@pbx>;tag=asterisk-a\r\nTo: {to}\r\nCall-ID: call-a\r\nCSeq: 1 ACK\r\nContent-Length: 0\r\n\r\n");
+            let at = bridge.next_hosted_answer().unwrap() + HOSTED_T1 * 63 + late;
+            let output = bridge.handle_ack_at(ack.as_bytes(), at).unwrap();
+            assert!(output.operator_commands.is_empty());
+            assert_eq!(output.asterisk_frames.len(), 1);
+            assert!(output.asterisk_frames[0].starts_with(b"BYE "));
+            assert!(dialog.has_changed().is_err());
+            assert_eq!(bridge.active_call_count(), 0);
+            assert!(bridge.handle_ack_at(ack.as_bytes(), at).unwrap().asterisk_frames.is_empty());
+        }
+    }
+
+    #[test]
+    fn only_original_ack_cancels_hosted_retransmission_and_expiry() {
+        let mut bridge = TrunkBridge::new(SocketAddr::from((Ipv4Addr::LOCALHOST, 5062)), "sip:41000@localhost")
+            .with_operator(OperatorAvailability::EventDriven);
+        bridge.enable_hosted_invites();
+        let initial = bridge.handle_asterisk(&invite()).unwrap();
+        let [OperatorCommand::StartCall { call_id, .. }] = initial.operator_commands.as_slice() else { panic!("one call") };
+        let dialog = bridge.hosted_dialog(call_id).unwrap();
+        let answer = bridge.handle_operator_event(OperatorEvent::Answered { call_id: call_id.clone(), body: sdp().to_vec() }).unwrap();
+        let to = sip_frame::header_value(&answer.asterisk_frames[0], "To").unwrap();
+        let ack = |seq, to: &str| format!("ACK sip:41000@simadmin SIP/2.0\r\nFrom: <sip:6108@pbx>;tag=asterisk-a\r\nTo: {to}\r\nCall-ID: call-a\r\nCSeq: {seq} ACK\r\nContent-Length: 0\r\n\r\n");
+        let first = bridge.next_hosted_answer().unwrap();
+        for wrong in [ack(2, &to), ack(1, "<sip:41000@simadmin>;tag=old")] {
+            bridge.handle_asterisk(wrong.as_bytes()).unwrap();
+            assert_eq!(bridge.next_hosted_answer(), Some(first));
+        }
+        bridge.handle_asterisk(ack(1, &to).as_bytes()).unwrap();
+        assert_eq!(bridge.confirmed_call_count(), 1);
+        assert!(bridge.next_hosted_answer().is_none());
+        assert!(bridge.due_hosted_answers(first + Duration::from_secs(60)).unwrap().is_empty());
+        assert!(dialog.has_changed().is_ok());
     }
 
     #[test]
