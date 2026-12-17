@@ -60,6 +60,14 @@ impl BatchWords {
 #[derive(Clone)]
 struct RequestData { method: Vec<u8>, arguments: Vec<u8>, metadata: Vec<(Vec<u8>, Vec<u8>)>, bytes: usize,client:Option<Arc<super::user_entry_client::ClientUserEntryRequest>> }
 
+impl Drop for RequestData {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.arguments.zeroize();
+        for (_, value) in &mut self.metadata { value.zeroize(); }
+    }
+}
+
 impl RequestData {
     fn measure(request: &BatchRequest<'_>) -> Result<usize, CodecError> {
         if request.method.is_empty() { return Err(CodecError::InvalidField); }
@@ -117,6 +125,7 @@ pub struct ScheduledBatch {
     serial: u64,
     words: BatchWords,
     bucket: Bucket,
+    create_deadline: Option<std::time::Instant>,
 }
 
 impl ScheduledBatch {
@@ -151,6 +160,7 @@ impl ScheduledBatch {
     pub(super) fn matches(&self, owner: &AttemptOwner, connection: &RpcConnectionScope) -> bool {
         &self.owner == owner && self.connection.matches(connection) && self.connection.is_open()
             && self.active.load(Ordering::Acquire)
+            && self.create_deadline.is_none_or(|end| !connection.session_revoked() && std::time::Instant::now() < end)
     }
     pub(super) fn identity(&self) -> Arc<()> { self.scheduler.clone() }
     pub(super) fn is_encoded(&self) -> bool { self.encoded.load(Ordering::Acquire) }
@@ -224,6 +234,7 @@ impl fmt::Debug for BatchReplayRetirement {
 }
 
 pub struct BatchDelivery {
+    scheduler: Arc<()>,
     pub requests: Vec<IncomingBatchRequest>,
     pub matched_result_sequences: Vec<i32>,
     pub(super) retirement: Option<BatchReplayRetirement>,
@@ -278,6 +289,11 @@ impl DedupWindow {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum CreateOutcome {
+    Created(super::rpc_calls::NativeCallId), Rejected, TimedOut, Uncertain,
+}
+
 pub struct BatchScheduler {
     owner: AttemptOwner,
     connection: RpcConnectionScope,
@@ -291,6 +307,7 @@ pub struct BatchScheduler {
     working: Bucket,
     pending_client: BTreeSet<i32>,
     submitted_client: BTreeSet<i32>,
+    pending_create: Option<(i32, std::time::Instant)>,
     client_reads:BTreeSet<i32>,retired_reads:BTreeSet<i32>,
     // Business pending identity survives transport epoch ACK/history removal.
     client_requests:BTreeMap<i32,Arc<super::user_entry_client::ClientUserEntryRequest>>,
@@ -318,7 +335,7 @@ impl BatchScheduler {
         if !connection.is_open() { return Err(BatchError::Closed); }
         Ok(Self { owner, connection, identity: Arc::new(()), local_incarnation: incarnation, next_batch: 0,
             next_serial: Some(1), prepared: None, clock_ms: 0, history: BTreeMap::new(), working: Bucket::default(),
-            pending_client: BTreeSet::new(), submitted_client: BTreeSet::new(),client_reads:BTreeSet::new(),retired_reads:BTreeSet::new(),client_requests:BTreeMap::new(),
+            pending_client: BTreeSet::new(), submitted_client: BTreeSet::new(),pending_create:None,client_reads:BTreeSet::new(),retired_reads:BTreeSet::new(),client_requests:BTreeMap::new(),
             last_client_sequence: 0, pending_server: BTreeMap::new(),
             peer_incarnation: None, peer_next: 0, peer_batches: 0, dedup: DedupWindow::default(), retired_through: 0, closed: false })
     }
@@ -342,6 +359,7 @@ impl BatchScheduler {
 
     pub fn close(&mut self) {
         self.closed = true; self.connection.close();
+        self.pending_create = None;
         self.history.clear(); self.working = Bucket::default(); self.pending_client.clear(); self.submitted_client.clear();self.client_reads.clear();self.retired_reads.clear();self.client_requests.clear();
         self.pending_server.clear();
         self.dedup = DedupWindow::default();
@@ -373,15 +391,52 @@ impl BatchScheduler {
             + self.pending_server.values().sum::<usize>())
     }
 
-    /// Only an originally prepared hosting call may enter this scheduler. No
-    /// sequence reallocation, arbitrary account override or implicit submission.
+    /// A create is consumed once. A failed enqueue or ambiguous result gives
+    /// no permission to construct a replacement request on another line.
+    pub(super) fn queue_create(&mut self, tracker: &mut super::rpc_pending::HostingRpcTracker,
+        create: super::rpc_calls::CreateAudioCall, deadline: std::time::Instant) -> Result<i32, BatchError> {
+        self.require_open()?;
+        if !create.matches(&self.owner, &self.connection) || deadline <= std::time::Instant::now() { return Err(BatchError::Scope); }
+        if self.pending_create.is_some() || self.prepared.is_some() { return Err(BatchError::Backpressure); }
+        let sequence = tracker.next_create_sequence(&self.owner, &self.connection)?;
+        self.queue_business(sequence, create.request())?;
+        self.pending_create = Some((sequence, deadline));
+        Ok(sequence)
+    }
+
+    /// Only a matched result on the original scheduler can finish a create.
+    /// A transport ACK alone is insufficient. A timeout never closes the
+    /// receiver or retries a potentially billable request.
+    pub(super) fn finish_create(&mut self, delivery: Option<&BatchDelivery>, now: std::time::Instant)
+        -> Option<CreateOutcome> {
+        let (seq, deadline) = self.pending_create?;
+        if self.prepared.is_some() { return None; }
+        let result = if !self.is_open() || self.connection.session_revoked() {
+            CreateOutcome::Uncertain
+        } else if now >= deadline {
+            CreateOutcome::TimedOut
+        } else {
+            let delivery = delivery.filter(|d| d.matches(&self.owner, &self.connection) && Arc::ptr_eq(&self.identity, &d.scheduler))?;
+            let (_, response) = delivery.results().find(|(s, _)| *s == seq)?;
+            match super::rpc_calls::decode_create_result(response.result_code, response.result_stream) {
+                Ok(id) => CreateOutcome::Created(id),
+                Err(CodecError::RemoteFailure) => CreateOutcome::Rejected,
+                Err(_) => CreateOutcome::Uncertain,
+            }
+        };
+        self.retire_client_request(seq);
+        Some(result)
+    }
+
     pub fn queue_hosting(&mut self, call: &PreparedHostingCall, metadata: &[super::rpc_stream::RpcProperty<'_>])
         -> Result<(), BatchError> {
         self.require_open()?;
         if !call.matches(&self.owner, &self.connection) { return Err(BatchError::Scope); }
-        if call.sequence <= self.last_client_sequence { return Err(BatchError::Epoch); }
+        self.queue_business(call.sequence, call.as_batch_request(metadata))
+    }
+    fn queue_business(&mut self, sequence: i32, request_shape: BatchRequest<'_>) -> Result<(), BatchError> {
+        if sequence <= self.last_client_sequence { return Err(BatchError::Epoch); }
         if self.prepared.is_some() { return Err(BatchError::Backpressure); }
-        let request_shape = call.as_batch_request(metadata);
         let size = RequestData::measure(&request_shape)?;
         let (count, _, bytes) = self.totals();
         if self.pending_client.len() >= MAX_MAP_ENTRIES || count >= MAX_MAP_ENTRIES
@@ -389,9 +444,9 @@ impl BatchScheduler {
             return Err(BatchError::Backpressure);
         }
         let request = RequestData::capture(&request_shape)?;
-        self.last_client_sequence = call.sequence;
-        self.pending_client.insert(call.sequence);
-        self.working.requests.insert(call.sequence, Arc::new(request));
+        self.last_client_sequence = sequence;
+        self.pending_client.insert(sequence);
+        self.working.requests.insert(sequence, Arc::new(request));
         Ok(())
     }
 
@@ -424,6 +479,7 @@ impl BatchScheduler {
     /// Tracker retirement is separate; ACK does not mean business completion.
     pub fn retire_client_request(&mut self, sequence: i32) {
         if self.prepared.is_some() { self.close(); return; }
+        if self.pending_create.is_some_and(|(seq, _)| seq == sequence) { self.pending_create = None; }
         self.pending_client.remove(&sequence); self.submitted_client.remove(&sequence);
         self.working.requests.remove(&sequence);
         for epoch in self.history.values_mut() { epoch.bucket.requests.remove(&sequence); }
@@ -436,6 +492,16 @@ impl BatchScheduler {
         self.clock(now_ms)?; self.ensure_retention(now_ms)?;
         if self.prepared.is_some() { return Err(BatchError::Backpressure); }
         self.expire_client_reads();self.prune_retired_reads();
+        if let Some((seq, end)) = self.pending_create {
+            if std::time::Instant::now() >= end || self.connection.session_revoked() {
+                // Never encode an expired create. Preserve its outcome for the
+                // original caller until finish_create consumes it.
+                self.working.requests.remove(&seq);
+                self.pending_client.remove(&seq);
+                self.submitted_client.remove(&seq);
+            }
+        }
+        let create_deadline = self.pending_create.and_then(|(seq, end)| self.working.requests.contains_key(&seq).then_some(end));
         let Some(serial) = self.next_serial else { return self.fail(BatchError::Epoch); };
         let mut bucket = self.working.clone();
         let has_work = !bucket.requests.is_empty() || !bucket.results.is_empty();
@@ -456,7 +522,7 @@ impl BatchScheduler {
         let active = Arc::new(AtomicBool::new(true));
         let encoded = Arc::new(AtomicBool::new(false));
         self.prepared = Some((serial, active.clone(), encoded.clone()));
-        Ok(ScheduledBatch { owner: self.owner.clone(), connection: self.connection.clone(), scheduler: self.identity.clone(), active, encoded,
+        Ok(ScheduledBatch { owner: self.owner.clone(), connection: self.connection.clone(), scheduler: self.identity.clone(), active, encoded, create_deadline,
             serial, words: BatchWords { incarnation: self.local_incarnation, next_batch: next, batches: mask,
                 ack_incarnation: self.peer_incarnation.unwrap_or(0), ack_next_batch: self.peer_next, ack_batches: self.peer_batches }, bucket })
     }
@@ -479,8 +545,11 @@ impl BatchScheduler {
             || self.prepared.as_ref().map(|(serial, _, _)| *serial) != Some(batch.serial) { return Err(BatchError::Scope); }
         if batch.words.next_batch != self.next_batch {
             if batch.words.next_batch != self.next_batch + 1 { return self.fail(BatchError::Epoch); }
-            let bucket = std::mem::take(&mut self.working);
+            let mut bucket = std::mem::take(&mut self.working);
             self.submitted_client.extend(bucket.requests.keys().copied());
+            // Keep transport epoch accounting, but never include create in a
+            // later swap snapshot. All other requests retain their normal ACK policy.
+            if let Some((sequence, _)) = self.pending_create { bucket.requests.remove(&sequence); }
             self.history.insert(self.next_batch, Epoch { created_at_ms: now_ms, bucket });
             self.next_batch = batch.words.next_batch;
         }
@@ -597,7 +666,7 @@ impl BatchScheduler {
                 peer_incarnation: words.incarnation, through: self.retired_through,
                 acknowledged: acknowledged.into_iter().collect() })
         } else { None };
-        Ok(Some(BatchDelivery { requests, matched_result_sequences, retirement, results,client_results,
+        Ok(Some(BatchDelivery { scheduler:self.identity.clone(), requests, matched_result_sequences, retirement, results,client_results,
             owner: self.owner.clone(), connection: self.connection.clone() }))
     }
 

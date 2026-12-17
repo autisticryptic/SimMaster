@@ -4,6 +4,23 @@ use super::*;
 use super::super::{rpc_envelope::{decode_request, encode_request}, rpc_stream::{MAX_FIELD_BYTES, MAX_STREAM_BYTES}};
 
 const ID: u64 = 0x0123_4567_89ab_cdef;
+#[test]
+fn created_id_requires_a_complete_positive_result_and_zero_reserved_word() {
+    let mut valid = vec![0, 1];
+    valid.extend_from_slice(&ID.to_be_bytes());
+    valid.extend_from_slice(&[0; 4]);
+    assert_eq!(decode_create_result(0, &valid).unwrap().expose_to_backend(), ID);
+    assert_eq!(decode_create_result(1, &valid), Err(CodecError::RemoteFailure));
+    for n in 0..valid.len() { assert!(decode_create_result(0, &valid[..n]).is_err()); }
+    for id in [0, u64::MAX, 1u64 << 63] {
+        let mut bad = valid.clone(); bad[2..10].copy_from_slice(&id.to_be_bytes());
+        assert_eq!(decode_create_result(0, &bad), Err(CodecError::InvalidCallId));
+    }
+    valid.push(0);
+    assert_eq!(decode_create_result(0, &valid), Err(CodecError::TrailingData));
+    valid.pop(); valid[13] = 1;
+    assert_eq!(decode_create_result(0, &valid), Err(CodecError::InvalidField));
+}
 const ACCEPT_EMPTY: &[u8] = &[0,0,1,0,0,1,0x23,0x45,0x67,0x89,0xab,0xcd,0xef,0,0,0,0];
 fn notice(kind: CallNoticeKind, fields: &[RpcProperty<'_>]) -> Vec<u8> {
     let mut writer=Writer::versioned().unwrap();writer.u64(ID).unwrap();
