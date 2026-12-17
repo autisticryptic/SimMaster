@@ -72,6 +72,61 @@ async fn ringing_revision_change_finishes_only_original_history_and_releases_its
 }
 
 #[tokio::test]
+async fn unanswered_ring_watchdog_releases_once_and_preserves_the_hosted_receiver() {
+    let temp = TempDatabase::new();
+    let factory = Arc::new(QueuedFactory::default());
+    let sdk = Certificates::generate("DNS:fixture.invalid");
+    let media = Certificates::generate("IP:127.0.0.1");
+    let (mut peer, _, _) = sdk_peer(&sdk, &factory);
+    let manager = AccountManager::with_factory(temp.database.clone(), factory.clone());
+    let line = manager.create(call_config(&sdk.root, &media.root), 100).await.unwrap().account.line_id;
+    let (go, invited) = oneshot::channel();
+    let sdk_task = tokio::spawn(async move { bounded(async move {
+        peer.authenticate().await;
+        peer.swap(Some(4), true).await;
+        invited.await.unwrap();
+        notice(&mut peer, CallNoticeKind::Invited, 101, &sdp("127.0.0.1:5006".parse().unwrap()), b"fixture-domain").await;
+        receipt(&mut peer, 101, true).await;
+        let (id, _) = operation(&mut peer, CallOperation::Inform).await;
+        reply_operation(&mut peer, id, CallOperation::Inform, true, None).await;
+        let (release, _) = operation(&mut peer, CallOperation::Release).await;
+        reply_operation(&mut peer, release, CallOperation::Release, true, None).await;
+        finish_sdk(peer).await;
+    }).await });
+    bounded(manager.start(&line, 1, 100)).await.unwrap();
+    ready(&manager, &line).await;
+    let service = manager.original_call_service(&line).unwrap();
+    let mut events = service.operator().subscribe_events();
+    go.send(()).unwrap();
+    let view = first_call(&manager, &line).await;
+    let call = service.find(&view.id).unwrap();
+    let addr = PlainAudioOffer::trunk(view.sdp.as_ref().unwrap().as_bytes(), true).unwrap().endpoint().unwrap();
+    let deadline = lock(&call.state).unattended_until().unwrap();
+    assert!(!call.expire_unanswered(deadline - Duration::from_millis(1)));
+    // Advance only this fixture's deadline and wake its existing watcher.
+    lock(&call.state).ring_deadline = Some(Instant::now());
+    call.changed.notify_waiters();
+    let ended = phase(&manager, &line, &view.id, "ended").await;
+    assert_eq!(ended.last_error, Some("app_account_call_unanswered"));
+    assert!(!ended.media_active && !call.ticket.is_live());
+    assert!(!call.expire_unanswered(deadline));
+    assert!(UdpSocket::bind(addr).await.is_ok());
+    let row = temp.database.get_call_by_id(view.history_id).unwrap().unwrap();
+    assert!(!row.answered && row.end_time.is_some());
+    let status = manager.get(&line, 100).await.unwrap();
+    assert!(status.incoming_call_ready);
+    assert_eq!(status.active_call_count, Some(0));
+    bounded(manager.stop(&line, 1, 100)).await.unwrap();
+    bounded(sdk_task).await.unwrap();
+    let mut ends = 0;
+    while let Ok(event) = events.try_recv() {
+        if matches!(event, OperatorEvent::Ended { call_id } if call_id == view.id) { ends += 1; }
+    }
+    assert_eq!(ends, 1);
+    assert_eq!(factory.build_count(), 1);
+}
+
+#[tokio::test]
 async fn answer_on_another_device_ends_ringing_without_a_local_release_or_answer() {
     let temp = TempDatabase::new();
     let factory = Arc::new(QueuedFactory::default());
@@ -145,10 +200,13 @@ async fn one_original_watcher_survives_ringing_to_connected_and_joins_failed_med
     go.send(()).unwrap(); let view = first_call(&manager, &account.line_id).await;
     let service = manager.original_call_service(&account.line_id).unwrap(); let call = service.find(&view.id).unwrap();
     let watch_id = call.watch.lock().await.as_ref().unwrap().id(); let mut events = service.operator().subscribe_events();
+    let stale_deadline = lock(&call.state).unattended_until().unwrap();
     let local = PlainAudioOffer::trunk(view.sdp.as_ref().unwrap().as_bytes(), true).unwrap().endpoint().unwrap();
     let asterisk = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
     assert!(bounded(manager.answer_call(&account.line_id, account.revision, &view.id, sdp(asterisk.local_addr().unwrap()), 100)).await.unwrap().media_active);
     assert_eq!(call.watch.lock().await.as_ref().unwrap().id(), watch_id, "media may not replace/detach the original watcher");
+    assert!(!call.expire_unanswered(stale_deadline));
+    assert!(call.ticket.is_live());
     fail.send(()).unwrap(); bounded(media_task).await.unwrap();
     let ended = phase(&manager, &account.line_id, &view.id, "ended").await;
     assert_eq!(ended.last_error, Some("jegotrip_media_interrupted"));

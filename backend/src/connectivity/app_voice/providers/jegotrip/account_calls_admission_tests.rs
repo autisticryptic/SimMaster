@@ -63,7 +63,22 @@ async fn cancelled_before_admission(answer: bool) {
     assert!(!temp.database.get_call_by_id(view.history_id).unwrap().unwrap().answered);
     drop(admission);
     if answer {
-        let accepted = bounded(manager.answer_call(&account.line_id, account.revision, &view.id, body, 100)).await.unwrap();
+        let deadline = lock(&call.state).unattended_until().unwrap();
+        let operation = call.operation.lock().await;
+        let waiter = manager.answer_call(&account.line_id, account.revision, &view.id, body, 100);
+        tokio::pin!(waiter);
+        bounded(async {
+            loop {
+                tokio::select! {
+                    result = &mut waiter => panic!("answer completed before operation lock: {result:?}"),
+                    _ = tokio::task::yield_now() => if lock(&call.state).accept_queued { break; },
+                }
+            }
+        }).await;
+        assert!(!call.expire_unanswered(deadline));
+        assert!(call.ticket.is_live());
+        drop(operation);
+        let accepted = bounded(waiter).await.unwrap();
         assert_eq!(accepted.phase, "connected"); assert!(accepted.media_active);
     }
     let ended = bounded(manager.hangup_call(&account.line_id, account.revision, &view.id, 100)).await.unwrap();

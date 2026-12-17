@@ -15,6 +15,32 @@ fn notify(rpc:i32,id:u64)->Vec<u8>{let args=notice_arguments(id);let magic=rpc.t
 fn invited(rpc:i32)->Vec<u8>{let sdp=String::from_utf8(sdp("127.0.0.1:5006".parse().unwrap())).unwrap().replace("RTP/AVP 0","RTP/AVP 8").replace("0 PCMU/8000","8 PCMA/8000");let mut w=Writer::versioned().unwrap();w.u64(NATIVE_ID).unwrap();w.bytes(b"fixture-caller").unwrap();w.properties(&[RpcProperty{key:b"callServerEx.oid",value:b"#native-invite-original"},RpcProperty{key:b"RseEx.SDP",value:sdp.as_bytes()}]).unwrap();direct(rpc,n::rpc_calls::INVITED_METHOD.as_bytes(),w.finish().expose_to_transport(),b"CallClientEx",None)}
 async fn next(peer:&mut CommonPeer)->Vec<u8>{loop{let packet=peer.next().await.unwrap();if packet[0]==1{return packet;}let request=decode_request(&packet[1..]).unwrap();if request.method!=n::rpc_batch::SWAP_CALLS_METHOD.as_bytes(){return packet;}let mut r=Reader::versioned(request.arguments).unwrap();assert_eq!(r.bytes().unwrap(),b"fixture-user");assert_eq!(r.bytes().unwrap(),b"fixture-original-selector");let payload=n::rpc_batch::read_payload(&mut r).unwrap();assert!(payload.results.is_empty(),"no unobserved Invite result");peer.send(&[reply(request.call_id,&n::runtime_backend::tests::swap_result(None,true,payload.fields))]).await;}}
 async fn expect_receipt(peer:&mut CommonPeer,id:i32,accepted:bool){let packet=next(peer).await;assert_eq!(packet[0],1);let result=decode_reply(&packet[1..]).unwrap();assert_eq!(result.call_id,id);assert_eq!(result.result_code,0);assert_eq!(result.result_stream,if accepted{[0,1,0,0,0,0]}else{[0;6]});}
+// The 100 ms notification deadline can expire before the invitation's
+// receipt or Inform reaches the peer. Require all three, exactly once, and
+// withhold the Inform answer until the negative receipt has arrived.
+async fn expired_notification_and_inform(peer: &mut CommonPeer) -> i32 {
+    let mut expired = false;
+    let mut invited = false;
+    let mut inform = None;
+    for _ in 0..3 {
+        let packet = next(peer).await;
+        if packet[0] == 0 {
+            assert!(invited && inform.is_none());
+            inform = Some(control(&packet, CallOperation::Inform));
+            continue;
+        }
+        assert_eq!(packet[0], 1);
+        let result = decode_reply(&packet[1..]).unwrap();
+        assert_eq!(result.result_code, 0);
+        match result.call_id {
+            91 if !expired => { assert_eq!(result.result_stream, [0; 6]); expired = true; }
+            93 if !invited => { assert_eq!(result.result_stream, [0, 1, 0, 0, 0, 0]); invited = true; }
+            id => panic!("unexpected or repeated fixture receipt {id}"),
+        }
+    }
+    assert!(expired && invited);
+    inform.unwrap()
+}
 fn control(packet:&[u8],operation:CallOperation)->i32{assert_eq!(packet[0],0);let request=decode_request(&packet[1..]).unwrap();assert_eq!(request.method,operation.method().as_bytes());assert_eq!(request.metadata.len(),2);assert_eq!(request.metadata.iter().find(|p|p.key==b"token").unwrap().value,b"fixture-auth");assert_eq!(request.metadata.iter().find(|p|p.key==b"id").unwrap().value,if operation==CallOperation::Inform{b"#CallServerEx".as_slice()}else{b"#native-invite-original".as_slice()});let mut r=Reader::versioned(request.arguments).unwrap();assert_eq!(r.u64().unwrap(),NATIVE_ID);let properties=r.properties().unwrap();r.finish().unwrap();if operation==CallOperation::Inform{assert_eq!(properties.len(),1);assert_eq!(properties[0].key,b"RseEx.Info");assert_eq!(properties[0].value,b"Invited callId is exist?");}else{assert!(properties.is_empty());}request.call_id}
 async fn answer(peer:&mut CommonPeer,id:i32,accepted:bool){peer.send(&[reply(id,if accepted{&[0,1,0,0,0,0]}else{&[0;6]})]).await;}
 fn consumed(db:&crate::platform::db::Database,line:&str)->i64{db.with_conn(|conn|conn.query_row("SELECT COUNT(*) FROM app_voice_invite_notification_receipts WHERE line_id=?1",[line],|row|row.get(0)).map_err(|_|"test_receipt_query")).unwrap()}
@@ -34,8 +60,13 @@ async fn scenario(mode:u8,reuse_deleted_id:bool){
         peer.send(&[notify(91,NATIVE_ID)]).await;if mode==0{peer.send(&[notify(92,NATIVE_ID)]).await;}peer.send(&[invited(93)]).await;
         // Neither the notification nor invitation receipt may complete the
         // business holder before the matching Inform/local call indication.
-        expect_receipt(&mut peer,93,true).await;let inform=control(&next(&mut peer).await,CallOperation::Inform);assert_eq!(consumed(&db,&peer_line),0);checking.send(()).unwrap();
-        if mode==3{expect_receipt(&mut peer,91,false).await;}
+        let inform = if mode == 3 {
+            expired_notification_and_inform(&mut peer).await
+        } else {
+            expect_receipt(&mut peer,93,true).await;
+            control(&next(&mut peer).await,CallOperation::Inform)
+        };
+        assert_eq!(consumed(&db,&peer_line),0);checking.send(()).unwrap();
         confirmed.await.unwrap();answer(&mut peer,inform,mode!=2).await;
         if mode==0{expect_receipt(&mut peer,91,true).await;expect_receipt(&mut peer,92,true).await;assert_eq!(consumed(&db,&peer_line),1);positive_batch_duplicate(&mut peer,&db,&peer_line).await;received.send(()).unwrap();}
         else if mode==2{
