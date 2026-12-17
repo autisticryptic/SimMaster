@@ -7,11 +7,17 @@ use std::{collections::VecDeque,sync::Arc};
 use tokio::{io::AsyncWriteExt,net::TcpListener,sync::oneshot};
 use tokio_rustls::rustls::{ServerConfig,version::TLS13};
 
-pub(crate) struct CommonPeer{peer:Peer,sender:RecordSender,receiver:RecordReceiver,records:Records,last_client:u16,pending:VecDeque<Vec<u8>>}
+pub(crate) struct CommonPeer{pub(crate) peer:Peer,sender:RecordSender,receiver:RecordReceiver,records:Records,last_client:u16,pending:VecDeque<Vec<u8>>}
 impl CommonPeer{
  pub(crate) async fn open(listener:TcpListener,config:Arc<ServerConfig>)->Self{Self::open_mode(listener,config,RecordSecurity::SeededXor).await}
  pub(crate) async fn open_mode(listener:TcpListener,config:Arc<ServerConfig>,mode:RecordSecurity)->Self{
-  let mut peer=Peer::accept_start(listener,config,false).await;peer.start().await;let last_client=peer.client_start;
+  Self::start_peer(Peer::accept_start(listener,config,false).await,mode).await
+ }
+ pub(crate) async fn open_media(listener:TcpListener,config:Arc<ServerConfig>,network:u16,port:u16)->Self {
+  Self::start_peer(Peer::accept_route(listener,config,false,(network,0,port)).await,RecordSecurity::SeededXor).await
+ }
+ async fn start_peer(mut peer: Peer, mode: RecordSecurity) -> Self {
+  peer.start().await;let last_client=peer.client_start;
   Self{peer,sender:RecordSender::new(mode,(mode==RecordSecurity::SeededXor).then_some(0x12345678)).unwrap(),receiver:RecordReceiver::new(mode),records:Records::default(),last_client,pending:VecDeque::new()}
  }
  pub(crate) async fn send(&mut self,packets:&[Vec<u8>]){

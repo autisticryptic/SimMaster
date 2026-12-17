@@ -132,6 +132,25 @@ impl ChannelSession {
         let (network, node) = if source.mask & 4 != 0 { (source.forward_network, source.forward_node) } else { (source.network, source.node) };
         (network, node, source.port) == (self.remote.network, self.remote.node, self.remote.port)
     }
+    /// Split datagram media from reliable records only on a dedicated stream.
+    /// Enforce the same lease generation and peer check as the record path.
+    pub(super) fn split_media(&self, owner: &AttemptOwner, scope: &RpcConnectionScope,
+        deliveries: &mut Vec<PortDelivery>, queue: &mut Vec<TransportBytes>) -> Result<(), SessionError> {
+        if !self.ready_for(owner, scope) { return Err(SessionError::Scope); }
+        let mut reliable = Vec::new();
+        for delivery in deliveries.drain(..) {
+            let Some((routing, wire, _)) = delivery.for_channel(owner, scope, &self.claim) else { continue; };
+            if !self.from_original_peer(routing) { continue; }
+            if wire.starts_with(&[0xff, 0xff]) { reliable.push(delivery); continue; }
+            if wire == [0] { continue; }
+            if queue.len() >= 128 || wire.len() > super::tcp_mpath::MAX_MPATH_PAYLOAD + 5 || wire.len() < 5 {
+                return Err(SessionError::Configuration);
+            }
+            queue.push(TransportBytes::from_bytes(wire.to_vec()));
+        }
+        *deliveries = reliable;
+        Ok(())
+    }
     /// Stage a WHOLE original Router delivery group. Foreign peer/lease/claim
     ///inputs are ignored BEFORE parsing or clock mutation. One later malformed
     ///matched input drops all staged plaintext and closes only this session.

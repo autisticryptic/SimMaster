@@ -4,7 +4,7 @@
 //! original call, account scope, media scope, trust and RPC sequence are retained.
 use super::{
     call_control::{CallControlTicket,OwnedCallOperationReply,validate_routing},
-    legacy_config::{ConfigDecodeKey,decode_configuration}, object_reference::parse_object_reference,
+    legacy_config::{ConfigDecodeKey,decode_configuration}, object_reference::{parse_object_reference, ObjectReference, ReferenceTarget, ReferenceEndpoint},
     rpc_calls::CallOperation,rpc_envelope::{decode_reply,encode_request},
     rpc_endpoint::{EndpointConnectInputs,decode_endpoint_connect_result,encode_endpoint_connect,CONNECT_ENDPOINT_METHOD},
     rpc_pending::RpcConnectionScope,rpc_stream::{CodecError,RpcBytes,RpcProperty,MAX_STREAM_BYTES},
@@ -15,10 +15,11 @@ use std::{fmt,sync::Arc,time::Duration};
 use zeroize::Zeroizing;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum MediaError{Scope,Configuration,UnsupportedReference,MissingProperty,Protocol,Rejected,Timeout,Io,Closed,Backpressure,AlreadyStarted}
+pub enum MediaError{Scope,Configuration,UnsupportedReference,MissingProperty,Protocol,Rejected,Timeout,Io,Closed,Backpressure,AlreadyStarted,VirtualRoute,DirectRejected}
 impl MediaError{pub fn code(self)->&'static str{match self{
     Self::Scope=>"jegotrip_media_scope_invalid",Self::Configuration=>"jegotrip_media_configuration_invalid",
     Self::UnsupportedReference=>"jegotrip_media_reference_unsupported",Self::MissingProperty=>"jegotrip_media_property_missing",
+    Self::VirtualRoute=>"jegotrip_media_virtual_route",Self::DirectRejected=>"jegotrip_media_direct_rejected",
     Self::Protocol=>"jegotrip_media_protocol_invalid",Self::Rejected=>"jegotrip_media_endpoint_rejected",
     Self::Timeout=>"jegotrip_media_deadline_expired",Self::Io=>"jegotrip_media_io_failed",
     Self::Closed=>"jegotrip_media_closed",Self::Backpressure=>"jegotrip_media_backpressure",Self::AlreadyStarted=>"jegotrip_media_already_started",
@@ -62,6 +63,48 @@ impl MediaEndpointProfile{
     }
 }
 
+/// An SARC coordinate is only meaningful within the trusted Router. It must
+/// never be interpreted as an IP address, a DNS name or an OS socket port.
+pub(super) struct VirtualRoute(ObjectReference);
+impl VirtualRoute {
+    pub(super) fn parse(raw: &[u8]) -> Result<Self, MediaError> {
+        let fail = MediaError::UnsupportedReference;
+        let reference = parse_object_reference(raw).map_err(|_| fail)?;
+        let ReferenceTarget::Direct(endpoints) = reference.target() else { return Err(fail); };
+        let [peer] = endpoints.as_slice() else { return Err(fail); };
+        if reference.components().len() != 1 || reference.identity().len() > 256 || peer.scheme() != b"sarc"
+            || !reference.identity().iter().all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'#' | b'.' | b'-' | b'_'))
+            || !peer.host().iter().all(u8::is_ascii_digit) || peer.host().starts_with(b"0")
+            || peer.router_host().is_err() || reference.encode_native().map_err(|_| fail)?.expose_to_backend() != raw {
+            return Err(fail);
+        }
+        Ok(Self(reference))
+    }
+    pub(super) fn endpoint(&self) -> &ReferenceEndpoint {
+        let ReferenceTarget::Direct(endpoints) = self.0.target() else { unreachable!() };
+        &endpoints[0]
+    }
+    pub(super) fn identity(&self) -> &[u8] { self.0.identity() }
+    pub(super) fn raw(&self) -> &[u8] { self.0.original_factory_input() }
+}
+fn accept_fields<'a>(data: &[RpcProperty<'a>]) -> Result<(&'a [u8], &'a [u8]), MediaError> {
+    let field = |key: &[u8]| data.iter().find(|p| p.key == key).map(|p| p.value);
+    let get = |name: &[u8]| {
+        let alternate = match name {
+            b"endpoint" => field(b"calleeEp"),
+            b"content" => field(b"rtpGateway.cp"),
+            _ => return Err(MediaError::MissingProperty),
+        };
+        let primary = field(name);
+        match (primary.filter(|v| !v.is_empty()), alternate.filter(|v| !v.is_empty())) {
+            (Some(a), Some(b)) if a != b => Err(MediaError::Protocol),
+            (Some(a), _) | (_, Some(a)) => Ok(a),
+            _ => primary.or(alternate).ok_or(MediaError::MissingProperty),
+        }
+    };
+    Ok((get(b"endpoint")?, get(b"content")?))
+}
+
 /// Prepared from an original, positive, matched Accept operation, never from
 /// caller-supplied decoded property data. Destination is bound before connect.
 /// This is a new PHYSICAL media session: its own request sequence cannot collide
@@ -69,10 +112,37 @@ impl MediaEndpointProfile{
 pub(super) struct MediaEndpointPlan{
     owner:AttemptOwner,ticket:CallControlTicket,scope:RpcConnectionScope,profile:Arc<MediaEndpointProfile>,
     reference:Zeroizing<String>,request:Option<RpcBytes>,id:i32,pending:bool,mpath:bool,
+    routed: Option<(VirtualRoute, Zeroizing<Vec<u8>>)>,
 }
 impl fmt::Debug for MediaEndpointPlan{fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.write_str("MediaEndpointPlan(<redacted>)")}}
 impl Drop for MediaEndpointPlan{fn drop(&mut self){self.scope.close();}}
 impl MediaEndpointPlan{
+    pub(super) fn prepare_routed(reply:&OwnedCallOperationReply, ticket:&CallControlTicket,
+        profile:Arc<MediaEndpointProfile>) -> Result<Self,MediaError> {
+        let owner = ticket.owner();
+        let account = ticket.connection_scope();
+        if !ticket.is_live() || !reply.original_call(ticket) || reply.operation() != CallOperation::Accept
+            || !reply.accepted() || reply.native_id() != ticket.native_id() { return Err(MediaError::Scope); }
+        let data = reply.properties_for(owner, &account).ok_or(MediaError::Scope)?;
+        let (endpoint, content) = accept_fields(&data)?;
+        if content.is_empty() { return Err(MediaError::MissingProperty); }
+        let decoded = decode_configuration(endpoint, profile.key.as_ref()).map_err(|_| MediaError::UnsupportedReference)?;
+        let route = VirtualRoute::parse(decoded.expose_to_backend())?;
+        if !ticket.begin_media() { return Err(MediaError::AlreadyStarted); }
+        Ok(Self { owner:owner.clone(), ticket:ticket.captured_copy(), scope:RpcConnectionScope::fresh(), profile,
+            reference: Zeroizing::new(String::new()), request:None, id:1, pending:true, mpath:false,
+            routed:Some((route, Zeroizing::new(content.to_vec()))) })
+    }
+    pub(super) fn virtual_route(&self) -> Option<&VirtualRoute> { self.routed.as_ref().map(|(r,_)| r) }
+    pub(super) fn routed_request(&self, port:u16) -> Result<RpcBytes,MediaError> {
+        let (route, content) = self.routed.as_ref().ok_or(MediaError::Configuration)?;
+        if !self.live() || !self.pending || port == 0 { return Err(MediaError::Scope); }
+        let port = port.to_string();
+        let args = encode_endpoint_connect(EndpointConnectInputs { content, features:&[],
+            properties:&[RpcProperty { key:b"Client.ArcPort", value:port.as_bytes() }] }).map_err(|_| MediaError::Configuration)?;
+        encode_request(self.id, &[RpcProperty { key:b"id",value:route.identity() }], CONNECT_ENDPOINT_METHOD.as_bytes(),
+            args.expose_to_transport()).map_err(|_| MediaError::Protocol)
+    }
     /// Production creates the physical destination internally. It cannot reuse
     /// an account/another call's scope or collide with that scope's sequence 1.
     pub(super) fn prepare(reply:&OwnedCallOperationReply,ticket:&CallControlTicket,
@@ -98,11 +168,14 @@ impl MediaEndpointPlan{
         if !ticket.is_live()||!scope.is_open()||scope.matches(&account)||!reply.original_call(ticket)
             ||reply.operation()!=CallOperation::Accept||!reply.accepted()||reply.native_id()!=ticket.native_id()||original_arc_port==Some(0){return Err(MediaError::Scope);}
         let data=reply.properties_for(owner,&account).ok_or(MediaError::Scope)?;
-        let get=|name:&[u8]|data.iter().find(|p|p.key==name).map(|p|p.value).ok_or(MediaError::MissingProperty);
-        let endpoint=get(b"endpoint")?;let content=get(b"content")?;
+        let (endpoint, content) = accept_fields(&data)?;
         let decoded=decode_configuration(endpoint,profile.key.as_ref()).map_err(|_|MediaError::UnsupportedReference)?;
         let reference=parse_object_reference(decoded.expose_to_backend()).map_err(|_|MediaError::UnsupportedReference)?;
-        reference.direct_raw_tcp().map_err(|_|MediaError::UnsupportedReference)?;
+        if reference.direct_raw_tcp().is_err() {
+            return Err(if VirtualRoute::parse(decoded.expose_to_backend()).is_ok() {
+                MediaError::VirtualRoute
+            } else { MediaError::UnsupportedReference });
+        }
         if profile.routing.iter().find(|p|p.key.as_slice()==b"id").map(|p|p.value.as_slice())!=Some(reference.identity()){
             return Err(MediaError::UnsupportedReference);
         }
@@ -120,7 +193,7 @@ impl MediaEndpointPlan{
         // Consume one original-call admission only after all configuration and
         // request bounds pass. A prior/failed/dropped plan never reopens it.
         if !ticket.begin_media(){return Err(MediaError::AlreadyStarted);}
-        Ok(Self{owner:owner.clone(),ticket:ticket.captured_copy(),scope,profile,reference:Zeroizing::new(text.to_owned()),request:Some(request),id,pending:true,mpath:original_arc_port.is_none()})
+        Ok(Self{owner:owner.clone(),ticket:ticket.captured_copy(),scope,profile,reference:Zeroizing::new(text.to_owned()),request:Some(request),id,pending:true,mpath:original_arc_port.is_none(),routed:None})
     }
     pub(super) fn is_mpath(&self)->bool{self.mpath}
     pub(super) fn owner(&self)->&AttemptOwner{&self.owner}
@@ -128,6 +201,7 @@ impl MediaEndpointPlan{
     pub(super) fn ticket(&self)->CallControlTicket{self.ticket.captured_copy()}
     pub(super) fn profile(&self)->&MediaEndpointProfile{&self.profile}
     pub(super) fn connection(&self)->Result<ConnectionInput<'_>,MediaError>{
+        if self.routed.is_some() { return Err(MediaError::VirtualRoute); }
         if !self.live(){return Err(MediaError::Scope);}
         Ok(ConnectionInput{server_reference:&self.reference,authority:self.profile.trust.authority(),root_der_base64:self.profile.trust.root_der_base64(),
             enable_sni:self.profile.trust.enable_sni(),reference_decode_key:None})
@@ -158,6 +232,12 @@ pub(super) struct OwnedMediaEndpointReply{
 }
 impl fmt::Debug for OwnedMediaEndpointReply{fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.write_str("OwnedMediaEndpointReply(<redacted>)")}}
 impl OwnedMediaEndpointReply{
+    pub(super) fn direct_route(&self, plan: &MediaEndpointPlan) -> Result<VirtualRoute, MediaError> {
+        if plan.routed.is_none() || !self.matches(&plan.ticket, &plan.scope, &plan.profile) { return Err(MediaError::Scope); }
+        let route = self.properties.iter().find(|p| p.key.as_slice() == b"out.directContent")
+            .ok_or(MediaError::MissingProperty)?;
+        VirtualRoute::parse(&route.value)
+    }
     pub(super) fn matches(&self,ticket:&CallControlTicket,scope:&RpcConnectionScope,profile:&Arc<MediaEndpointProfile>)->bool{
         self.owner==*ticket.owner()&&self.ticket.same_call(ticket)&&self.scope.matches(scope)&&self.scope.is_open()&&ticket.is_live()&&Arc::ptr_eq(&self.profile,profile)
     }

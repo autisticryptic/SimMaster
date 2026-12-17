@@ -235,6 +235,17 @@ impl fmt::Debug for RuntimeProfile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("RuntimeProfile(<redacted>)") }
 }
 impl RuntimeProfile {
+    /// Media destinations are logical peers on the approved account Router.
+    /// Accept and Endpoint results cannot substitute a physical TLS target.
+    pub(super) fn media_router(&self) -> Option<(&super::router_connector::RouterPolicy,
+        Vec<RpcProperty<'_>>, super::router_runtime::RouterTimeouts)> {
+        let common = self.common.as_ref()?;
+        if !self.native_call_control { return None; }
+        Some((&common.router, borrowed(&common.access), super::router_runtime::RouterTimeouts {
+            connect: common.connect_timeout, handshake: self.handshake_timeout,
+            partial: self.partial_timeout, io: self.io_timeout, startup: common.startup_timeout,
+        }))
+    }
     #[cfg(test)]pub(crate) fn connect_detail_test_gate(&mut self,step:super::connect_failure_detail::ConnectFailureStep)->Result<Arc<super::router_connect_detail_test_gate::RouterConnectTestGate>,ProfileError>{
         Ok(self.common.as_mut().ok_or(ProfileError::InvalidConfiguration)?.router.connect_detail_test_gate(step))
     }
@@ -660,6 +671,11 @@ impl NativeHostingBackend {
         let Ok(attempt) = self.original(owner) else { return false; };
         attempt.scope.matches(scope) && scope.is_open() && !scope.session_revoked() && lock(&attempt.state).configured
             && (self.profile.call_incoming.is_some() || self.profile.native_receivers.is_some()) && (self.profile.call_control.is_some() || self.profile.native_call_control)
+    }
+    pub(super) fn media_profile(&self, ticket: &CallControlTicket) -> Option<Arc<RuntimeProfile>> {
+        (self.profile.native_call_control && ticket.is_live()
+            && self.original_call_receiver_ready(ticket.owner(), &ticket.connection_scope()))
+            .then(|| self.profile.clone())
     }
     #[cfg(test)]
     pub(super) fn pause_original_polls_for_test(&self, owner: &AttemptOwner, scope: &RpcConnectionScope, paused: bool) -> Result<(), RuntimeError> {

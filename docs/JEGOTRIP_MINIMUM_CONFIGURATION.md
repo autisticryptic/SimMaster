@@ -92,10 +92,13 @@ App 只有收到外层 code0、`authentication_code=1` 后才进入成功分支�
 | `profile.native_receivers` | 可选原生本地接收器及独立DIRECT域策略 | 显式`{}`使用原空deny-list；a1c6d88软件已验证，仅支持原Router/Common与未限定本地对象，不与旧incoming/call_incoming混用，不授媒体/Alive能力 |
 | `incoming` / `call_incoming` / `call_control` | 旧精确对象/域及通话路由策略 | 旧绑定校验保留；新native模式可替代前两者，call_control仍需真实原路由。动态限定引用与完整装配仍有缺口，不从字符串推导就绪 |
 | `call_media` | 原媒体可信连接与本地音频/Trunk 策略 | 需正确配置与真实双向媒体验收，不是手机硬件身份 |
+| `call_media.content_direct` | 实验性虚拟媒体路由，默认 `false` | 仅适用于已启用原生通话控制的 Router/Common 线路。开启后，接听使用安装配置批准的 Router TLS 连接，先连接 Endpoint，再连接 ContentDirect。保留现有媒体配置校验、音频绑定和 Trunk 规则。 |
 | `cleanup_on_disconnect` / `reconnect` | 本地有限生命周期策略 | 可选，默认行为保留；不是 token 续期或 Android 离线唤醒 |
 | `profile.account_alive.outage_timeout_seconds` | 可选的独立保活中断时限，旧配置默认关闭 | 15 至 1800 秒，须大于单次 RPC 超时。仅在已明确允许原独立通道、保活间隔非零、`cleanup_on_disconnect` 已启用时可配置。 |
 
 启用保活中断时限后，接收就绪需要同时确认托管和独立保活注册。保活短暂中断期间保留收件处理，活动通话结束前暂缓因保活超时而清理。配置时应给已批准的备用地址留出连接和退避时间。只有另外配置 `reconnect` 才会在原连接清理完成后有限重连。会话撤销、地址未获准、未返回保活配置都不会触发自动重登。可在对应无忧行线路取消等待中的重连。
+
+`content_direct` 仅接受同一次接听回包里的单个数字 SARC 地址。主字段与备用字段冲突时会拒绝连接。两次握手共用 `rpc_timeout_ms`，上限 30 秒。只有第二次握手成功才进入已接通状态。此模式使用按通话独立建立的两条 Router 连接，尚待实网确认。失败后不会自动重放接听或切换传输方式。
 
 完整 JSON 仍是高级安装入口；**本表不是一份可直接导入的完整部署模板**。
 数据库不回显秘密，不是加密保险箱；配置、数据库、APK 和私有证据不提交到公开仓库。

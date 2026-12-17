@@ -34,6 +34,15 @@ impl CommonPath{
     }
     pub fn scope(&self)->RpcConnectionScope{self.scope.clone()}
     pub fn owner(&self)->AttemptOwner{self.owner.clone()}
+    pub(super) fn logical_port(&self) -> Option<u16> { self.stream.logical_port() }
+    pub(super) fn enable_media(&mut self) -> Result<(), CommonIoError> { Ok(self.stream.enable_media()?) }
+    pub(super) fn drain_media(&mut self) -> Result<Vec<TransportBytes>, CommonIoError> { Ok(self.stream.drain_media()?) }
+    pub(super) async fn send_media(&mut self, packet: &[u8], deadline: Instant) -> Result<(), CommonIoError> {
+        self.tick(deadline)?;
+        let end = self.bound(deadline);
+        self.stream.send_media(packet, end).await?;
+        self.tick(deadline)
+    }
     pub fn is_open_for(&self,owner:&AttemptOwner,scope:&RpcConnectionScope)->bool{self.original(owner,scope)}
     fn original(&self,owner:&AttemptOwner,scope:&RpcConnectionScope)->bool{
         &self.owner==owner&&self.scope.matches(scope)&&self.scope.is_open()&&self.live.load(Ordering::Acquire)&&self.stream.ready_for(owner,scope)

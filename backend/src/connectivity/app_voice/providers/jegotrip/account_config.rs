@@ -234,6 +234,8 @@ impl fmt::Debug for ProfileBytes { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CallMediaConfig {
+    #[serde(default)]
+    pub content_direct: bool,
     pub authority: Secret, pub root_der_base64: Secret, pub enable_sni: bool,
     pub routing: Vec<ProfileProperty>, pub features: Vec<ProfileBytes>, pub properties: Vec<ProfileProperty>,
     pub reference_decode_key: Option<Secret>, pub audio_bind_ip: IpAddr, pub allow_plain_media: bool,
@@ -367,6 +369,9 @@ impl AccountConfig {
 
     pub(super) fn runtime_calls(&self) -> Result<Option<super::call_settings::CallSettings>, &'static str> {
         let Some(media) = &self.call_media else { return Ok(None); };
+        if media.content_direct && (!self.profile.native_call_control || !matches!(&self.profile.route, ProfileRoute::RouterCommon(_))) {
+            return Err(INVALID);
+        }
         if media.native_lifecycle.is_some() && !self.profile.native_call_control {return Err(INVALID);}
         if self.profile.native_receivers.is_none() {
             if self.profile.call_incoming.is_none() || self.profile.call_control.is_none() { return Err(INVALID); }
@@ -375,6 +380,7 @@ impl AccountConfig {
         let features = media.features.iter().map(|feature| feature.value.as_slice()).collect::<Vec<_>>();
         let key = media.reference_decode_key.as_ref().map(|key| ConfigDecodeKey::supplied(key.expose_to_backend().as_bytes()).map_err(|_| INVALID)).transpose()?;
         super::call_settings::CallSettings::supplied(super::call_settings::Inputs {
+            content_direct: media.content_direct,
             authority: media.authority.expose_to_backend(), root: media.root_der_base64.expose_to_backend(), enable_sni: media.enable_sni,
             routing: &routing, features: &features, properties: &properties, key,
             connect_timeout: Duration::from_millis(self.profile.connect_timeout_ms), handshake_timeout: Duration::from_millis(self.profile.handshake_timeout_ms),
@@ -486,6 +492,8 @@ struct PrivateConfigRef<'a> { credentials: PrivateCredentialsRef<'a>, profile: P
     reconnect: Option<ReconnectPolicy> }
 #[derive(Serialize)]
 pub(super) struct PrivateCallMediaRef<'a> { authority: &'a str, root_der_base64: &'a str, enable_sni: bool,
+    #[serde(skip_serializing_if="std::ops::Not::not")]
+    content_direct: bool,
     routing: PrivateProperties<'a>, features: PrivateFeatures<'a>, properties: PrivateProperties<'a>, reference_decode_key: Option<&'a str>,
     audio_bind_ip: IpAddr, allow_plain_media: bool, trunk: Option<&'a crate::platform::config::TrunkProfileConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -663,6 +671,7 @@ impl<'a> PrivateConfigRef<'a> {
             cleanup_on_disconnect: config.cleanup_on_disconnect,
             reconnect: config.reconnect,
             call_media: config.call_media.as_ref().map(|media| PrivateCallMediaRef { authority: media.authority.expose_to_backend(),
+                content_direct: media.content_direct,
                 root_der_base64: media.root_der_base64.expose_to_backend(), enable_sni: media.enable_sni,
                 routing: PrivateProperties(&media.routing), features: PrivateFeatures(&media.features), properties: PrivateProperties(&media.properties),
                 reference_decode_key: exposed(&media.reference_decode_key), audio_bind_ip: media.audio_bind_ip, allow_plain_media: media.allow_plain_media,
@@ -705,6 +714,7 @@ pub(super) fn private_bootstrap_ref(b: &BootstrapConfig) -> PrivateBootstrapRef<
 }
 pub(super) fn private_call_media_ref(m: &CallMediaConfig) -> PrivateCallMediaRef<'_> {
     PrivateCallMediaRef { authority: m.authority.expose_to_backend(), root_der_base64: m.root_der_base64.expose_to_backend(), enable_sni: m.enable_sni,
+        content_direct: m.content_direct,
         routing: PrivateProperties(&m.routing), features: PrivateFeatures(&m.features), properties: PrivateProperties(&m.properties),
         reference_decode_key: exposed(&m.reference_decode_key), audio_bind_ip: m.audio_bind_ip, allow_plain_media: m.allow_plain_media, trunk: m.trunk.as_ref(),native_lifecycle:m.native_lifecycle,call_notifications:m.call_notifications }
 }

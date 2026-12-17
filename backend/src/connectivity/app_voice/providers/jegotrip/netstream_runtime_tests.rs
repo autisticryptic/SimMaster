@@ -36,9 +36,12 @@ fn frame(bytes:&[u8])->Frame{
  let (previous,body)=if original.kind==PacketKind::Data{let(prev,body)=native_channel::previous_data(&original).unwrap();(Some(prev),body)}else{(None,original.body)};
  Frame{wire:packet.sequence,root:original.sequence,kind:original.kind,previous,body:body.to_vec(),ack:packet.ack_sequence}
 }
-pub(crate) struct Peer{pub tls:TlsStream<TcpStream>,port:u16,pub client_start:u16,pub client_high:u16,pub client_delivered:u16,pub next_channel:u16,pub last_data:u16,router_sequence:u16}
+pub(crate) struct Peer{pub tls:TlsStream<TcpStream>,pub port:u16,remote:(u16,u32,u16),pub client_start:u16,pub client_high:u16,pub client_delivered:u16,pub next_channel:u16,pub last_data:u16,router_sequence:u16}
 impl Peer{
  pub(crate) async fn accept_start(listener:TcpListener,config:Arc<ServerConfig>,drop_first:bool)->Self{
+  Self::accept_route(listener,config,drop_first,(42,7,98)).await
+ }
+ pub(crate) async fn accept_route(listener:TcpListener,config:Arc<ServerConfig>,drop_first:bool,remote:(u16,u32,u16))->Self{
   let(tcp,_)=listener.accept().await.unwrap();let mut tls=tokio_rustls::TlsAcceptor::from(config).accept(tcp).await.unwrap();
   let first=read_packet(&mut tls).await.unwrap().unwrap();let(_,body)=decode_path_header(&first).unwrap();let route=super::super::router_packets::decode_routed_body(body).unwrap();
   let request=decode_request(&route.payload[1..]).unwrap();assert_eq!(request.call_id,1);assert_eq!(request.method,b"clientConnect1.RouterClient.Common");
@@ -57,18 +60,35 @@ impl Peer{
     assert_eq!(header.packet_kind,0);assert_eq!(body.last(),Some(&0));tls.write_all(&node(router_sequence)).await.unwrap();router_sequence+=1;tls.flush().await.unwrap();
    }else{
     assert!(negotiated);assert_eq!((header.packet_kind,header.fragment_part),(0,1));let route=native_routing::decode_routing_body(body).unwrap();
-    assert_eq!((route.routing.destination.network,route.routing.destination.node,route.routing.destination.port),(42,7,98));assert_eq!(route.routing.source.mask,0);
+    assert_eq!((route.routing.destination.network,route.routing.destination.node,route.routing.destination.port),remote);assert_eq!(route.routing.source.mask,0);
     let start=frame(route.payload);assert_eq!(start.kind,PacketKind::Start);assert!(start.body.is_empty());
     assert!((0x4000..=0x7fff).contains(&start.root));if let Some(old)=original_start{assert_eq!(start.root,old);assert_ne!(start.wire,old);}else{original_start=Some(start.root);}
     if drop_first&&!dropped{dropped=true;continue;}
-    return Self{tls,port:route.routing.source.port,client_start:start.root,client_high:start.wire,client_delivered:start.root.wrapping_sub(1),next_channel:0x9000,last_data:0x9000,router_sequence};
+    return Self{tls,port:route.routing.source.port,remote,client_start:start.root,client_high:start.wire,client_delivered:start.root.wrapping_sub(1),next_channel:0x9000,last_data:0x9000,router_sequence};
    }
   }
  }
  pub(crate) fn routed(&mut self,packet:&[u8])->Vec<u8>{
-  let payload=netstream_records::escape_channel(packet).unwrap();let route=Routing{source:RouteAddress{mask:3,network:42,node:7,port:98,..Default::default()},
-   destination:RouteAddress{port:self.port,..Default::default()},..Default::default()};let body=native_routing::encode_routing_body(&route,payload.expose_to_transport()).unwrap();
+  let payload=netstream_records::escape_channel(packet).unwrap();
+  self.datagram(payload.expose_to_transport(),self.remote.2)
+ }
+ pub(crate) fn datagram(&mut self,payload:&[u8],source_port:u16)->Vec<u8>{
+  let route=Routing{source:RouteAddress{mask:if self.remote.1==0 {1}else{3},network:self.remote.0,node:self.remote.1,port:source_port,..Default::default()},
+   destination:RouteAddress{port:self.port,..Default::default()},..Default::default()};let body=native_routing::encode_routing_body(&route,payload).unwrap();
   let wire=outer(self.router_sequence,0,1,body.expose_to_transport());self.router_sequence+=1;wire
+ }
+ pub(crate) async fn read_media(&mut self) -> Vec<u8> {
+  loop {
+   let raw=read_packet(&mut self.tls).await.unwrap().unwrap();
+   let(header,body)=decode_path_header(&raw).unwrap();
+   if header.packet_kind==3 || header.fragment_part==0 {continue;}
+   assert_eq!((header.packet_kind,header.fragment_part),(0,1));
+   let route=native_routing::decode_routing_body(body).unwrap();
+   if route.payload.starts_with(&[0xff,0xff]) { assert_eq!(frame(route.payload).kind,PacketKind::Probe);continue; }
+   assert_eq!(route.routing.source.port,self.port);
+   assert_eq!((route.routing.destination.network,route.routing.destination.node,route.routing.destination.port),self.remote);
+   return route.payload.to_vec();
+  }
  }
  async fn write_channel(&mut self,packet:&[u8]){let wire=self.routed(packet);self.tls.write_all(&wire).await.unwrap();self.tls.flush().await.unwrap();}
  pub(crate) async fn read_channel(&mut self)->Option<Frame>{

@@ -21,6 +21,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::{fmt, future::{poll_fn, Future}, net::{IpAddr, SocketAddr}, pin::Pin, sync::Arc, task::Poll, time::{Duration, Instant}};
 use tokio::{io::{AsyncWrite, ReadBuf}, net::UdpSocket, sync::{oneshot, Mutex}, task::JoinHandle};
 use zeroize::Zeroizing;
+#[path="content_direct_audio.rs"]
+mod content_direct;
 
 pub(super) struct BoundAudioSocket { ticket: CallControlTicket, socket: UdpSocket, local: SocketAddr }
 impl fmt::Debug for BoundAudioSocket { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("BoundAudioSocket(<redacted>)") } }
@@ -121,12 +123,26 @@ impl Drop for Retirement { fn drop(&mut self) { self.0.close(); } }
 pub(super) fn spawn(plan: MediaEndpointPlan, connector: Arc<dyn RuntimeConnector>, relay: AudioRelay)
     -> Result<(AudioHandle, AudioWaiter), MediaError> {
     if !relay.matches(&plan) { return Err(MediaError::Scope); }
+    start_audio(plan, relay, AudioRoute::Tcp(connector))
+}
+pub(super) fn spawn_routed(plan: MediaEndpointPlan, profile: Arc<super::runtime_backend::RuntimeProfile>, relay: AudioRelay)
+    -> Result<(AudioHandle, AudioWaiter), MediaError> {
+    if !plan.live() || !relay.bound.ticket.same_call(&plan.ticket()) || plan.virtual_route().is_none()
+        || profile.media_router().is_none() { return Err(MediaError::Scope); }
+    start_audio(plan, relay, AudioRoute::Direct(profile))
+}
+enum AudioRoute { Tcp(Arc<dyn RuntimeConnector>), Direct(Arc<super::runtime_backend::RuntimeProfile>) }
+fn start_audio(plan: MediaEndpointPlan, relay: AudioRelay, route: AudioRoute)
+    -> Result<(AudioHandle, AudioWaiter), MediaError> {
     let counts = Arc::new(RtpCounts::default());
     let worker_counts = counts.clone();
     let scope = plan.scope(); let ticket = plan.ticket(); let original_scope = scope.clone(); let (sender, receiver) = oneshot::channel();
     let join = tokio::spawn(async move {
         let _retirement = Retirement(original_scope); let mut sender = Some(sender);
-        let result = run(plan, connector, relay, &mut sender, &worker_counts).await;
+        let result = match route {
+            AudioRoute::Tcp(connector) => run(plan, connector, relay, &mut sender, &worker_counts).await,
+            AudioRoute::Direct(profile) => Box::pin(content_direct::run_direct(plan, profile, relay, &mut sender, &worker_counts)).await,
+        };
         if let Some(sender) = sender.take() { let _ = sender.send(Err(result.as_ref().err().copied().unwrap_or(MediaError::Closed))); }
         result
     });
