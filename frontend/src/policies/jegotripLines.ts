@@ -48,6 +48,26 @@ export function jegotripLines(summaries: JegotripAccountView[], accounts: AppAcc
   return lines
 }
 
+export function incomingAnswerLabel(receiver: AppAccountView): string | undefined {
+  if (receiver.phase !== 'hosted' || receiver.cleanup_error || receiver.reconnect_state === 'scheduled') return
+  const count = receiver.active_call_count
+  const usage = typeof count === 'number' && Number.isSafeInteger(count) && count >= 0
+    ? count === 0 ? '线路空闲' : `线路占用中（${count} 路）` : '占用状态未知'
+  switch (receiver.incoming_answer_path) {
+    case 'not_configured': return '尚未配置来电接听，请检查通话控制和音频配置。'
+    case 'trunk_pending': return 'Trunk 尚未就绪，请检查连接和分机绑定。'
+    case 'trunk_degraded': return 'Trunk 连接异常，请检查接听端。'
+    case 'external_rtp':
+    case 'trunk_listening':
+    case 'trunk_registered': {
+      const path = receiver.incoming_answer_path === 'external_rtp' ? '需外部 RTP 接听端'
+        : receiver.incoming_answer_path === 'trunk_listening' ? '静态 Trunk 已监听' : 'Trunk 已注册'
+      return `${path} · ${receiver.incoming_call_ready === true ? usage : '来电接收器未就绪'}`
+    }
+    default: return undefined
+  }
+}
+
 export function receiverStatus(receiver?: AppAccountView) {
   if (!receiver) return { label: '未关联接收器', stage: 0 }
   if (receiver.reconnect_state === 'scheduled') return { label: '等待自动重连', stage: 0 }

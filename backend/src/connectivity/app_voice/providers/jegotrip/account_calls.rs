@@ -122,6 +122,23 @@ impl CallService {
     #[cfg(test)]
     pub(super) fn invite_holders_for_test(&self)->usize{lock(&self.invites).retained_holders()}
     pub(super) async fn trunk_status(&self)->crate::services::trunk::runtime::TrunkRuntimeStatus{self.trunk.status().await}
+    /// Report only the configured handoff and local driver state. No SIP
+    /// addresses, credentials, or claims about the remote handset or audio.
+    pub(super) async fn answer_path(&self) -> &'static str {
+        use crate::{platform::config::TrunkRegistrationMode, services::trunk::runtime::{TrunkPhase, TrunkStage}};
+        let Some(profile) = self.settings.trunk.as_ref().filter(|p| p.enabled) else { return "external_rtp"; };
+        let status = self.trunk.snapshot().await;
+        if status.phase == TrunkPhase::Degraded { return "trunk_degraded"; }
+        if !status.enabled || status.registration_mode != profile.registration_mode
+            || !self.operator.has_trunk_consumer() || self.operator.trunk_local_ip().is_none() {
+            return "trunk_pending";
+        }
+        match (status.registration_mode, status.phase, status.stage) {
+            (TrunkRegistrationMode::StaticPeer, TrunkPhase::Ready, TrunkStage::Listening) => "trunk_listening",
+            (TrunkRegistrationMode::OutboundRegister, TrunkPhase::Registered, TrunkStage::Registered) if status.registered => "trunk_registered",
+            _ => "trunk_pending",
+        }
+    }
     /// Install once, before publishing the call. Ringing has no media actor yet,
     /// but still owns history/Trunk state which must end with its original scope.
     fn watch_original(self: &Arc<Self>, call: &Arc<Call>) {

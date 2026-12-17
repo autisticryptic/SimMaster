@@ -403,6 +403,8 @@ export interface AppAccountView {
   reconnect_state?: 'scheduled' | 'exhausted' | 'not_retryable' | 'start_rejected' | 'unsupervised' | 'restarted'
   reconnect_error?: string
   incoming_call_ready: boolean
+  incoming_answer_path?: 'not_configured' | 'external_rtp' | 'trunk_pending' | 'trunk_degraded' | 'trunk_listening' | 'trunk_registered'
+  active_call_count?: number
   incoming_message_ready: boolean
   outbound_authorized: boolean
   last_error?: string

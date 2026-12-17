@@ -20,7 +20,10 @@ async fn batch_info(peer:&mut CommonPeer,db:&crate::platform::db::Database){
     peer.send(&[info_packet(95,7,true,BODY)]).await;next_reply(peer,95,true).await;assert_eq!(count(db),1);
 }
 async fn scenario(mode:u8){
-    let cert=Certificates::generate("IP:127.0.0.1");let listener=TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,0)).await.unwrap();let port=listener.local_addr().unwrap().port();let server=cert.server_config(&TLS13);let temp=TempDatabase::new();let manager=AccountManager::new(temp.database.clone());let account=manager.create(info_config(&cert.root,port,if mode>=4{100}else{3000},mode!=5),100).await.unwrap().account;let line=account.line_id.clone();let db=temp.database.clone();
+    // Only the unsupported/malformed cases wait for a missing hint to expire.
+    // Duplicate content must go through the normal durable receipt path.
+    let timeout = if matches!(mode, 4 | 5) { 1000 } else { 3000 };
+    let cert=Certificates::generate("IP:127.0.0.1");let listener=TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,0)).await.unwrap();let port=listener.local_addr().unwrap().port();let server=cert.server_config(&TLS13);let temp=TempDatabase::new();let manager=AccountManager::new(temp.database.clone());let account=manager.create(info_config(&cert.root,port,timeout,mode!=5),100).await.unwrap().account;let line=account.line_id.clone();let db=temp.database.clone();
     let(go,wait)=tokio::sync::oneshot::channel();let(ready,observed)=tokio::sync::oneshot::channel();let(replay,wait_replay)=tokio::sync::oneshot::channel();let(done,finished)=tokio::sync::oneshot::channel();
     let serving=tokio::spawn(async move{bounded(async move{
         let mut peer=CommonPeer::open(listener,server).await;

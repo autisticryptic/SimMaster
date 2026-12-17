@@ -60,6 +60,10 @@ pub struct AccountView {
     pub phase: &'static str,
     pub io_cleanup_required: bool,
     pub incoming_call_ready: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incoming_answer_path: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_call_count: Option<usize>,
     pub incoming_message_ready: bool,
     pub outbound_authorized: bool,
     pub provider_availability: &'static str,
@@ -119,6 +123,7 @@ fn view(metadata: AccountMetadata, phase: Phase, cleanup: bool, error: Option<&'
         phase: phase_name(phase), io_cleanup_required: cleanup,
         // A hosted SDK acknowledgement is not verified SMS/call/media support.
         incoming_call_ready: false, incoming_message_ready: false, outbound_authorized: false,
+        incoming_answer_path: None, active_call_count: None,
         provider_availability: "unsupported", manual_start_required: true, cleanup_on_disconnect: None, cleanup_error: None,
         reconnect_attempt: None, reconnect_state: None, reconnect_error: None, account_alive_state:None, startup_failure:None, startup_tls_detail:None, startup_connect_detail:None, im_user_read_supported:None, im_user_read_recipient_supported:None, im_read_status_supported:None, im_read_status_recipient_supported:None, im_send_supported:None, im_reconciliation_supported:None, user_entry_supported:None, user_entry_uid_local_supported:None, last_error: error }
 }
@@ -430,6 +435,12 @@ impl AccountManager {
         if run.finalized.load(Ordering::SeqCst) && self.database.with_conn(|conn|account_runs::ownership_pending(conn,&metadata.line_id))? {
             return Ok(view(metadata,Phase::Disconnected,true,Some("app_account_runtime_owner_unconfirmed")));
         }
+        // Read the original run's driver without holding the controller over
+        // an await. Recheck the run and receiver before publishing its state.
+        let answer_path = match &run.calls {
+            Some(calls) => calls.answer_path().await,
+            None => "not_configured",
+        };
         let mut controller = run.controller.lock().await;
         controller.tick(now, Instant::now());
         let terminal = *lock(&run.terminal_observation);
@@ -473,6 +484,10 @@ impl AccountManager {
         if controller.phase() == Phase::Hosted && run.call_ready(now) {
             snapshot.incoming_call_ready = true;
             snapshot.provider_availability = "available";
+        }
+        if observed_phase == Phase::Hosted && run.accepting.load(Ordering::SeqCst) && !run.stopping.load(Ordering::SeqCst) {
+            snapshot.incoming_answer_path = Some(answer_path);
+            snapshot.active_call_count = run.calls.as_ref().map(|calls| calls.active_count());
         }
         Ok(snapshot)
     }

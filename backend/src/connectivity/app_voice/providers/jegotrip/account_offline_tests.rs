@@ -98,7 +98,10 @@ async fn racing_offline_hints_only_fetch_the_uncovered_tail_and_never_skip_the_c
         manager.start(&line, 1, 100).await.unwrap();
         checked.await.unwrap();
         wait_messages(&manager, &line, 4).await;
-        assert!(manager.get(&line, 100).await.unwrap().incoming_message_ready);
+        let sms_only = manager.get(&line, 100).await.unwrap();
+        assert!(sms_only.incoming_message_ready && !sms_only.incoming_call_ready);
+        assert_eq!(sms_only.incoming_answer_path, Some("not_configured"));
+        assert_eq!(sms_only.active_call_count, None);
         manager.stop(&line, 1, 100).await.unwrap();
         serving.await.unwrap();
     }).await.unwrap();

@@ -23,7 +23,7 @@ fn message(rpc:i32,index:i64,valid:bool)->Vec<u8>{
     let mut args=Writer::versioned().unwrap();args.bytes(n::im_data::MORE_MESSAGE_KIND).unwrap();args.properties(&[RpcProperty{key:b"Box",value:b"P2P/1_2"}]).unwrap();args.bytes(raw.finish().expose_to_transport()).unwrap();direct(rpc,n::rpc_incoming::ONLINE_MESSAGE_METHOD.as_bytes(),args.finish().expose_to_transport(),b"MessageReceiver",None)
 }
 async fn next_reply(peer:&mut CommonPeer,id:i32,accepted:bool){
-    loop{let p=peer.next().await.unwrap();if p[0]==1{let r=decode_reply(&p[1..]).unwrap();assert_eq!(r.call_id,id);assert_eq!(r.result_code,0);assert_eq!(r.result_stream,if accepted{[0,1,0,0,0,0]}else{[0;6]});return;}
+    loop{let p=peer.next().await.unwrap();if p[0]==1{let r=decode_reply(&p[1..]).unwrap();assert_eq!(r.call_id,id);assert_eq!(r.result_code,0);assert_eq!(r.result_stream,if accepted{[0,1,0,0,0,0]}else{[0;6]},"unexpected receipt for fixture RPC {id}");return;}
         let request=decode_request(&p[1..]).unwrap();assert_eq!(request.method,n::rpc_batch::SWAP_CALLS_METHOD.as_bytes(),"IM consumes original inbound data, not fabricated reads/outbound sends");let mut r=Reader::versioned(request.arguments).unwrap();assert_eq!(r.bytes().unwrap(),b"fixture-user");assert_eq!(r.bytes().unwrap(),b"fixture-original-selector");let payload=n::rpc_batch::read_payload(&mut r).unwrap();assert!(payload.results.is_empty());peer.send(&[reply(request.call_id,&n::runtime_backend::tests::swap_result(None,true,payload.fields))]).await;
     }
 }

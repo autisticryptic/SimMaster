@@ -53,7 +53,12 @@ async fn positive(operator_commands:bool){
     assert_eq!(registry.capability_availability(super::super::PROVIDER_ID,&line,VoiceCapability::Conference),ProviderAvailability::Unsupported);
     assert_eq!(registry.implemented_operations(super::super::PROVIDER_ID).as_slice(),super::super::BASIC_INBOUND_OPERATIONS);
     let link=manager.call_operator(&line).await.unwrap();let mut events=link.subscribe_events();
-    assert!(!manager.get(&line,100).await.unwrap().outbound_authorized);go.send(()).unwrap();let call=first_call(&manager,&line).await;
+    let before = manager.get(&line, 100).await.unwrap();
+    assert!(!before.outbound_authorized);
+    assert_eq!(before.incoming_answer_path, Some("external_rtp"));
+    assert_eq!(before.active_call_count, Some(0));
+    go.send(()).unwrap();let call=first_call(&manager,&line).await;
+    assert_eq!(manager.get(&line, 100).await.unwrap().active_call_count, Some(1));
     assert_eq!(call.peer,"fixture-caller");assert!(!call.media_active);assert!(!temp.database.get_call_by_id(call.history_id).unwrap().unwrap().answered);
     let offered=PlainAudioOffer::trunk(call.sdp.as_ref().unwrap().as_bytes(),true).unwrap().endpoint().unwrap();
     if operator_commands{link.send_command(OperatorCommand::AcceptCall{call_id:call.id.clone(),body:answer}).unwrap();phase(&manager,&line,&call.id,"connected").await;}
@@ -70,7 +75,10 @@ async fn positive(operator_commands:bool){
     bounded(async{loop{if matches!(events.recv().await.unwrap(),OperatorEvent::Ended{call_id}if call_id==call.id){break;}}}).await;
     assert_eq!(link.diagnostics().active_relays,0);assert_eq!(link.diagnostics().rtp_to_asterisk_packets,1);assert_eq!(link.diagnostics().rtp_from_asterisk_packets,1);
     assert_eq!(manager.reserve_outbound(&line,revision).err(),Some("app_account_outbound_unsupported"));
+    assert_eq!(manager.get(&line, 100).await.unwrap().active_call_count, Some(0));
     done.send(()).unwrap();bounded(manager.stop(&line,revision,100)).await.unwrap();bounded(sdk_task).await.unwrap();assert!(dropped.load(Ordering::SeqCst));
+    let stopped = manager.get(&line, 100).await.unwrap();
+    assert_eq!((stopped.incoming_answer_path, stopped.active_call_count), (None, None));
     assert!(!temp.database.with_conn(|conn|account_runs::ownership_pending(conn,&line)).unwrap());assert_eq!(factory.build_count(),1);
 }
 #[tokio::test]
