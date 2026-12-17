@@ -191,6 +191,34 @@ fn telephone_event_mapping_is_separate_from_voice_and_survives_original_answer_p
     let event_only = body.replace("RTP/AVP 0 8 101", "RTP/AVP 101"); assert!(PlainAudioOffer::trunk(event_only.as_bytes(), true).is_err());
 }
 #[test]
+fn relay_preserves_static_g729_only_for_matching_audio_and_does_not_enable_modem_negotiation() {
+    let mixed = String::from_utf8(SDP.to_vec()).unwrap().replace("RTP/AVP 0 8", "RTP/AVP 18 8 101")
+        .replace("a=rtpmap:0 PCMU/8000", "a=rtpmap:18 G729/8000\r\na=fmtp:18 annexb=no\r\na=rtpmap:101 telephone-event/8000");
+    let offer = PlainAudioOffer::trunk(mixed.as_bytes(), true).unwrap();
+    let selected = mixed.replace("RTP/AVP 18 8 101", "RTP/AVP 18").replace("a=rtpmap:8 PCMA/8000\r\n", "")
+        .replace("a=rtpmap:101 telephone-event/8000\r\n", "");
+    let answer = PlainAudioOffer::trunk(selected.as_bytes(), true).unwrap();
+    assert_eq!(offer.matching_payloads(&answer).unwrap(), vec![18]);
+    assert!(crate::connectivity::core::voice::parse_audio_sdp(selected.as_bytes()).is_err());
+    assert!(crate::connectivity::core::voice::AudioCodec::from_token("g729").is_none());
+    let implicit = selected.replace("a=rtpmap:18 G729/8000\r\n", "");
+    assert_eq!(offer.matching_payloads(&PlainAudioOffer::trunk(implicit.as_bytes(), true).unwrap()).unwrap(), vec![18]);
+    for bad in ["G729/16000", "G729/8000/2", "telephone-event/8000", "PCMA/8000"] {
+        assert!(PlainAudioOffer::trunk(mixed.replace("G729/8000", bad).as_bytes(), true).is_err());
+    }
+    let changed = selected.replace("annexb=no", "annexb=yes");
+    assert!(offer.matching_payloads(&PlainAudioOffer::trunk(changed.as_bytes(), true).unwrap()).is_err());
+    let duplicate = format!("{selected}a=fmtp:18 annexb=yes\r\n");
+    assert!(PlainAudioOffer::trunk(duplicate.as_bytes(), true).is_err());
+    let pcma = offer.restrict(&["pcma".to_owned()]).unwrap();
+    assert!(pcma.matching_payloads(&answer).is_err());
+    let (_rpc, _, _, ticket, _) = accepted_context(ENDPOINT, CONTENT);
+    let sdp = pcma.with_local_endpoint(&ticket, "127.0.0.1:49152".parse().unwrap()).unwrap();
+    let text = std::str::from_utf8(&sdp).unwrap();
+    assert!(text.contains("RTP/AVP 8 101\r\n") && !text.contains("G729") && !text.contains("annexb="));
+}
+
+#[test]
 fn explicit_trunk_codec_allow_filters_native_offer_without_relabeling_payload_or_transcoding() {
     let offer = PlainAudioOffer::trunk(SDP, true).unwrap().restrict(&["pcmu".to_owned()]).unwrap();
     assert_eq!(offer.matching_payloads(&offer).unwrap(),vec![0]);

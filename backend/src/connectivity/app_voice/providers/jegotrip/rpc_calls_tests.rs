@@ -5,6 +5,17 @@ use super::super::{rpc_envelope::{decode_request, encode_request}, rpc_stream::{
 
 const ID: u64 = 0x0123_4567_89ab_cdef;
 #[test]
+fn invitation_peer_extracts_only_a_safe_display_user() {
+    assert_eq!(invitation_peer(b"[username:+12025550101@fixture.invalid]"), Some("+12025550101"));
+    assert_eq!(invitation_peer(b"fixture-caller"), Some("fixture-caller"));
+    for invalid in [b"\xff".as_slice(), b"[username:@fixture.invalid]", b"[username:caller@a@b]",
+        b"[username:caller@fixture.invalid]\r\nOther: test", b"[username:caller;tag=test@a]",
+        b"[uid:123@a]", b"[username:caller@a..b]", b"sip:caller@fixture.invalid"] {
+        assert_eq!(invitation_peer(invalid), None);
+    }
+    assert_eq!(invitation_peer(&[b'a'; 129]), None);
+}
+#[test]
 fn created_id_requires_a_complete_positive_result_and_zero_reserved_word() {
     let mut valid = vec![0, 1];
     valid.extend_from_slice(&ID.to_be_bytes());

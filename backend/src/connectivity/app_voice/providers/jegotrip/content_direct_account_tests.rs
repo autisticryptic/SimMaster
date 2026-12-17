@@ -7,7 +7,17 @@ const ENDPOINT: &[u8] = b"#fixture-ep:sarc -h 42 -p 98;";
 const DIRECT: &[u8] = b"#fixture-direct:sarc -h 43 -p 99;";
 
 #[derive(Clone, Copy, PartialEq)]
-enum Outcome { Duplex, Interrupted, Rejected, Cancelled }
+enum Outcome { Duplex, G729, Interrupted, Rejected, Cancelled }
+
+fn relay_packet(outcome: Outcome, sequence: u16) -> Vec<u8> {
+    let mut bytes = audio(sequence);
+    if outcome == Outcome::G729 {
+        bytes[1] = 18;
+        bytes.truncate(32);
+        bytes[12..].fill(sequence as u8);
+    }
+    bytes
+}
 
 async fn expect_idle_probe(peer: &mut CommonPeer) {
     // Skip the immediate ACK for the handshake reply. No RPC or audio is
@@ -41,7 +51,7 @@ fn direct_media_is_private_opt_in_and_requires_the_native_router_profile() {
 }
 
 async fn scenario_direct(outcome: Outcome) {
-    let connected = matches!(outcome, Outcome::Duplex | Outcome::Interrupted);
+    let connected = matches!(outcome, Outcome::Duplex | Outcome::G729 | Outcome::Interrupted);
     let cert = Certificates::generate("IP:127.0.0.1");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap().into_std().unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -72,9 +82,12 @@ async fn scenario_direct(outcome: Outcome) {
         peer.send(&[reply(login.call_id, &login_result())]).await;
         assert_eq!(hosting_call(&mut peer).await.1, b"4");
         invited.await.unwrap();
-        let offer = pcma_sdp("127.0.0.1:5006".parse().unwrap());
+        let mut offer = pcma_sdp("127.0.0.1:5006".parse().unwrap());
+        if matches!(outcome, Outcome::Duplex | Outcome::G729) {
+            offer = String::from_utf8(offer).unwrap().replace("RTP/AVP 8\r\n", "RTP/AVP 8 18 101\r\na=rtpmap:18 G729/8000\r\na=rtpmap:101 telephone-event/8000\r\n").into_bytes();
+        }
         let mut args = Writer::versioned().unwrap();
-        args.u64(NATIVE_ID).unwrap(); args.bytes(b"fixture-caller").unwrap();
+        args.u64(NATIVE_ID).unwrap(); args.bytes(b"[username:+12025550101@fixture.invalid]").unwrap();
         let (oid_key, sdp_key): (&[u8], &[u8]) = match outcome {
             Outcome::Interrupted => (b"callServerOid", b"rtpGateway.SDP"),
             Outcome::Duplex => (b"CallServerEx.Oid", b"RseEx.SDP"),
@@ -87,7 +100,9 @@ async fn scenario_direct(outcome: Outcome) {
         assert_eq!(decode_reply(&ack[1..]).unwrap().result_stream, [0,1,0,0,0,0]);
         let (id, _) = control(&mut peer, CallOperation::Inform).await;
         answer(&mut peer, id, CallOperation::Inform, true, None).await;
-        let (id, _) = control(&mut peer, CallOperation::Accept).await;
+        let (id, properties) = control(&mut peer, CallOperation::Accept).await;
+        let answer_sdp = std::str::from_utf8(field(&properties, b"RseEx.SDP").unwrap()).unwrap();
+        assert!(answer_sdp.contains(if outcome == Outcome::G729 { "RTP/AVP 18\r\n" } else { "RTP/AVP 8\r\n" }));
         let mut result = Writer::new(); result.boolean(true).unwrap();
         result.properties(&[RpcProperty { key:b"calleeEp",value:ENDPOINT },
             RpcProperty { key:b"rtpGateway.cp", value:b"fixture-content" }]).unwrap();
@@ -133,7 +148,7 @@ async fn scenario_direct(outcome: Outcome) {
             sending.await.unwrap();
             tokio::join!(expect_idle_probe(&mut ep), expect_idle_probe(&mut media));
             for (seq, from) in [(11,100), (12,99)] {
-                let (packets, _) = tcp_mpath::encode_payload(2, seq, 1200, 0, &audio(seq)).unwrap();
+                let (packets, _) = tcp_mpath::encode_payload(2, seq, 1200, 0, &relay_packet(outcome, seq)).unwrap();
                 let wire = media.peer.datagram(packets[0].expose_to_transport(), from);
                 media.peer.tls.write_all(&wire).await.unwrap(); media.peer.tls.flush().await.unwrap();
             }
@@ -141,7 +156,7 @@ async fn scenario_direct(outcome: Outcome) {
             let mut receiver = tcp_mpath::Receiver::default();
             let Some(MpathInput::Payload { header, channel:0, payload }) = receiver.on_packet(&raw, Instant::now()).unwrap()
                 else { panic!("expected direct RTP") };
-            assert_eq!(header.path, 2); assert_eq!(payload.expose_to_transport(), audio(22));
+            assert_eq!(header.path, 2); assert_eq!(payload.expose_to_transport(), relay_packet(outcome, 22));
             seen.send(()).unwrap();
             if outcome == Outcome::Interrupted {
                 // A Common Release on the media path is not a native call
@@ -158,9 +173,15 @@ async fn scenario_direct(outcome: Outcome) {
         if let Some(call) = manager.calls(&line).await.unwrap().into_iter().find(|call| call.phase == "ringing") { break call; }
         tokio::task::yield_now().await;
     };
+    assert_eq!(call.peer, "+12025550101");
+    assert_eq!(temp.database.get_call_by_id(call.history_id).unwrap().unwrap().phone_number, call.peer);
     let offered = PlainAudioOffer::trunk(call.sdp.as_ref().unwrap().as_bytes(), true).unwrap().endpoint().unwrap();
     let operator = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let answer_body = pcma_sdp(operator.local_addr().unwrap());
+    let mut answer_body = pcma_sdp(operator.local_addr().unwrap());
+    if outcome == Outcome::G729 {
+        answer_body = String::from_utf8(answer_body).unwrap().replace("RTP/AVP 8", "RTP/AVP 18")
+            .replace("8 PCMA/8000", "18 G729/8000").into_bytes();
+    }
     let answering = {
         let (manager, line, id) = (manager.clone(), line.clone(), call.id.clone());
         tokio::spawn(async move { manager.answer_call(&line, 1, &id, answer_body, 100).await })
@@ -178,8 +199,8 @@ async fn scenario_direct(outcome: Outcome) {
             assert!(result.unwrap().media_active);
             send_audio.send(()).unwrap();
             let mut buffer = [0;2048]; let (size, from) = operator.recv_from(&mut buffer).await.unwrap();
-            assert_eq!(from, offered); assert_eq!(&buffer[..size], audio(12));
-            operator.send_to(&audio(22), offered).await.unwrap(); uplink.await.unwrap();
+            assert_eq!(from, offered); assert_eq!(&buffer[..size], relay_packet(outcome, 12));
+            operator.send_to(&relay_packet(outcome, 22), offered).await.unwrap(); uplink.await.unwrap();
             let done = if outcome == Outcome::Interrupted {
                 loop {
                     let view = manager.call(&line, &call.id).await.unwrap();
@@ -201,6 +222,10 @@ async fn scenario_direct(outcome: Outcome) {
 #[tokio::test]
 async fn routed_inbound_call_waits_for_both_replies_and_forwards_only_bound_duplex_audio() {
     tokio::time::timeout(Duration::from_secs(15), Box::pin(scenario_direct(Outcome::Duplex))).await.unwrap();
+}
+#[tokio::test]
+async fn mixed_offer_with_g729_selected_forwards_encoded_packets_in_both_directions() {
+    tokio::time::timeout(Duration::from_secs(15), Box::pin(scenario_direct(Outcome::G729))).await.unwrap();
 }
 #[tokio::test]
 async fn interrupted_media_after_silence_retains_traffic_and_releases_only_the_call() {

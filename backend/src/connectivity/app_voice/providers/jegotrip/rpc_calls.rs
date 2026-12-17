@@ -32,9 +32,26 @@ impl fmt::Debug for NativeCallId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("NativeCallId(<redacted>)") }
 }
 
-/// Private, single-use input for a nested CallEx create. Identity and the
-/// negotiated local audio endpoint come from the owning line. No free-form
-/// display name, URI, routing metadata or per-request domain is accepted.
+fn username_parts(uri: &str) -> Option<(&str, &str)> {
+    let (user, domain) = uri.strip_prefix("[username:")?.strip_suffix(']')?.split_once('@')?;
+    if domain.len() > 253 || domain.split('.').any(|label| label.is_empty() || label.len() > 63
+        || label.starts_with('-') || label.ends_with('-') || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) {
+        return None;
+    }
+    Some((user, domain))
+}
+
+/// Preserve legacy bare peers and the username from a native invitation.
+/// Never route SIP to a domain taken from a caller's display identity.
+pub(super) fn invitation_peer(raw: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let name = if text.starts_with('[') { username_parts(text)?.0 } else { text };
+    (!name.is_empty() && name.len() <= 128 && name.bytes().all(|b| b.is_ascii_alphanumeric()
+        || matches!(b, b'+' | b'-' | b'_' | b'.'))).then_some(name)
+}
+
+/// Single-use nested CallEx create. The owning line supplies the caller URI
+/// and local audio endpoint. The dial target can only supply a number.
 pub(super) struct CreateAudioCall {
     owner: super::session::AttemptOwner,
     scope: super::rpc_pending::RpcConnectionScope,
@@ -51,11 +68,8 @@ impl CreateAudioCall {
         if !scope.is_open() || scope.session_revoked() { return Err(CodecError::InvalidField); }
         let number = |s: &str| s.strip_prefix('+').is_some_and(|digits| (2..=15).contains(&digits.len())
             && !digits.starts_with('0') && digits.bytes().all(|b| b.is_ascii_digit()));
-        let (caller, domain) = std::str::from_utf8(line_uri).ok().and_then(|s| s.strip_prefix("[username:"))
-            .and_then(|s| s.strip_suffix(']')).and_then(|s| s.split_once('@')).ok_or(CodecError::InvalidField)?;
-        if !number(caller) || !number(target) || caller == target || domain.len() > 253
-            || domain.split('.').any(|label| label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-')
-                || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) {
+        let (caller, domain) = std::str::from_utf8(line_uri).ok().and_then(username_parts).ok_or(CodecError::InvalidField)?;
+        if !number(caller) || !number(target) || caller == target {
             return Err(CodecError::InvalidField);
         }
         let milliseconds = timer.session_timer_seconds.checked_mul(1000)
