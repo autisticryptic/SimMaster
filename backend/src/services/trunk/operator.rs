@@ -29,6 +29,7 @@ pub struct OperatorLink {
 }
 
 struct OperatorLinkInner {
+    hosted_invites: std::sync::OnceLock<tokio::sync::mpsc::Sender<HostedInvite>>,
     ready: AtomicBool,
     access_generation: AtomicU64,
     video_enabled: AtomicBool,
@@ -45,6 +46,18 @@ struct OperatorLinkInner {
     sms_requests: broadcast::Sender<SmsRequest>,
     sms_deliveries: broadcast::Sender<SmsDelivery>,
     metrics: Arc<OperatorMediaMetrics>,
+}
+
+/// Private handoff from the connected SIP driver. Retain the original SDP so
+/// the application line can check the exact transport and codec attributes.
+pub(crate) struct HostedInvite {
+    pub id: String,
+    pub caller: String,
+    pub callee: String,
+    pub local_ip: IpAddr,
+    pub peer_ip: IpAddr,
+    pub sdp: zeroize::Zeroizing<Vec<u8>>,
+    pub dialog: tokio::sync::watch::Receiver<()>,
 }
 
 // A private FIFO fence for the actual SIP driver, not an observation subscriber
@@ -188,6 +201,7 @@ impl Default for OperatorLink {
         let (sms_deliveries, _) = broadcast::channel(32);
         Self {
             inner: Arc::new(OperatorLinkInner {
+                hosted_invites: std::sync::OnceLock::new(),
                 ready: AtomicBool::new(false),
                 access_generation: AtomicU64::new(0),
                 video_enabled: AtomicBool::new(false),
@@ -210,6 +224,14 @@ impl Default for OperatorLink {
 }
 
 impl OperatorLink {
+    pub(crate) fn subscribe_hosted_invites(&self) -> Option<tokio::sync::mpsc::Receiver<HostedInvite>> {
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        self.inner.hosted_invites.set(sender).ok()?;
+        Some(receiver)
+    }
+    pub(super) fn hosted_invites(&self) -> Option<&tokio::sync::mpsc::Sender<HostedInvite>> {
+        self.inner.hosted_invites.get()
+    }
     /// Read by the IMS adapter BEFORE it can auto-answer the network leg.
     /// Registration/SMS readiness is deliberately unaffected by this gate.
     pub fn set_incoming_call_allowed(&self, allowed: bool) {

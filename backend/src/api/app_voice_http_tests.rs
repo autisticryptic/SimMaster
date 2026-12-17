@@ -458,6 +458,8 @@ mod app_voice_accounts {
             (reqwest::Method::GET, format!("/api/non-3gpp/accounts/{line}/trunk")),
             (reqwest::Method::POST, format!("/api/non-3gpp/accounts/{line}/outbound/calls")),
             (reqwest::Method::POST, format!("/api/non-3gpp/accounts/{line}/outbound/calls/prepare")),
+            (reqwest::Method::GET, format!("/api/non-3gpp/accounts/{line}/outbound/trunk?expected_revision=1")),
+            (reqwest::Method::POST, format!("/api/non-3gpp/accounts/{line}/outbound/trunk")),
             (reqwest::Method::POST, format!("/api/non-3gpp/accounts/{line}/outbound/messages")),
         ];
         for (method, path) in cases {

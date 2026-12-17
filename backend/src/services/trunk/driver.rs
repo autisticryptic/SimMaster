@@ -143,6 +143,7 @@ async fn run_session(
     let mut bridge = TrunkBridge::new(local_addr, local_aor)
         .with_operator(OperatorAvailability::Unavailable)
         .with_digest_credentials(profile.username.clone(), profile.secret.clone());
+    if operator.hosted_invites().is_some() { bridge.enable_hosted_invites(); }
     if !profile.outgoing_binding.trim().is_empty() {
         bridge = bridge.with_outgoing_binding(profile.outgoing_binding.clone());
     }
@@ -660,9 +661,20 @@ async fn handle_inbound(
         return Ok(());
     }
     for command in output.operator_commands {
-        let result = operator
-            .expect("available operator link")
-            .send_command(command);
+        let operator = operator.expect("available operator link");
+        let result = match (operator.hosted_invites(), &command) {
+            (Some(sender), super::bridge::OperatorCommand::StartCall { call_id, caller, callee, trunk_local_ip, .. }) => {
+                let body = sip_frame::body(frame);
+                let queued = body.len() <= 16_384 && bridge.hosted_dialog(call_id).is_some_and(|dialog| {
+                    sender.try_send(super::operator::HostedInvite {
+                        id: call_id.clone(), caller: caller.clone(), callee: callee.clone(), local_ip: *trunk_local_ip,
+                        peer_ip: transport.peer_addr().ip(), sdp: zeroize::Zeroizing::new(body.to_vec()), dialog,
+                    }).is_ok()
+                });
+                if queued { Ok(()) } else { Err(Box::new(command)) }
+            }
+            _ => operator.send_command(command),
+        };
         if let Err(command) = result {
             let call_id = match *command {
                 crate::services::trunk::bridge::OperatorCommand::StartCall { call_id, .. } => {

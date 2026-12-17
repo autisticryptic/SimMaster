@@ -212,6 +212,7 @@ struct ImReadWork{query:Arc<ImQuery>,gate:Arc<ImReceiptGate>,interest:Arc<ImRead
 struct ImReadPending{query:Arc<ImQuery>,gate:Arc<ImReceiptGate>,interest:Arc<ImReadInterest>,deadline:Instant,reply:oneshot::Sender<Result<OwnedImReply,RuntimeError>>}
 struct Command { operation: Operation, completion: oneshot::Sender<Result<RuntimeReceipt, RuntimeError>>, admitted: Instant }
 struct CreateWork {
+    expires: Instant, dialog: Option<tokio::sync::watch::Receiver<()>>,
     target: Zeroizing<String>, sdp: Zeroizing<Vec<u8>>, routing: Vec<Property>,
     timer: super::native_call_lifecycle::NativeCallLifecycleConfig,
     reply: oneshot::Sender<Result<super::call_control::DialingCall, RuntimeError>>,
@@ -438,13 +439,14 @@ impl RuntimeCommands {
         self.submit(owner,scope,Operation::ConfigureCallControl(logout_properties(routing)?)).await
     }
     pub(super) async fn create_call(&self, owner: &AttemptOwner, scope: &RpcConnectionScope, target: &str, sdp: &[u8],
-        timer: super::native_call_lifecycle::NativeCallLifecycleConfig, routing: &[RpcProperty<'_>])
+        timer: super::native_call_lifecycle::NativeCallLifecycleConfig, routing: &[RpcProperty<'_>],
+        expires: Instant, dialog: Option<tokio::sync::watch::Receiver<()>>)
         -> Result<super::call_control::DialingCall, RuntimeError> {
         if !self.accepts(owner, scope) { return Err(RuntimeError::Scope); }
         if target.len() > 16 || sdp.len() > 16_384 { return Err(RuntimeError::InvalidConfiguration); }
         let (reply, result) = oneshot::channel();
         let work = CreateWork { target: Zeroizing::new(target.to_owned()), sdp: Zeroizing::new(sdp.to_vec()),
-            timer, routing: Property::capture(routing)?, reply };
+            timer, routing: Property::capture(routing)?, reply, expires, dialog };
         self.submit(owner, scope, Operation::Create(Box::new(work))).await?;
         result.await.map_err(|_| RuntimeError::Closed)?
     }
@@ -943,7 +945,10 @@ impl<I> Actor<I> where I: AsyncRead + AsyncWrite + Unpin + Send + 'static {
                 return Ok(());
             }
             Operation::Create(work) => {
-                if self.common.is_none() || work.reply.is_closed() {
+                // Cancellation before admission must not enter a shared batch.
+                // After admission the owning worker waits for the ID to release.
+                if self.common.is_none() || work.reply.is_closed() || Instant::now() >= work.expires
+                    || work.dialog.as_ref().is_some_and(|dialog| dialog.has_changed().is_err()) {
                     let _ = command.completion.send(Err(RuntimeError::CallNotReady)); return Ok(());
                 }
                 match self.backend.prepare_create(elapsed_ms, &borrowed(&work.routing), &work.target, &work.sdp,

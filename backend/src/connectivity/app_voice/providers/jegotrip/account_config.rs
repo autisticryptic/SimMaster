@@ -240,6 +240,8 @@ pub struct CallMediaConfig {
     #[serde(default)]
     pub outbound_calls: bool,
     #[serde(default)]
+    pub trunk_outbound: bool,
+    #[serde(default)]
     pub content_direct: bool,
     pub authority: Secret, pub root_der_base64: Secret, pub enable_sni: bool,
     pub routing: Vec<ProfileProperty>, pub features: Vec<ProfileBytes>, pub properties: Vec<ProfileProperty>,
@@ -379,7 +381,9 @@ impl AccountConfig {
             return Err(INVALID);
         }
         if media.native_lifecycle.is_some() && !self.profile.native_call_control {return Err(INVALID);}
-        if media.outbound_calls && (media.native_lifecycle.is_none() || !self.profile.native_call_control
+        if media.trunk_outbound && !media.trunk.as_ref().is_some_and(|p| p.enabled
+            && !p.outgoing_binding.trim().is_empty() && !p.incoming_binding.trim().is_empty()) { return Err(INVALID); }
+        if (media.outbound_calls || media.trunk_outbound) && (media.native_lifecycle.is_none() || !self.profile.native_call_control
             || self.profile.native_receivers.is_none() || !matches!(&self.profile.route, ProfileRoute::RouterCommon(_))
             || self.profile.identity_type.expose_to_backend() != "username"
             || !super::rpc_calls::dial_number(self.credentials.sdk.account_identity.expose_to_backend())) { return Err(INVALID); }
@@ -391,6 +395,7 @@ impl AccountConfig {
         let key = media.reference_decode_key.as_ref().map(|key| ConfigDecodeKey::supplied(key.expose_to_backend().as_bytes()).map_err(|_| INVALID)).transpose()?;
         super::call_settings::CallSettings::supplied(super::call_settings::Inputs {
             outbound_calls: media.outbound_calls,
+            trunk_outbound: media.trunk_outbound,
             content_direct: media.content_direct,
             authority: media.authority.expose_to_backend(), root: media.root_der_base64.expose_to_backend(), enable_sni: media.enable_sni,
             routing: &routing, features: &features, properties: &properties, key,
@@ -505,6 +510,8 @@ struct PrivateConfigRef<'a> { credentials: PrivateCredentialsRef<'a>, profile: P
 pub(super) struct PrivateCallMediaRef<'a> { authority: &'a str, root_der_base64: &'a str, enable_sni: bool,
     #[serde(skip_serializing_if="std::ops::Not::not")]
     outbound_calls: bool,
+    #[serde(skip_serializing_if="std::ops::Not::not")]
+    trunk_outbound: bool,
     #[serde(skip_serializing_if="std::ops::Not::not")]
     content_direct: bool,
     routing: PrivateProperties<'a>, features: PrivateFeatures<'a>, properties: PrivateProperties<'a>, reference_decode_key: Option<&'a str>,
@@ -688,6 +695,7 @@ impl<'a> PrivateConfigRef<'a> {
             reconnect: config.reconnect,
             call_media: config.call_media.as_ref().map(|media| PrivateCallMediaRef { authority: media.authority.expose_to_backend(),
                 outbound_calls: media.outbound_calls,
+                trunk_outbound: media.trunk_outbound,
                 content_direct: media.content_direct,
                 root_der_base64: media.root_der_base64.expose_to_backend(), enable_sni: media.enable_sni,
                 routing: PrivateProperties(&media.routing), features: PrivateFeatures(&media.features), properties: PrivateProperties(&media.properties),
@@ -733,6 +741,7 @@ pub(super) fn private_bootstrap_ref(b: &BootstrapConfig) -> PrivateBootstrapRef<
 pub(super) fn private_call_media_ref(m: &CallMediaConfig) -> PrivateCallMediaRef<'_> {
     PrivateCallMediaRef { authority: m.authority.expose_to_backend(), root_der_base64: m.root_der_base64.expose_to_backend(), enable_sni: m.enable_sni,
         outbound_calls: m.outbound_calls,
+        trunk_outbound: m.trunk_outbound,
         content_direct: m.content_direct,
         routing: PrivateProperties(&m.routing), features: PrivateFeatures(&m.features), properties: PrivateProperties(&m.properties),
         reference_decode_key: exposed(&m.reference_decode_key), audio_bind_ip: m.audio_bind_ip, allow_plain_media: m.allow_plain_media, trunk: m.trunk.as_ref(),native_lifecycle:m.native_lifecycle,call_notifications:m.call_notifications }

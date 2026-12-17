@@ -815,7 +815,8 @@ impl NativeHostingBackend {
         attempt.commands(owner,scope)?.call(owner,scope,ticket,operation,properties).await
     }
     pub(super) async fn create_call(&self, owner: &AttemptOwner, scope: &RpcConnectionScope, target: &str, local_sdp: &[u8],
-        timer: super::native_call_lifecycle::NativeCallLifecycleConfig) -> Result<super::call_control::DialingCall, RuntimeError> {
+        timer: super::native_call_lifecycle::NativeCallLifecycleConfig, expires: Instant, dialog: Option<tokio::sync::watch::Receiver<()>>)
+        -> Result<super::call_control::DialingCall, RuntimeError> {
         let attempt = self.original(owner).map_err(|_| RuntimeError::Scope)?;
         let _work = attempt.work.try_lock().map_err(|_| RuntimeError::Backpressure)?;
         let commands = attempt.commands(owner, scope)?;
@@ -824,7 +825,7 @@ impl NativeHostingBackend {
             if !self.profile.native_call_control || !state.configured || !state.hosted || state.retired
                 || state.unregister_started || state.logout_started { return Err(RuntimeError::CallNotReady); }
         }
-        commands.create_call(owner, scope, target, local_sdp, timer, &borrowed(&self.profile.poll_routing)).await
+        commands.create_call(owner, scope, target, local_sdp, timer, &borrowed(&self.profile.poll_routing), expires, dialog).await
     }
     fn login_common_original<'a>(&'a self, owner: AttemptOwner, request: SdkLoginRequest<'a>) -> BackendFuture<'a> {
         // Native/bootstrap IO state is boxed at its entrypoint. The original
