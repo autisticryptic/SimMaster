@@ -24,8 +24,8 @@ fn media_probe_is_opt_in_does_not_ack_itself_or_extend_a_deadline() {
     let mut c = ready(now, 0x9000);
     assert!(c.next_packet(now + Duration::from_secs(1)).unwrap().is_none());
     let start = now + Duration::from_secs(1);
-    c.enable_media_probes(start).unwrap();
-    assert!(c.enable_media_probes(start).is_err());
+    c.enable_idle_probes(ProbeMode::Media, start).unwrap();
+    assert!(c.enable_idle_probes(ProbeMode::Receiver, start).is_err());
     assert_eq!(c.next_wake(), Some(start + Duration::from_secs(1)));
     assert_eq!(c.hard_deadline(), None);
     assert!(c.next_packet(start + Duration::from_millis(999)).unwrap().is_none());
@@ -49,7 +49,7 @@ fn media_probe_is_opt_in_does_not_ack_itself_or_extend_a_deadline() {
 fn optional_media_probe_never_exhausts_the_control_history_during_silence() {
     let now = Instant::now();
     let mut c = ready(now, 0x9000);
-    c.enable_media_probes(now).unwrap();
+    c.enable_idle_probes(ProbeMode::Media, now).unwrap();
     c.next_tx = c.last_data_tx + HISTORY - 64;
     let later = now + Duration::from_secs(7200);
     assert!(c.next_packet(later).unwrap().is_none());
@@ -58,6 +58,33 @@ fn optional_media_probe_never_exhausts_the_control_history_during_silence() {
     assert_eq!(native_channel::previous_data(&frame).unwrap().0, 0x4000);
     let marker = wire(0x9001, PacketKind::Probe, 0, 0x9001, 0, &[0;4], false, &[]);
     assert_eq!(c.on_packet(marker.expose_to_transport(), later).err(), Some(ChannelError::PeerReset));
+}
+
+#[test]
+fn receiver_probes_follow_three_seconds_of_send_silence_and_never_advance_data() {
+    let now = Instant::now();
+    assert!(core(now).enable_idle_probes(ProbeMode::Receiver, now).is_err());
+    let mut c = ready(now, 0x9000);
+    c.enable_idle_probes(ProbeMode::Receiver, now).unwrap();
+    assert_eq!(c.next_wake(), Some(now + Duration::from_secs(3)));
+    let sent = now + Duration::from_secs(2);
+    let bytes = send(&mut c, b"one", sent);
+    let first = native_channel::decode_packet(HeaderMode::Basic, bytes.expose_to_transport()).unwrap();
+    let ack = wire(0x9001, PacketKind::Probe, 0, first.sequence, first.sequence, &[], false, &[]);
+    assert!(c.on_packet(ack.expose_to_transport(), sent).unwrap().is_empty());
+    assert_eq!(c.hard_deadline(), None);
+    assert!(c.next_packet(sent + Duration::from_millis(2999)).unwrap().is_none());
+    let due = sent + Duration::from_secs(3);
+    let bytes = c.next_packet(due).unwrap().unwrap();
+    let pulse = native_channel::decode_packet(HeaderMode::Basic, bytes.expose_to_transport()).unwrap();
+    assert_eq!((pulse.kind, pulse.ack_sequence, pulse.delivered_sequence), (PacketKind::Probe, 0x9001, 0x9000));
+    assert!(pulse.body.is_empty());
+    assert_eq!(c.next_wake(), Some(due + Duration::from_secs(3)));
+    let bytes = send(&mut c, b"two", due);
+    let second = native_channel::decode_packet(HeaderMode::Basic, bytes.expose_to_transport()).unwrap();
+    assert_eq!(native_channel::previous_data(&second).unwrap().0, first.sequence);
+    c.close();
+    assert_eq!(c.next_wake(), None);
 }
 
 #[test]

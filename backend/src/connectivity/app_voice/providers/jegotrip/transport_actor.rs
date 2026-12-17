@@ -868,6 +868,17 @@ impl<I> Actor<I> where I: AsyncRead + AsyncWrite + Unpin + Send + 'static {
             }
             Operation::ConfigureNativeReceivers(incarnation) => {
                 let result = self.backend.configure_native_receivers(incarnation).map_err(|_| RuntimeError::InvalidConfiguration);
+                // Only the authenticated Common path owns a virtual Channel.
+                // A failed activation must retire this already-configured actor.
+                if result.is_ok() {
+                    if let Some(path) = self.common.as_mut() {
+                        if let Err(error) = path.enable_idle_probes(super::reliable_channel::ProbeMode::Receiver) {
+                            let reason = native::common_error(error);
+                            let _ = command.completion.send(Err(reason));
+                            return Err(reason);
+                        }
+                    }
+                }
                 if command.completion.send(result.map(|()| RuntimeReceipt::new(self.owner.clone(), self.scope.clone(), None))).is_err() {
                     return Err(RuntimeError::Cancelled);
                 }

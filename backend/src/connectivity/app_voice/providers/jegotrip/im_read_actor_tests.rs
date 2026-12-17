@@ -25,6 +25,38 @@ fn status()->Vec<u8>{let mut w=Writer::new();w.boolean(true).unwrap();w.u32(0).u
 fn received(indices:&[i64])->Vec<u8>{let mut w=Writer::new();w.boolean(true).unwrap();w.u32(indices.len()as u32).unwrap();for n in indices{w.i64(*n).unwrap();w.i64(7).unwrap();w.bytes(b"private-native-sender").unwrap();w.bytes(b"Text").unwrap();w.bytes(br#"{"text":"private IM IO"}"#).unwrap();w.properties(&[]).unwrap();w.properties(&[]).unwrap();}w.bytes(b"").unwrap();w.finish().expose_to_transport().to_vec()}
 async fn peer_logout(peer:&mut CommonPeer){let p=peer.next().await.unwrap();let r=decode_request(&p[1..]).unwrap();assert_eq!(r.method,n::rpc_logout::LOGOUT_SESSION_METHOD.as_bytes(),"no retired read replay");peer.send(&[reply(r.call_id,&[0,1,0,0,0,0])]).await;assert!(peer.next().await.is_none());}
 fn enqueue(handle:&RuntimeHandle,original:&AttemptOwner,scope:&RpcConnectionScope,gate:Arc<ImReceiptGate>,interest:Arc<ImReadInterest>)->(oneshot::Receiver<Result<RuntimeReceipt,RuntimeError>>,oneshot::Receiver<Result<OwnedImReply,RuntimeError>>){let(reply,data)=oneshot::channel();let receipt=handle.command_handle().enqueue(original,scope,Operation::ImRead(Box::new(ImReadWork{query:refresh(),gate,interest,reply}))).unwrap();(receipt,data)}
+#[tokio::test]
+async fn configured_receiver_keeps_its_channel_alive_without_im_or_business_replay() {
+    bounded(Box::pin(async {
+        let cert = Certificates::generate("IP:127.0.0.1");
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let policy = router_policy(&cert.root, listener.local_addr().unwrap().port());
+        let server = cert.server_config(&TLS13);
+        let (pulse, observed) = oneshot::channel();
+        let serving = tokio::spawn(async move {
+            let mut peer = CommonPeer::open(listener, server).await;
+            peer_login(&mut peer).await;
+            loop {
+                let frame = peer.peer.read_channel().await.unwrap();
+                assert_eq!(frame.kind, n::native_channel::PacketKind::Probe);
+                if frame.body.is_empty() { break; }
+                assert_eq!(frame.body, [0x89, 0x87, 0x22, 0x83]);
+            }
+            pulse.send(()).unwrap();
+            peer_logout(&mut peer).await;
+        });
+        let original = owner();
+        let conn = connected(&policy, original.clone(), Instant::now() + Duration::from_secs(6)).await;
+        let scope = conn.connection_scope();
+        let (mut handle, mut events) = conn.attach().unwrap();
+        auth(&handle, &mut events, &original, &scope, false).await;
+        observed.await.unwrap();
+        assert!(matches!(events.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        assert!(handle.logout(&original, &scope, &[]).await.unwrap().io_released());
+        serving.await.unwrap();
+    })).await;
+}
+
 #[test]
 fn im_interest_queued_cancel_cannot_write_or_close_other_sdk_operations(){let scope=RpcConnectionScope::fresh();let gate=ImReceiptGate::fresh();let interest=ImReadInterest::original(&scope);interest.cancel();assert!(!interest.begin_write(&gate));assert!(interest.is_retired());assert!(scope.is_open());}
 #[test]

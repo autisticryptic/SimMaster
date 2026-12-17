@@ -44,6 +44,41 @@ fn gateway_stream_delivers_only_text_to_the_current_sms_binding() {
 }
 
 #[test]
+fn tagged_gateway_properties_work_with_no_opaque_tail_and_do_not_reclassify_im() {
+    let sender = RpcProperty { key: b"MtcSmgwMessageFromKey", value: b"sender" };
+    let text = RpcProperty { key: b"MtcSmgwMessageKey", value: "短信通知".as_bytes() };
+    let standard = RpcProperty { key: b"Sip.Message.From", value: b"sender" };
+    for (fields, body) in [
+        (vec![sender, text], b"".as_slice()), (vec![sender], text.value),
+        (vec![standard, text], b""), (vec![standard, sender, text], text.value),
+    ] {
+        let packet = arguments(b"Sip.Request", &fields, body);
+        let message = decode_online_message(packet.expose_to_transport()).unwrap();
+        assert_eq!(message.body, text.value);
+        assert_eq!(message.properties.iter().find(|p| p.key == standard.key).unwrap().value, sender.value);
+        let mut truncated = packet.expose_to_transport().to_vec();
+        truncated.extend_from_slice(&[0, 0, 0, 1]);
+        assert!(decode_online_message(&truncated).is_err());
+        truncated.push(0xff);
+        assert_eq!(decode_online_message(&truncated).unwrap().body, text.value);
+    }
+    for (fields, body) in [
+        (vec![sender, text], b"conflict".as_slice()),
+        (vec![sender, text, RpcProperty { key: standard.key, value: b"other" }], b""),
+        (vec![sender, text, RpcProperty { key: b"Sip.Message.Time", value: b"-1" }], b""),
+        (vec![text], b""), (vec![sender], b""), (vec![sender], &[0xff]),
+    ] {
+        let packet = arguments(b"Sip.Request", &fields, body);
+        assert!(decode_online_message(packet.expose_to_transport()).is_err());
+    }
+    let other = arguments(b"fixture.im", &[sender, text], b"original");
+    let message = decode_online_message(other.expose_to_transport()).unwrap();
+    assert_eq!(message.receiver_kind, b"fixture.im");
+    assert_eq!(message.body, b"original");
+    assert!(!message.properties.iter().any(|p| p.key == standard.key));
+}
+
+#[test]
 fn untagged_sms_requires_unique_gateway_fields_and_a_complete_stream() {
     let sender = RpcProperty {key:b"Sip.Message.From",value:b"sender"};
     let message = gateway_arguments(&[sender], b"text");

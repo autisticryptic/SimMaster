@@ -44,6 +44,30 @@ fn nested_message_is_type0_kind_map_body_without_repeating_method_version() {
     assert!(decode_offline_message(&versioned).is_err());
 }
 #[test]
+fn tagged_offline_gateway_uses_the_same_fields_with_and_without_an_opaque_tail() {
+    let mut raw = vec![0];
+    bytes(b"Sip.Request", &mut raw);
+    raw.extend_from_slice(&2u32.to_be_bytes());
+    bytes(b"MtcSmgwMessageFromKey", &mut raw);
+    bytes(b"sender", &mut raw);
+    bytes(b"MtcSmgwMessageKey", &mut raw);
+    bytes(b"notice", &mut raw);
+    let mut conflict = raw.clone();
+    bytes(b"different", &mut conflict);
+    assert!(decode_offline_message(&conflict).is_err());
+    bytes(b"", &mut raw);
+    for _ in 0..2 {
+        let result = decode_offline_message(&raw).unwrap();
+        assert_eq!(result.receiver_kind, b"Sip.Request");
+        assert_eq!(result.properties[0].key, b"Sip.Message.From");
+        assert_eq!(result.properties[0].value, b"sender");
+        assert_eq!(result.body, b"notice");
+        bytes(&[0xff], &mut raw);
+    }
+    assert!(decode_offline_message(&raw).is_err());
+}
+
+#[test]
 fn empty_collection_and_native_nonzero_bool_keep_the_original_success_semantics() {
     let mut raw = page(&[], -1); raw[1] = 7;
     let result = decode_get_offline(0, &raw).unwrap(); assert!(result.records.is_empty()); assert_eq!(result.server_position, -1);

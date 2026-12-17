@@ -43,14 +43,15 @@ pub(super) fn decode_tagged_message(mut reader: Reader<'_>) -> Result<OnlineMess
     if receiver_kind.is_empty() { return Err(CodecError::InvalidField); }
     let properties = reader.properties()?;
     let body = reader.bytes()?;
-    if receiver_kind == super::smgw_text::SMGW_RECEIVER && !reader.is_empty() {
-        // Only this receiver supports an additional length-delimited stream.
-        // Never append binary data to display text or accept an incomplete tail.
-        let _stream = reader.bytes()?;
-        reader.finish()?;
+    let smgw = receiver_kind == super::smgw_text::SMGW_RECEIVER;
+    let has_stream = smgw && !reader.is_empty();
+    // An optional opaque stream is never part of the text. A tagged SMS
+    // can also carry its entire sender and body in the gateway properties.
+    if has_stream { reader.bytes()?; }
+    reader.finish()?;
+    if has_stream || smgw && properties.iter().any(|p| matches!(p.key, b"MtcSmgwMessageFromKey" | b"MtcSmgwMessageKey")) {
         return gateway_text(properties, body);
     }
-    reader.finish()?;
     Ok(OnlineMessage { receiver_kind, properties, body })
 }
 
