@@ -292,9 +292,13 @@ impl CallService {
     pub(super) async fn accept(self:&Arc<Self>,id:&str,body:Vec<u8>)->Result<OperationWaiter,&'static str>{
         let call=self.find(id)?;if !self.active(&call)||lock(&call.state).phase!=Phase::Ringing{return Err(SCOPE);}
         let answer=PlainAudioOffer::trunk(&body,true).map_err(|error|error.code())?;call.offer.matching_payloads(&answer).map_err(|error|error.code())?;
+        // Validate the local peer before committing an Accept to the provider.
+        let peer = answer.endpoint().map_err(|error| error.code())?;
+        let local = lock(&call.state).local.ok_or(SCOPE)?;
+        if peer.is_ipv4() != local.is_ipv4() || peer == local { return Err(MediaError::Configuration.code()); }
         let mut tasks = self.task_admission().await.ok_or(SCOPE)?;
         if !self.active(&call) { return Err(SCOPE); }
-        {let mut state=lock(&call.state);if state.phase!=Phase::Ringing||state.accept_queued{return Err("app_account_call_operation_pending");}state.accept_queued=true;}
+        {let mut state=lock(&call.state);if state.phase!=Phase::Ringing||state.accept_queued||state.end_queued{return Err("app_account_call_operation_pending");}state.accept_queued=true;}
         call.changed.notify_waiters();
         // No suspension between queued-state mutation, retaining the task, and
         // constructing its cancellation-owning waiter.
@@ -305,6 +309,22 @@ impl CallService {
             let _=sender.send(result.map(|_|original.view()));
         }));
         Ok(OperationWaiter{call,service:Arc::downgrade(self),receiver,delivered:false})
+    }
+    /// A final SIP answer has already been ACKed by the bridge. If its SDP
+    /// cannot be used, retire this ringing call so the watcher sends Ended
+    /// (SIP BYE) and releases the original SDK call. API validation remains
+    /// recoverable. Never cancel an answer already admitted by another task.
+    fn reject_invalid_operator_answer(&self, id: &str, code: &'static str) {
+        if !matches!(code, "jegotrip_media_configuration_invalid" | "jegotrip_media_protocol_invalid") { return; }
+        let Ok(call) = self.find(id) else { return; };
+        if !self.active(&call) { return; }
+        {
+            let mut state = lock(&call.state);
+            if state.phase != Phase::Ringing || state.accept_queued || state.end_queued { return; }
+            state.end_queued = true;
+            state.error = Some(code);
+        }
+        call.retire();
     }
     async fn accept_original(self:&Arc<Self>,call:&Arc<Call>,answer:PlainAudioOffer)->Result<(),&'static str>{
         if !self.active(call){return Err(SCOPE);}let socket={let mut state=lock(&call.state);
@@ -460,7 +480,10 @@ async fn command_loop(service:Weak<CallService>,mut commands:broadcast::Receiver
     let command=tokio::select!{biased;_=current.stopped()=>return,value=commands.recv()=>value};
     let command=match command{Ok(command)=>command,Err(broadcast::error::RecvError::Closed|broadcast::error::RecvError::Lagged(_))=>{current.retire();return;}};
     match command{
-        OperatorCommand::AcceptCall{call_id,body}=>{if let Ok(waiter)=current.accept(&call_id,body).await{current.spawn_task(async move{let _=waiter.await;}).await;}},
+        OperatorCommand::AcceptCall{call_id,body}=>match current.accept(&call_id,body).await {
+            Ok(waiter) => { current.spawn_task(async move { let _ = waiter.await; }).await; }
+            Err(code) => current.reject_invalid_operator_answer(&call_id, code),
+        },
         OperatorCommand::CancelCall{call_id}|OperatorCommand::HangupCall{call_id}|OperatorCommand::RejectCall{call_id,..}=>{
             if let Ok(waiter)=current.hangup(&call_id).await{current.spawn_task(async move{let _=waiter.await;}).await;}},
         OperatorCommand::StartCall{call_id,..}=>current.operator.send_event(OperatorEvent::Unavailable{call_id}),

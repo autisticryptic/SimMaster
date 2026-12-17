@@ -40,6 +40,11 @@ async fn cancelled_before_admission(answer: bool) {
     let service = manager.original_call_service(&account.line_id).unwrap(); let call = service.find(&view.id).unwrap();
     let offered = PlainAudioOffer::trunk(view.sdp.as_ref().unwrap().as_bytes(), true).unwrap().endpoint().unwrap();
     let asterisk = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap(); let body = sdp(asterisk.local_addr().unwrap());
+    for invalid in [offered, "0.0.0.0:5006".parse().unwrap(), "127.0.0.1:0".parse().unwrap()] {
+        let result = manager.answer_call(&account.line_id, account.revision, &view.id, sdp(invalid), 100).await;
+        assert_eq!(result.err(), Some("jegotrip_media_configuration_invalid"));
+        assert_eq!(call.view().phase, "ringing");
+    }
     let admission = service.tasks.lock().await;
     if answer {
         let future = service.accept(&view.id, body.clone()); tokio::pin!(future);

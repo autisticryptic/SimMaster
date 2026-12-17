@@ -70,6 +70,65 @@ async fn asterisk_sip_answer_bidirectional_audio_bye_releases_only_original_sdk_
 async fn original_native_remote_release_acks_once_sends_asterisk_bye_and_never_replays_sdk_release(){real_trunk(true).await;}
 
 #[tokio::test]
+async fn incompatible_final_trunk_answer_sends_bye_without_accepting_the_native_call() {
+    let temp = TempDatabase::new();
+    let factory = Arc::new(QueuedFactory::default());
+    let sdk = Certificates::generate("DNS:fixture.invalid");
+    let media = Certificates::generate("IP:127.0.0.1");
+    let asterisk = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let remote = asterisk.local_addr().unwrap();
+    let reserved = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let local = reserved.local_addr().unwrap(); drop(reserved);
+    let mut config = call_config(&sdk.root, &media.root);
+    config.call_media.as_mut().unwrap().trunk = Some(TrunkProfileConfig {
+        enabled:true, registration_mode:TrunkRegistrationMode::StaticPeer, asterisk_host:remote.ip().to_string(),
+        asterisk_port:remote.port(), local_port:local.port(), username:"41000".into(), incoming_binding:"6108".into(),
+        incoming_mode:TrunkIncomingMode::BoundPending, codec_allow:vec!["pcmu".into()], ..TrunkProfileConfig::default()
+    });
+    let (mut peer, _, _) = sdk_peer(&sdk, &factory);
+    let manager = AccountManager::with_factory(temp.database.clone(), factory);
+    let line = manager.create(config, 100).await.unwrap().account.line_id;
+    let (go, invited) = oneshot::channel(); let (stop, stopped) = oneshot::channel();
+    let sdk_task = tokio::spawn(async move {
+        peer.authenticate().await; peer.swap(Some(4), true).await; invited.await.unwrap();
+        notice(&mut peer, CallNoticeKind::Invited, 101, &sdp("127.0.0.1:5006".parse().unwrap()), b"fixture-domain").await;
+        receipt(&mut peer, 101, true).await;
+        let (id, _) = operation(&mut peer, CallOperation::Inform).await;
+        reply_operation(&mut peer, id, CallOperation::Inform, true, None).await;
+        let (id, _) = operation(&mut peer, CallOperation::Release).await;
+        reply_operation(&mut peer, id, CallOperation::Release, true, None).await;
+        stopped.await.unwrap(); finish_sdk(peer).await;
+    });
+    bounded(manager.start(&line, 1, 100)).await.unwrap(); ready(&manager, &line).await;
+    go.send(()).unwrap();
+    let (invite, source) = sip_frame_from(&asterisk).await;
+    let view = first_call(&manager, &line).await;
+    let offered = PlainAudioOffer::trunk(sip_frame::body(&invite), true).unwrap().endpoint().unwrap();
+    let call_id = sip_frame::header_value(&invite, "Call-ID").unwrap();
+    let from = sip_frame::header_value(&invite, "From").unwrap();
+    let to = sip_frame::header_value(&invite, "To").unwrap();
+    let via = sip_frame::header_value(&invite, "Via").unwrap();
+    let cseq = sip_frame::header_value(&invite, "CSeq").unwrap();
+    let answer = String::from_utf8(sdp(remote)).unwrap().replace("RTP/AVP 0", "RTP/AVP 8").replace("0 PCMU/8000", "8 PCMA/8000");
+    let response = format!("SIP/2.0 200 OK\r\nVia: {via}\r\nFrom: {from}\r\nTo: {to};tag=fixture-pbx\r\nCall-ID: {call_id}\r\nCSeq: {cseq}\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{answer}", answer.len());
+    asterisk.send_to(response.as_bytes(), source).await.unwrap();
+    let (ack, _) = sip_frame_from(&asterisk).await; assert!(ack.starts_with(b"ACK sip:"));
+    let (bye, _) = sip_frame_from(&asterisk).await; assert!(bye.starts_with(b"BYE sip:"));
+    assert_eq!(sip_frame::header_value(&bye, "Call-ID").unwrap(), call_id);
+    let via = sip_frame::header_value(&bye, "Via").unwrap();
+    let cseq = sip_frame::header_value(&bye, "CSeq").unwrap();
+    let ok = format!("SIP/2.0 200 OK\r\nVia: {via}\r\nFrom: {from}\r\nTo: {to};tag=fixture-pbx\r\nCall-ID: {call_id}\r\nCSeq: {cseq}\r\nContent-Length: 0\r\n\r\n");
+    asterisk.send_to(ok.as_bytes(), source).await.unwrap();
+    let ended = phase(&manager, &line, &view.id, "ended").await;
+    assert_eq!(ended.last_error, Some("jegotrip_media_configuration_invalid"));
+    assert!(!ended.media_active && !temp.database.get_call_by_id(view.history_id).unwrap().unwrap().answered);
+    assert!(UdpSocket::bind(offered).await.is_ok());
+    let status = manager.get(&line, 100).await.unwrap();
+    assert!(status.incoming_call_ready); assert_eq!(status.active_call_count, Some(0));
+    stop.send(()).unwrap(); bounded(manager.stop(&line, 1, 100)).await.unwrap(); bounded(sdk_task).await.unwrap();
+}
+
+#[tokio::test]
 async fn ringing_disconnect_sends_original_asterisk_cancel_before_opt_in_trunk_shutdown() {
     let temp = TempDatabase::new(); let factory = Arc::new(QueuedFactory::default());
     let sdk = Certificates::generate("DNS:fixture.invalid"); let media = Certificates::generate("IP:127.0.0.1");
