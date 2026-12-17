@@ -83,7 +83,7 @@ impl CallService {
         // Native ID bits only locate an EXISTING original call. The notification
         // never constructs or replaces its call/agent/control/offer/history.
         let call = lock(&self.calls).values().find(|call|
-            call.ticket.matches(&group.owner,&group.scope) && call.ticket.native_id().expose_to_backend() == group.notification_id).cloned();
+            !call.ticket.outbound() && call.ticket.matches(&group.owner,&group.scope) && call.ticket.native_id().expose_to_backend() == group.notification_id).cloned();
         let Some(call) = call else { return Ok(None); };
         if !self.active(&call) { return Ok(Some(false)); }
         let phase = lock(&call.state).phase;

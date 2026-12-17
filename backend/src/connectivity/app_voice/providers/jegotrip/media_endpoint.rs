@@ -105,8 +105,8 @@ fn accept_fields<'a>(data: &[RpcProperty<'a>]) -> Result<(&'a [u8], &'a [u8]), M
     Ok((get(b"endpoint")?, get(b"content")?))
 }
 
-/// Prepared from an original, positive, matched Accept operation, never from
-/// caller-supplied decoded property data. Destination is bound before connect.
+/// Prepared from a matched local Accept or the original remote answer to a
+/// confirmed create. Destination is bound before connect.
 /// This is a new PHYSICAL media session: its own request sequence cannot collide
 /// with the account ARC connection's existing shared pending allocator.
 pub(super) struct MediaEndpointPlan{
@@ -121,10 +121,23 @@ impl MediaEndpointPlan{
         profile:Arc<MediaEndpointProfile>) -> Result<Self,MediaError> {
         let owner = ticket.owner();
         let account = ticket.connection_scope();
-        if !ticket.is_live() || !reply.original_call(ticket) || reply.operation() != CallOperation::Accept
+        if ticket.outbound() || !ticket.is_live() || !reply.original_call(ticket) || reply.operation() != CallOperation::Accept
             || !reply.accepted() || reply.native_id() != ticket.native_id() { return Err(MediaError::Scope); }
         let data = reply.properties_for(owner, &account).ok_or(MediaError::Scope)?;
-        let (endpoint, content) = accept_fields(&data)?;
+        Self::routed(ticket, profile, &data)
+    }
+    pub(super) fn for_remote_answer(answer: &super::call_control::RemoteAnswer, ticket: &CallControlTicket,
+        offer: &super::native_audio_sdp::PlainAudioOffer, profile: Arc<MediaEndpointProfile>, content_direct: bool)
+        -> Result<(Self, super::native_audio_sdp::PlainAudioOffer), MediaError> {
+        let selected = offer.remote_answer(answer, ticket)?;
+        let data = answer.properties_for(ticket).ok_or(MediaError::Scope)?;
+        let plan = if content_direct { Self::routed(ticket, profile, &data)? }
+            else { Self::physical(ticket, RpcConnectionScope::fresh(), profile, None, &data)? };
+        Ok((plan, selected))
+    }
+    fn routed(ticket: &CallControlTicket, profile: Arc<MediaEndpointProfile>, data: &[RpcProperty<'_>]) -> Result<Self, MediaError> {
+        let owner = ticket.owner();
+        let (endpoint, content) = accept_fields(data)?;
         if content.is_empty() { return Err(MediaError::MissingProperty); }
         let decoded = decode_configuration(endpoint, profile.key.as_ref()).map_err(|_| MediaError::UnsupportedReference)?;
         let route = VirtualRoute::parse(decoded.expose_to_backend())?;
@@ -165,10 +178,15 @@ impl MediaEndpointPlan{
     fn capture(reply:&OwnedCallOperationReply,ticket:&CallControlTicket,scope:RpcConnectionScope,
         profile:Arc<MediaEndpointProfile>,original_arc_port:Option<u16>)->Result<Self,MediaError>{
         let owner=ticket.owner();let account=ticket.connection_scope();
-        if !ticket.is_live()||!scope.is_open()||scope.matches(&account)||!reply.original_call(ticket)
+        if ticket.outbound()||!ticket.is_live()||!scope.is_open()||scope.matches(&account)||!reply.original_call(ticket)
             ||reply.operation()!=CallOperation::Accept||!reply.accepted()||reply.native_id()!=ticket.native_id()||original_arc_port==Some(0){return Err(MediaError::Scope);}
         let data=reply.properties_for(owner,&account).ok_or(MediaError::Scope)?;
-        let (endpoint, content) = accept_fields(&data)?;
+        Self::physical(ticket, scope, profile, original_arc_port, &data)
+    }
+    fn physical(ticket: &CallControlTicket, scope: RpcConnectionScope, profile: Arc<MediaEndpointProfile>,
+        original_arc_port: Option<u16>, data: &[RpcProperty<'_>]) -> Result<Self, MediaError> {
+        let owner = ticket.owner();
+        let (endpoint, content) = accept_fields(data)?;
         let decoded=decode_configuration(endpoint,profile.key.as_ref()).map_err(|_|MediaError::UnsupportedReference)?;
         let reference=parse_object_reference(decoded.expose_to_backend()).map_err(|_|MediaError::UnsupportedReference)?;
         if reference.direct_raw_tcp().is_err() {
