@@ -8,7 +8,7 @@ export function sdkInviteLabel(value: unknown): string {
   if (value === undefined || value === null) return absent
   return unknown
 }
-export interface SdkInviteRow { historyId: number; label: string; phase: string; active: boolean; traffic?: string; failure?: string }
+export interface SdkInviteRow { historyId: number; label: string; phase: string; active: boolean; traffic?: string; failure?: string; outboundId?: string }
 function callFailure(entry: Record<string, unknown>): string | undefined {
   if (!Object.hasOwn(entry, 'last_error') || !Object.hasOwn(entry, 'phase')) return
   if (entry.phase !== 'ended' && entry.phase !== 'failed') return
@@ -26,6 +26,7 @@ function callFailure(entry: Record<string, unknown>): string | undefined {
     case 'app_account_call_rejected': return '服务端拒绝了通话请求。'
     case 'app_account_call_timeout': return '通话请求超时。'
     case 'app_account_call_unanswered': return '响铃超过 120 秒无人接听，已结束本地来电。'
+    case 'app_account_outbound_unanswered': return '对方超过 120 秒未接听，已结束外呼。'
     case 'app_account_call_release_failed': return '服务端未确认通话已释放。'
     default: return
   }
@@ -64,7 +65,15 @@ export function sdkInviteRows(value: unknown): SdkInviteRow[] {
     if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0 || seen.has(id)) continue
     const state = Object.prototype.hasOwnProperty.call(entry, 'sdk_invite_notification') ? (entry as Record<string, unknown>).sdk_invite_notification : undefined
     const call = entry as Record<string, unknown>
-    seen.add(id); rows.push({ historyId: id, label: sdkInviteLabel(state), ...callPhase(call), traffic: callTraffic(call), failure: callFailure(call) })
+    const outbound = Object.hasOwn(call, 'peer_source') && call.peer_source === 'outbound_target'
+    const status = callPhase(call)
+    if (outbound && Object.hasOwn(call, 'phase')) {
+      if (call.phase === 'dialing') { status.phase = '外呼中 · 等待对方接听'; status.active = true }
+      if (call.phase === 'accepting') status.phase = '对方已接听 · 正在建立音频连接'
+    }
+    const outboundId = outbound && status.active && call.phase !== 'ending' && Object.hasOwn(call, 'id') && typeof call.id === 'string'
+      && /^[0-9a-f]{32}$/.test(call.id) ? call.id : undefined
+    seen.add(id); rows.push({ historyId: id, label: outbound ? '本线路外呼' : sdkInviteLabel(state), ...status, outboundId, traffic: callTraffic(call), failure: callFailure(call) })
   }
   // The server stores calls by opaque ID. Show live calls before history.
   return rows.sort((a, b) => Number(b.active) - Number(a.active) || Number(!!b.phase) - Number(!!a.phase)

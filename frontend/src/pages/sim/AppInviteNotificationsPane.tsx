@@ -1,9 +1,19 @@
-import { useEffect, useState } from 'react'
-import { Alert, Stack, Typography } from '@mui/material'
+import { useEffect, useRef, useState } from 'react'
+import { Alert, Button, Stack, Typography } from '@mui/material'
 import { api } from '../../api/current'
 import { sdkInviteRows, type SdkInviteRow } from '../../policies/sdkInviteNotifications'
-export default function AppInviteNotificationsPane({ lineId, enabled }: { lineId: string; enabled: boolean }) {
+export default function AppInviteNotificationsPane({ lineId, enabled, revision }: { lineId: string; enabled: boolean; revision?: number }) {
   const [loaded, setLoaded] = useState<{ line: string; rows: SdkInviteRow[]; error: boolean } | null>(null)
+  const [refresh, setRefresh] = useState(0)
+  const [ending, setEnding] = useState(false)
+  const [failedEnd, setFailedEnd] = useState(false)
+  const writing = useRef(false)
+  const hangup = async (id?: string) => {
+    if (!id || writing.current || !revision || !enabled) return
+    writing.current = true; setEnding(true); setFailedEnd(false)
+    try { await api.endHostedCall(lineId, revision, id) } catch { setFailedEnd(true) }
+    finally { writing.current = false; setEnding(false); setRefresh(n => n + 1) }
+  }
   const rows = enabled && loaded?.line === lineId ? loaded.rows : []
   const error = enabled && loaded?.line === lineId && loaded.error
   useEffect(() => {
@@ -15,18 +25,20 @@ export default function AppInviteNotificationsPane({ lineId, enabled }: { lineId
         if (!active) return
         setLoaded({ line: lineId, rows: sdkInviteRows(response.data), error: false })
       } catch { if (active) setLoaded({ line: lineId, rows: [], error: true }) }
-      if (active) timer = setTimeout(() => { void read() }, 5000)
+      if (active) timer = setTimeout(() => { void read() }, revision ? 2000 : 5000)
     }
     void read()
     return () => { active = false; if (timer) clearTimeout(timer) }
-  }, [lineId, enabled])
+  }, [lineId, enabled, revision, refresh])
   if (!enabled) return null
-  if (error) return <Alert severity="warning">暂时无法读取本线路的来电状态。</Alert>
+  if (error) return <Alert severity="warning">暂时无法读取本线路的通话状态。</Alert>
   if (!rows.length) return null
   return <Stack spacing={0.5} sx={{ overflowWrap: 'anywhere' }}>
-    <Typography variant="subtitle2">本次连接的来电</Typography>
+    <Typography variant="subtitle2">{revision ? '本次连接的通话' : '本次连接的来电'}</Typography>
+    {failedEnd && <Alert severity="warning">未收到挂断确认，请核对当前通话状态。</Alert>}
     {rows.map((row) => <Stack key={row.historyId} spacing={0.25}>
       {row.phase && <Typography variant="body2" fontWeight={600}>{row.phase}</Typography>}
+      {revision && row.outboundId && <Button size="small" color="error" variant="outlined" sx={{ alignSelf: 'flex-start' }} disabled={ending} onClick={() => void hangup(row.outboundId)}>挂断外呼</Button>}
       {row.failure && <Typography variant="body2" color="warning.main">{row.failure}</Typography>}
       {row.traffic && <Typography variant="body2">{row.traffic}</Typography>}
       <Typography variant="caption" color="text.secondary">原通话记录 {row.historyId} · {row.label}</Typography>

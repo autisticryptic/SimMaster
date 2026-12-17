@@ -1,6 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { sdkInviteLabel, sdkInviteRows } from '../src/policies/sdkInviteNotifications.ts'
+void test('only an active original outgoing call has a local hangup action', () => {
+  const call = { history_id: 11, id: 'a'.repeat(32), peer_source: 'outbound_target', phase: 'dialing', peer: 'private-number' }
+  const [row] = sdkInviteRows([call])
+  assert.equal(row.outboundId, call.id); assert.match(row.phase, /等待对方接听/); assert.doesNotMatch(JSON.stringify(row), /private-number/)
+  for (const invalid of [{ ...call, phase: 'ended' }, { ...call, phase: 'ending' }, { ...call, id: '../wrong' },
+    { ...call, peer_source: 'native_invitation_peer' }, Object.assign(Object.create({ id: call.id }), { ...call, id: undefined })]) {
+    assert.equal(sdkInviteRows([invalid])[0].outboundId, undefined)
+  }
+})
 void test('only an explicit terminal observation can report an answer elsewhere', () => {
   const row = { history_id: 20, phase: 'ended', media_active: false }
   const phase = (entry: unknown) => sdkInviteRows([entry])[0]?.phase

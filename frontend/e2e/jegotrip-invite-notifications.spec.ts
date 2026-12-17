@@ -1,4 +1,41 @@
 import { test, expect } from '@playwright/test'
+test('hosted manual dial binds the review to the current line and submits once', async ({ page }) => {
+  const writes: string[] = []
+  const id = 'a'.repeat(32)
+  const confirmation = 'b'.repeat(32)
+  let dialing = false
+  await page.route((url) => url.pathname.startsWith('/api/'), async route => {
+    const req = route.request(); const path = new URL(req.url()).pathname
+    if (req.method() === 'GET') {
+      return route.fulfill({ json: { status: 'ok', data: dialing ? [{ id, history_id: 8, phase: 'dialing', peer_source: 'outbound_target' }] : [] } })
+    }
+    writes.push(path)
+    if (path.endsWith('/prepare')) return route.fulfill({ json: { status: 'ok', data: { confirmation } } })
+    if (path.endsWith('/outbound/calls')) {
+      expect(req.postDataJSON()).toEqual({ expected_revision: 3, target: '+12025550101', confirm_charges: true, confirmation })
+      dialing = true
+    } else { expect(path.endsWith(`/calls/${id}/hangup`)).toBeTruthy(); dialing = false }
+    await route.fulfill({ json: { status: 'ok' } })
+  })
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto('/e2e/fixtures/app-invite-notifications.html?outbound')
+  const review = async () => {
+    await page.getByRole('button', { name: '手动外呼' }).click()
+    await page.getByLabel(/被叫号码/).fill('+12025550101')
+    await page.getByLabel('外部音频端 SDP').fill('v=0\r\nm=audio 5000 RTP/AVP 8\r\n')
+    await page.getByRole('button', { name: '核对号码与音频端' }).click()
+    await expect(page.getByText(/即将呼叫/)).toBeVisible()
+  }
+  await review(); expect(writes).toHaveLength(1)
+  await page.getByRole('button', { name: '切换原账号' }).click()
+  await expect(page.getByText(/即将呼叫/)).toHaveCount(0)
+  await review(); expect(writes).toHaveLength(2)
+  await page.getByRole('button', { name: '确认可能收费并拨号' }).click()
+  await expect(page.getByText(/外呼中 · 等待对方接听/)).toBeVisible()
+  await page.getByRole('button', { name: '挂断外呼' }).click()
+  await expect(page.getByText(/外呼中 · 等待对方接听/)).toHaveCount(0)
+  expect(writes).toHaveLength(4); expect(writes[2]).toContain('fedcba9876543210fedcba9876543210/outbound/calls')
+})
 test('original Invite status is bounded read-only metadata and not channel answer media or trust success', async ({ page }) => {
   const writes: string[] = []; const errors: string[] = []; page.on('pageerror', (error) => errors.push(error.message))
   await page.route((url) => url.pathname.startsWith('/api/'), async (route) => {
