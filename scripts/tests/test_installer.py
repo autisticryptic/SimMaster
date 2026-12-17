@@ -167,6 +167,40 @@ class InstallerTests(unittest.TestCase):
             archive.extractall(unpack, **({"filter": "data"} if hasattr(tarfile, "data_filter") else {}))
         installer.verify(unpack, "aarch64")
 
+    def test_archive_readback_rejects_missing_duplicate_and_changed_files(self):
+        for issue in ("missing", "duplicate", "content", "permissions"):
+            with self.subTest(issue=issue):
+                output = self.base / (issue + ".tar.gz")
+                with tarfile.open(output, "w:gz") as archive:
+                    for item in sorted(self.package.rglob("*")):
+                        name = item.relative_to(self.package).as_posix()
+                        if name != "simadmin":
+                            archive.add(item, arcname=name, recursive=False)
+                            continue
+                        if issue == "missing":
+                            continue
+                        if issue == "duplicate":
+                            archive.add(item, arcname=name)
+                        info = archive.gettarinfo(str(item), arcname=name)
+                        if issue == "permissions":
+                            info.mode = 0o644
+                        content = item.read_bytes()
+                        if issue == "content":
+                            content = b"X" + content[1:]
+                        archive.addfile(info, io.BytesIO(content))
+                with self.assertRaisesRegex(ValueError, "archive.*simadmin"):
+                    packer.verify_packed_archive(output, self.package)
+
+    def test_readback_failure_keeps_the_previous_package_and_checksum(self):
+        archive = self.archive.read_bytes()
+        checksum = self.archive.with_name(self.archive.name + ".sha256").read_bytes()
+        with mock.patch.object(packer, "verify_packed_archive", side_effect=ValueError("readback failure")):
+            with self.assertRaisesRegex(ValueError, "readback failure"):
+                packer.pack(self.binary, self.frontend, "x86_64-unknown-linux-musl", "1.2.4", "b" * 40, self.archive)
+        self.assertEqual(self.archive.read_bytes(), archive)
+        self.assertEqual(self.archive.with_name(self.archive.name + ".sha256").read_bytes(), checksum)
+        self.assertEqual(list(self.base.glob(".package-*")), [])
+
     def test_wrong_or_truncated_elf_is_rejected_before_running_any_command(self):
         cases = [b"#!/bin/sh\nexit 0\n", elf_fixture()[:63], elf_fixture()[:119],
                  elf_fixture(183), elf_fixture()[:4] + b"\x01" + elf_fixture()[5:]]

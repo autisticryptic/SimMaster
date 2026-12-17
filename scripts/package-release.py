@@ -18,6 +18,30 @@ installer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(installer)
 
 
+def verify_packed_archive(path, stage):
+    """Compare the finished tarball to the verified stage without extracting or executing it."""
+    expected = {item.relative_to(stage).as_posix(): item for item in stage.rglob("*")}
+    with tarfile.open(path, "r:gz") as archive:
+        for member in archive:
+            original = expected.pop(member.name, None)
+            if original is None:
+                raise ValueError("unexpected or duplicate archive entry: " + member.name)
+            if original.is_dir() and member.isdir():
+                continue
+            if not (original.is_file() and member.isfile() and member.size == original.stat().st_size):
+                raise ValueError("archive entry type or size mismatch: " + member.name)
+            if (member.mode & 0o7777) != (original.stat().st_mode & 0o7777):
+                raise ValueError("archive entry permissions mismatch: " + member.name)
+            checksum = hashlib.sha256()
+            with archive.extractfile(member) as content:
+                for chunk in iter(lambda: content.read(1024 * 1024), b""):
+                    checksum.update(chunk)
+            if checksum.hexdigest() != installer.digest(original):
+                raise ValueError("archive checksum mismatch: " + member.name)
+    if expected:
+        raise ValueError("missing archive entry: " + min(expected))
+
+
 def pack(binary, frontend, target, version, commit, output):
     machine = {"aarch64-unknown-linux-musl": "aarch64", "x86_64-unknown-linux-musl": "x86_64"}.get(target)
     if not machine:
@@ -58,6 +82,7 @@ def pack(binary, frontend, target, version, commit, output):
             with tarfile.open(temporary, "w:gz") as archive:
                 for path in sorted(stage.iterdir()):
                     archive.add(path, arcname=path.name)
+            verify_packed_archive(temporary, stage)
             os.replace(temporary, output)
         finally:
             if os.path.exists(temporary):
