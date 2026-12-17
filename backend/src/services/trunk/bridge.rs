@@ -23,7 +23,7 @@ use crate::{
             normalize_refer_target, DialogTransfer, DialogTransferState, ReferNotification,
             ReferSubscriptionState,
         },
-        voice::{parse_audio_sdp, SdpAudioDescription},
+        voice::{parse_audio_sdp, parse_relay_audio_sdp, SdpAudioDescription},
     },
     services::trunk::{
         dialog::{self, InviteTransactionState, SipDialog},
@@ -350,7 +350,9 @@ impl TrunkBridge {
             .asterisk_target
             .clone()
             .ok_or_else(|| BridgeError::InvalidState("asterisk_target_missing".into()))?;
-        let _offer = parse_media_offer(body)?;
+        let audio = parse_relay_audio_sdp(body)
+            .map_err(|error| BridgeError::UnsupportedMedia(error.to_string()))?;
+        let _offer = media_offer_with_audio(body, audio)?;
         let operator_call_id = operator_call_id.into();
         let call_id = format!("{}@simadmin", sip::token(12));
         let local_tag = sip::token(8);
@@ -1529,6 +1531,10 @@ fn parse_offer(frame: &[u8]) -> Result<MediaOffer, BridgeError> {
 fn parse_media_offer(body: &[u8]) -> Result<MediaOffer, BridgeError> {
     let audio =
         parse_audio_sdp(body).map_err(|error| BridgeError::UnsupportedMedia(error.to_string()))?;
+    media_offer_with_audio(body, audio)
+}
+
+fn media_offer_with_audio(body: &[u8], audio: SdpAudioDescription) -> Result<MediaOffer, BridgeError> {
     let audio_endpoint = media_endpoint(&audio.connection_addr, audio.media_port)?;
     let video = parse_video_sdp(body)
         .ok()
@@ -2233,6 +2239,22 @@ mod tests {
                 call_id: "call-a".into()
             }]
         );
+    }
+
+    #[test]
+    fn operator_g729_offer_passes_to_the_bound_extension_only_on_the_relay_path() {
+        let mut bridge = TrunkBridge::new(
+            SocketAddr::from((Ipv4Addr::new(192, 0, 2, 30), 5062)),
+            "sip:41000@192.0.2.30:5062",
+        )
+        .with_operator(OperatorAvailability::EventDriven)
+        .with_asterisk_target("sip:6108@192.0.2.20:8060");
+        let body = std::str::from_utf8(sdp()).unwrap()
+            .replace("RTP/AVP 0 101", "RTP/AVP 18 101")
+            .replace("0 PCMU/8000", "18 G729/8000") + "a=rtcp-mux\r\n";
+        assert!(parse_media_offer(body.as_bytes()).is_err());
+        let output = bridge.start_operator_incoming("fixture-relay", "sip:fixture@app-account.invalid", body.as_bytes()).unwrap();
+        assert_eq!(sip_frame::body(&output.asterisk_frames[0]), body.as_bytes());
     }
 
     #[test]

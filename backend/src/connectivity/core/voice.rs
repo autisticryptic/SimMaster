@@ -334,6 +334,8 @@ pub enum AudioCodec {
     Pcmu,
     /// G.711 a-law (PCMA), static payload type 8.
     Pcma,
+    /// Encoded RTP passthrough only. Never selected by the modem codec policy.
+    G729,
     /// Already encoded Opus RTP passthrough (RFC7587). This does not provide
     /// an Opus encoder/decoder or authorize a media/transcoding backend.
     Opus,
@@ -347,6 +349,7 @@ impl AudioCodec {
             Self::AmrWb => "amr_wb",
             Self::Pcmu => "pcmu",
             Self::Pcma => "pcma",
+            Self::G729 => "g729",
             Self::Opus => "opus",
         }
     }
@@ -359,6 +362,7 @@ impl AudioCodec {
             Self::AmrWb => "AMR-WB",
             Self::Pcmu => "PCMU",
             Self::Pcma => "PCMA",
+            Self::G729 => "G729",
             Self::Opus => "opus",
         }
     }
@@ -366,7 +370,7 @@ impl AudioCodec {
     /// RTP clock rate in Hz.
     pub fn clock_rate(self) -> u32 {
         match self {
-            Self::Amr | Self::Pcmu | Self::Pcma => 8000,
+            Self::Amr | Self::Pcmu | Self::Pcma | Self::G729 => 8000,
             Self::Evs | Self::AmrWb => 16000,
             Self::Opus => 48000,
         }
@@ -377,6 +381,7 @@ impl AudioCodec {
         match self {
             Self::Pcmu => Some(0),
             Self::Pcma => Some(8),
+            Self::G729 => Some(18),
             Self::Evs | Self::Amr | Self::AmrWb | Self::Opus => None,
         }
     }
@@ -715,6 +720,16 @@ impl SdpAudioDescription {
 /// `a=rtpmap`, `a=fmtp`, `a=ptime` and direction attributes needed to drive an
 /// EVS/AMR/G.711 RTP flow, and ignores everything else.
 pub fn parse_audio_sdp(body: &[u8]) -> Result<SdpAudioDescription, VoiceEncodingError> {
+    parse_audio_description(body, false)
+}
+
+/// A relay can forward negotiated G.729 packets without decoding them. Keep
+/// that exception out of modem negotiation and locally generated offers.
+pub(crate) fn parse_relay_audio_sdp(body: &[u8]) -> Result<SdpAudioDescription, VoiceEncodingError> {
+    parse_audio_description(body, true)
+}
+
+fn parse_audio_description(body: &[u8], relay: bool) -> Result<SdpAudioDescription, VoiceEncodingError> {
     if body.is_empty() {
         return Err(VoiceEncodingError::EmptySdp);
     }
@@ -801,6 +816,8 @@ pub fn parse_audio_sdp(body: &[u8]) -> Result<SdpAudioDescription, VoiceEncoding
                                 rtpmaps.push((0, AudioCodec::Pcmu, 8000, None));
                             } else if pt == 8 {
                                 rtpmaps.push((8, AudioCodec::Pcma, 8000, None));
+                            } else if relay && pt == 18 {
+                                rtpmaps.push((18, AudioCodec::G729, 8000, None));
                             }
                         }
                     }
@@ -815,7 +832,16 @@ pub fn parse_audio_sdp(body: &[u8]) -> Result<SdpAudioDescription, VoiceEncoding
                             let mut encoding = enc.split('/');
                             let name = encoding.next().unwrap_or("");
                             let clock_rate = encoding.next().and_then(|value| value.parse().ok());
-                            let channels = encoding.next().and_then(|value| value.parse().ok());
+                            let channel_token = encoding.next();
+                            let channels = channel_token.and_then(|value| value.parse().ok());
+                            if relay && pt == 18 {
+                                if !name.eq_ignore_ascii_case("G729") || clock_rate != Some(8000)
+                                    || !matches!(channel_token, None | Some("1"))
+                                    || encoding.next().is_some() || iter.next().is_some() {
+                                    return Err(VoiceEncodingError::SdpMalformed);
+                                }
+                                continue;
+                            }
                             if let (Some(codec), Some(clock_rate)) =
                                 (AudioCodec::from_token(name), clock_rate)
                             {

@@ -185,7 +185,7 @@ impl CallService {
                 let offer=match PlainAudioOffer::native(incoming.notice(),ticket,true).and_then(|offer|offer.restrict(allow)){Ok(offer)=>offer,Err(_)=>{
                     self.backend.complete_call(owner,&scope,incoming.ticket(),false,&[]).await.map_err(|_|SCOPE)?;return Ok(());}};
                 let data=incoming.notice().data_for(owner,&scope).ok_or(SCOPE)?;
-                let caller=data.peer.and_then(|value|std::str::from_utf8(value).ok()).filter(|value|value.len()<=128&&value.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'+'|b'-'|b'_'|b'.'))).unwrap_or("").to_owned();
+                let caller = data.peer.and_then(super::rpc_calls::invitation_peer).unwrap_or_default().to_owned();
                 let id=super::account_runtime::local_nonce()?;
                 let active=self.active_count();
                 if active>=MAX_ACTIVE{

@@ -5,7 +5,7 @@
 //! the plain RTP/AVP SDP policy below, and is unrelated to ARC packet kinds.
 //! Native SDP network addresses never authorize a Jegotrip UDP destination.
 use super::{call_binding::OwnedCallNotice, call_control::CallControlTicket, media_endpoint::MediaError};
-use crate::connectivity::core::voice::{parse_audio_sdp, MediaDirection, MediaTransportKind, SdpAddrType, SdpAudioDescription};
+use crate::connectivity::core::voice::{parse_relay_audio_sdp, MediaDirection, MediaTransportKind, SdpAddrType, SdpAudioDescription};
 use base64::{engine::general_purpose::{STANDARD, URL_SAFE}, Engine};
 use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
 use std::{collections::BTreeSet, fmt, io::{Read, Write}, net::{IpAddr, SocketAddr}};
@@ -64,7 +64,7 @@ impl PlainAudioOffer {
             let payload: u8 = word.parse().map_err(|_| MediaError::Protocol)?;
             if payload > 127 || (64..=95).contains(&payload) || !payloads.insert(payload) { return Err(MediaError::Configuration); }
         }
-        let description = parse_audio_sdp(body).map_err(|_| MediaError::Protocol)?;
+        let description = parse_relay_audio_sdp(body).map_err(|_| MediaError::Protocol)?;
         if description.transport != MediaTransportKind::RtpAvp || description.codecs.is_empty() || description.codecs.len() > 16
             || description.direction != MediaDirection::SendRecv || description.codecs.iter().any(|codec| !payloads.contains(&codec.payload_type)) {
             return Err(MediaError::Configuration);
@@ -81,7 +81,8 @@ impl PlainAudioOffer {
             let clock: u32 = encoding[1].parse().map_err(|_| MediaError::Protocol)?;
             let channels: u8 = if encoding.len() == 3 { encoding[2].parse().map_err(|_| MediaError::Protocol)? } else { 1 };
             if encoding[0].eq_ignore_ascii_case("telephone-event") {
-                if !matches!(clock, 8000 | 16000 | 48000) || channels != 1 || events.len() >= 4 { return Err(MediaError::Configuration); }
+                if description.codecs.iter().any(|codec| codec.payload_type == payload)
+                    || !matches!(clock, 8000 | 16000 | 48000) || channels != 1 || events.len() >= 4 { return Err(MediaError::Configuration); }
                 let prefix = format!("a=fmtp:{payload} ");
                 let fmtps = lines.iter().filter_map(|line| line.strip_prefix(&prefix)).collect::<Vec<_>>();
                 if fmtps.len() > 1 { return Err(MediaError::Configuration); }
@@ -96,6 +97,9 @@ impl PlainAudioOffer {
         }
         if payloads.iter().any(|payload| !description.codecs.iter().any(|codec| codec.payload_type == *payload)
             && !events.iter().any(|codec| codec.payload == *payload)) { return Err(MediaError::Configuration); }
+        if payloads.contains(&18) && lines.iter().filter(|line| line.starts_with("a=fmtp:18 ")).count() > 1 {
+            return Err(MediaError::Configuration);
+        }
         // The current relay supports RTP/RTCP-mux only. Preserve this explicit
         // restriction instead of silently forwarding separate RTCP/crypto.
         if trunk && !lines.contains(&"a=rtcp-mux") { return Err(MediaError::Configuration); }
