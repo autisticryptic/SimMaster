@@ -78,6 +78,8 @@ pub struct AccountView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offline_progress: Option<OfflineProgress>,
     pub outbound_authorized: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manual_outbound_enabled: Option<bool>,
     pub provider_availability: &'static str,
     pub manual_start_required: bool,
     /// Runtime policy observation only; stopped metadata never decodes secrets.
@@ -134,7 +136,7 @@ fn view(metadata: AccountMetadata, phase: Phase, cleanup: bool, error: Option<&'
     AccountView { account: metadata, line_kind: "app_account", access: "application_data",
         phase: phase_name(phase), io_cleanup_required: cleanup,
         // A hosted SDK acknowledgement is not verified SMS/call/media support.
-        incoming_call_ready: false, incoming_message_ready: false, offline_progress: None, outbound_authorized: false,
+        incoming_call_ready: false, incoming_message_ready: false, offline_progress: None, outbound_authorized: false, manual_outbound_enabled: None,
         incoming_answer_path: None, active_call_count: None, rejected_invite: None,
         provider_availability: "unsupported", manual_start_required: true, cleanup_on_disconnect: None, cleanup_error: None,
         reconnect_attempt: None, reconnect_state: None, reconnect_error: None, account_alive_state:None, startup_failure:None, startup_tls_detail:None, startup_connect_detail:None, im_user_read_supported:None, im_user_read_recipient_supported:None, im_read_status_supported:None, im_read_status_recipient_supported:None, im_send_supported:None, im_reconciliation_supported:None, user_entry_supported:None, user_entry_uid_local_supported:None, last_error: error }
@@ -497,6 +499,7 @@ impl AccountManager {
         }
         if controller.phase() == Phase::Hosted && run.call_ready(now) {
             snapshot.incoming_call_ready = true;
+            snapshot.manual_outbound_enabled = run.calls.as_ref().filter(|calls| calls.outbound_enabled()).map(|_| true);
             snapshot.provider_availability = "available";
         }
         if observed_phase == Phase::Hosted && run.accepting.load(Ordering::SeqCst) && !run.stopping.load(Ordering::SeqCst) {
@@ -571,6 +574,14 @@ impl AccountManager {
     pub async fn answer_call(&self, line_id: &str, revision: u64, call_id: &str, sdp: Vec<u8>, now: u64) -> Result<CallView, &'static str> {
         let calls = self.active_calls(line_id, revision, now).await?;
         calls.accept(call_id, sdp).await?.await
+    }
+    pub async fn prepare_outbound_call(&self, line_id: &str, revision: u64, target: &str, sdp: &[u8], now: u64)
+        -> Result<String, &'static str> {
+        self.active_calls(line_id, revision, now).await?.prepare_dial(target, sdp)
+    }
+    pub async fn start_outbound_call(&self, line_id: &str, revision: u64, target: &str, nonce: &str, confirmed: bool, now: u64)
+        -> Result<CallView, &'static str> {
+        self.active_calls(line_id, revision, now).await?.dial(target, nonce, confirmed).await
     }
     pub async fn hangup_call(&self, line_id: &str, revision: u64, call_id: &str, now: u64) -> Result<CallView, &'static str> {
         let calls = self.active_calls(line_id, revision, now).await?;

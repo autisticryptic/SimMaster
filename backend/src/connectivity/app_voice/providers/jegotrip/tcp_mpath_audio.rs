@@ -24,6 +24,33 @@ use zeroize::Zeroizing;
 #[path="content_direct_audio.rs"]
 mod content_direct;
 
+/// The provider has not assigned a call ID yet. This reservation can only be
+/// moved into one outbound ticket on the same live login.
+pub(super) struct OutboundSocket {
+    owner: super::session::AttemptOwner, scope: RpcConnectionScope, socket: UdpSocket, local: SocketAddr,
+}
+impl OutboundSocket {
+    pub(super) async fn reserve(owner: &super::session::AttemptOwner, scope: &RpcConnectionScope, ip: IpAddr) -> Result<Self, MediaError> {
+        if ip.is_unspecified() || ip.is_multicast() { return Err(MediaError::Configuration); }
+        let bind = UdpSocket::bind(SocketAddr::new(ip, 0)); tokio::pin!(bind);
+        let guarded = poll_fn(|cx| match scope.with_io_gate(|| {
+            if scope.session_revoked() { return Poll::Ready(Err(MediaError::Scope)); }
+            bind.as_mut().poll(cx).map(|value| value.map_err(|_| MediaError::Io))
+        }) { Some(poll) => poll, None => Poll::Ready(Err(MediaError::Scope)) });
+        let socket = tokio::select! { biased;
+            _ = scope.session_ended() => return Err(MediaError::Scope),
+            value = tokio::time::timeout(Duration::from_secs(2), guarded) => value.map_err(|_| MediaError::Timeout)??,
+        };
+        let local = socket.local_addr().map_err(|_| MediaError::Io)?;
+        Ok(Self { owner: owner.clone(), scope: scope.clone(), socket, local })
+    }
+    pub(super) fn local(&self) -> SocketAddr { self.local }
+    pub(super) fn attach(self, ticket: &CallControlTicket) -> Result<BoundAudioSocket, MediaError> {
+        if !ticket.outbound() || !ticket.is_live() || !ticket.matches(&self.owner, &self.scope) { return Err(MediaError::Scope); }
+        Ok(BoundAudioSocket { ticket: ticket.captured_copy(), socket: self.socket, local: self.local })
+    }
+}
+
 pub(super) struct BoundAudioSocket { ticket: CallControlTicket, socket: UdpSocket, local: SocketAddr }
 impl fmt::Debug for BoundAudioSocket { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("BoundAudioSocket(<redacted>)") } }
 impl BoundAudioSocket {
@@ -53,6 +80,15 @@ impl BoundAudioSocket {
         let peer = answer.endpoint()?;
         if peer.is_ipv4() != self.local.is_ipv4() { return Err(MediaError::Configuration); }
         let payloads = native.matching_payloads(answer)?;
+        Ok(AudioRelay { bound: self, peer, payloads, metrics })
+    }
+    pub(super) fn for_outbound(self, ticket: &CallControlTicket, local_offer: &PlainAudioOffer, selected: &PlainAudioOffer,
+        metrics: Option<Arc<dyn MediaRelayMetrics>>) -> Result<AudioRelay, MediaError> {
+        if !ticket.outbound() || self.address(ticket).is_none() { return Err(MediaError::Scope); }
+        // The remote SDP selects payloads only. Never forward local UDP to it.
+        let peer = local_offer.endpoint()?;
+        if peer == self.local || peer.is_ipv4() != self.local.is_ipv4() { return Err(MediaError::Configuration); }
+        let payloads = local_offer.matching_payloads(selected)?;
         Ok(AudioRelay { bound: self, peer, payloads, metrics })
     }
 }

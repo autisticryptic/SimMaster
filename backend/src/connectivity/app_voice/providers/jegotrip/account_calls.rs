@@ -1,4 +1,4 @@
-//! Original-run basic incoming-call supervisor. Notifications, native semantic
+//! Original-run call supervisor. Notifications, native semantic
 //! results, actual media ownership and API/Trunk connected state stay separate.
 //! No outbound SDK/IMS/CS/cost lookup or new owner is synthesized on delivery.
 use super::{
@@ -25,6 +25,8 @@ mod maintenance;
 mod notifications;
 #[path="account_invite_notifications.rs"]
 mod invites;
+#[path="account_outbound.rs"]
+mod outbound;
 fn lock<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> { value.lock().unwrap_or_else(|poison| poison.into_inner()) }
 fn call_error(error:RuntimeError)->&'static str{match error{
     RuntimeError::CallRejected=>"app_account_call_rejected",RuntimeError::CallNotReady=>"app_account_call_not_ready",
@@ -32,8 +34,8 @@ fn call_error(error:RuntimeError)->&'static str{match error{
     RuntimeError::Protocol=>"app_account_call_protocol_invalid",_=>SCOPE,
 }}
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Phase { Checking, Ringing, Accepting, Connected, Ending, Ended, Failed }
-impl Phase { fn name(self) -> &'static str { match self { Self::Checking=>"checking",Self::Ringing=>"ringing",Self::Accepting=>"accepting",Self::Connected=>"connected",Self::Ending=>"ending",Self::Ended=>"ended",Self::Failed=>"failed" } } }
+enum Phase { Checking, Ringing, Dialing, Accepting, Connected, Ending, Ended, Failed }
+impl Phase { fn name(self) -> &'static str { match self { Self::Checking=>"checking",Self::Ringing=>"ringing",Self::Dialing=>"dialing",Self::Accepting=>"accepting",Self::Connected=>"connected",Self::Ending=>"ending",Self::Ended=>"ended",Self::Failed=>"failed" } } }
 struct State { phase: Phase, error: Option<&'static str>, socket: Option<BoundAudioSocket>, local:Option<std::net::SocketAddr>, media: Option<Arc<AudioHandle>>, connected: Option<Instant>, release_attempted:bool, accept_queued:bool, end_queued:bool, ring_deadline: Option<Instant> }
 impl State {
     fn unattended_until(&self) -> Option<Instant> {
@@ -65,7 +67,8 @@ impl Call {
         // SDP rendering does not retain the call-state lock or affect action
         // admission. Read-only polling cannot reject a legitimate answer.
         let sdp=local.and_then(|local|self.offer.with_local_endpoint(&self.ticket,local).ok()).and_then(|body|std::str::from_utf8(&body).ok().map(str::to_owned));
-        CallView{id:self.id.clone(),history_id:self.history.id(),phase:phase.name(),received_at_unix_seconds:self.received,peer:self.caller.clone(),peer_source:"native_invitation_peer",
+        CallView{id:self.id.clone(),history_id:self.history.id(),phase:phase.name(),received_at_unix_seconds:self.received,peer:self.caller.clone(),
+            peer_source:if self.ticket.outbound(){"outbound_target"}else{"native_invitation_peer"},
             media_active:media_active&&self.ticket.is_live(),rtp_uplink_packets,rtp_downlink_packets,sdp,last_error:error,notification_error:*lock(&self.notice_error),
             answered_elsewhere: (phase == Phase::Ended && self.ticket.answered_elsewhere()).then_some(true),
             sdk_invite_notification:self.invite_consumed.load(Ordering::SeqCst).then_some("consumed")}
@@ -93,6 +96,7 @@ pub struct RejectedInvite {
     pub received_at_unix_seconds: u64,
 }
 pub(super) struct CallService { database:Arc<Database>,run:Arc<RunToken>,backend:Arc<NativeHostingBackend>,settings:CallSettings,expiry:Option<u64>,
+    outbound: Mutex<outbound::DialState>,
     rejected_invite: Mutex<Option<RejectedInvite>>,
     bound:Mutex<Option<Binding>>,accepting:AtomicBool,quiescent:AtomicBool,changed:tokio::sync::Notify,calls:Mutex<BTreeMap<String,Arc<Call>>>,
     tasks:AsyncMutex<Vec<JoinHandle<()>>>,commands:AsyncMutex<Option<JoinHandle<()>>>,operator:OperatorLink,trunk:TrunkRuntime,
@@ -103,6 +107,7 @@ impl CallService {
         let operator=OperatorLink::default();operator.set_ready(false);
         let trunk=TrunkRuntime::with_operator(operator.clone());
         Arc::new(Self {database,run,backend,settings,expiry,bound:Mutex::new(None),accepting:AtomicBool::new(false),quiescent:AtomicBool::new(false),changed:tokio::sync::Notify::new(),
+            outbound: Mutex::new(outbound::DialState::default()),
             rejected_invite: Mutex::new(None),
             calls:Mutex::new(BTreeMap::new()),tasks:AsyncMutex::new(Vec::new()),commands:AsyncMutex::new(None),operator,trunk,notice_planner:None,invites:Mutex::new(invites::InviteQueue::default())})
     }
@@ -136,6 +141,7 @@ impl CallService {
         self.accepting.store(true,Ordering::SeqCst);self.operator.set_ready(true);Ok(())
     }
     pub(super) fn retire(&self) { self.accepting.store(false,Ordering::SeqCst);self.changed.notify_waiters();self.operator.set_ready(false);
+        lock(&self.outbound).clear();
         lock(&self.invites).retire();
         for call in lock(&self.calls).values(){call.retire();} }
     async fn stopped(&self){loop{let wake=self.changed.notified();tokio::pin!(wake);wake.as_mut().enable();if !self.accepting.load(Ordering::SeqCst){return;}wake.await;}}
@@ -265,7 +271,7 @@ impl CallService {
                     let mut watch=old.watch.lock().await;if let Some(task)=watch.as_mut(){let _=task.await;}watch.take();
                     lock(&self.calls).remove(&old.id);
                 }
-                if lock(&self.calls).len()>=MAX_CALLS{
+                if lock(&self.calls).len() >= MAX_CALLS{
                     return self.decline_invite(incoming, InviteRejection::Capacity).await;
                 }
                 let notice_snapshot=if self.settings.call_notifications{
@@ -418,6 +424,9 @@ impl CallService {
             let plan=MediaEndpointPlan::prepare_mpath(&result,&call.ticket,self.settings.profile.clone()).map_err(|error|error.code())?;
             audio::spawn(plan,self.settings.connector.clone(),relay)
         }.map_err(|error|error.code())?;
+        self.connect_audio(call, handle, ready).await
+    }
+    async fn connect_audio(&self, call: &Arc<Call>, handle: AudioHandle, ready: audio::AudioWaiter) -> Result<(), &'static str> {
         let handle=Arc::new(handle);
         lock(&call.state).media=Some(handle.clone());
         call.changed.notify_waiters();

@@ -50,6 +50,11 @@ pub(super) fn invitation_peer(raw: &[u8]) -> Option<&str> {
         || matches!(b, b'+' | b'-' | b'_' | b'.'))).then_some(name)
 }
 
+pub(super) fn dial_number(s: &str) -> bool {
+    s.strip_prefix('+').is_some_and(|digits| (2..=15).contains(&digits.len())
+        && !digits.starts_with('0') && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Single-use nested CallEx create. The owning line supplies the caller URI
 /// and local audio endpoint. The dial target can only supply a number.
 pub(super) struct CreateAudioCall {
@@ -66,10 +71,8 @@ impl CreateAudioCall {
         line_uri: &[u8], target: &str, local_sdp: &[u8], timer: super::native_call_lifecycle::NativeCallLifecycleConfig)
         -> Result<Self, CodecError> {
         if !scope.is_open() || scope.session_revoked() { return Err(CodecError::InvalidField); }
-        let number = |s: &str| s.strip_prefix('+').is_some_and(|digits| (2..=15).contains(&digits.len())
-            && !digits.starts_with('0') && digits.bytes().all(|b| b.is_ascii_digit()));
         let (caller, domain) = std::str::from_utf8(line_uri).ok().and_then(username_parts).ok_or(CodecError::InvalidField)?;
-        if !number(caller) || !number(target) || caller == target {
+        if !dial_number(caller) || !dial_number(target) || caller == target {
             return Err(CodecError::InvalidField);
         }
         let milliseconds = timer.session_timer_seconds.checked_mul(1000)

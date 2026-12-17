@@ -1,7 +1,7 @@
 //! Authenticated, redacted application-account management, separate from SIM APIs.
 //! No credential export, caller-supplied callbacks or cached readiness restore.
-//! Incoming-call SDP/actions are bounded and original-owned; reserved outbound
-//! endpoints cannot authorize SDK/SIM/IMS/CS sends. Native start is explicit.
+//! Explicit, single-use native voice authorizations are scoped to one hosted
+//! line. Outbound messaging and automatic SIM/IMS/CS fallback stay disabled.
 use axum::{
     extract::{rejection::{JsonRejection, QueryRejection}, DefaultBodyLimit, Path, Query, State},
     http::{header, StatusCode},
@@ -31,7 +31,12 @@ pub struct RevisionRequest { expected_revision: u64 }
 pub struct AnswerCallRequest { expected_revision: u64, sdp: String }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct OutboundCallRequest { expected_revision: u64, target: String }
+pub struct PrepareOutboundCallRequest { expected_revision: u64, target: String, sdp: String }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutboundCallRequest {
+    expected_revision: u64, target: String, confirmation: Option<String>, #[serde(default)] confirm_charges: bool,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutboundMessageRequest { expected_revision: u64, target: String, body: String }
@@ -116,7 +121,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/non-3gpp/accounts/{line_id}/calls/{call_id}/hangup", post(hangup_call))
         .route("/api/non-3gpp/accounts/{line_id}/calls/{call_id}/reject", post(hangup_call))
         .route("/api/non-3gpp/accounts/{line_id}/trunk", get(get_call_trunk_status))
-        .route("/api/non-3gpp/accounts/{line_id}/outbound/calls", post(reserved_outbound_call))
+        .route("/api/non-3gpp/accounts/{line_id}/outbound/calls/prepare", post(prepare_outbound_call))
+        .route("/api/non-3gpp/accounts/{line_id}/outbound/calls", post(start_outbound_call))
         .route("/api/non-3gpp/accounts/{line_id}/outbound/messages", post(reserved_outbound_message))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
 }
@@ -137,6 +143,7 @@ fn error_status(code: &str) -> StatusCode {
         "app_account_not_found" | "app_account_call_not_found" | "app_login_device_identity_not_found" => StatusCode::NOT_FOUND,
         "app_account_revision_conflict" | "app_account_stop_before_replace" | "app_account_call_operation_pending" => StatusCode::CONFLICT,
         "app_account_provider_unsupported" | "app_account_outbound_unsupported" => StatusCode::NOT_IMPLEMENTED,
+        "app_account_outbound_confirmation_required" => StatusCode::FORBIDDEN,
         "app_account_storage_failed" | "app_account_inbox_storage_failed" | "app_account_sms_storage_failed"
             | "app_account_run_storage_failed" | "app_account_notification_storage_failed" | "app_account_call_storage_failed" | "database_unavailable" => StatusCode::INTERNAL_SERVER_ERROR,
         "app_account_limit" | "app_account_run_limit" | "app_account_entropy_unavailable" | "app_account_backend_unavailable"
@@ -427,11 +434,23 @@ pub async fn hangup_call(State(manager): State<Arc<AccountManager>>, Path((line_
 pub async fn get_call_trunk_status(State(manager): State<Arc<AccountManager>>, Path(line_id): Path<String>) -> Response {
     success(StatusCode::OK, manager.call_trunk_status(&line_id).await)
 }
-pub async fn reserved_outbound_call(State(manager): State<Arc<AccountManager>>, Path(line_id): Path<String>,
+pub async fn prepare_outbound_call(State(manager): State<Arc<AccountManager>>, Path(line_id): Path<String>,
+    request: Result<Json<PrepareOutboundCallRequest>, JsonRejection>) -> Response {
+    let Ok(Json(request)) = request else { return failure("app_account_request_invalid"); };
+    if request.sdp.is_empty() || request.sdp.len()>16_384 { return failure("app_account_request_invalid"); }
+    let result = manager.prepare_outbound_call(&line_id, request.expected_revision, &request.target, request.sdp.as_bytes(), now()).await;
+    success(StatusCode::OK, result.map(|confirmation| serde_json::json!({"confirmation": confirmation, "expires_in_seconds": 60})))
+}
+pub async fn start_outbound_call(State(manager): State<Arc<AccountManager>>, Path(line_id): Path<String>,
     request: Result<Json<OutboundCallRequest>, JsonRejection>) -> Response {
     let Ok(Json(request)) = request else { return failure("app_account_request_invalid"); };
     if request.target.trim().is_empty() || request.target.len()>128 { return failure("app_account_request_invalid"); }
-    success(StatusCode::OK, manager.reserve_outbound(&line_id,request.expected_revision))
+    let Some(confirmation) = request.confirmation else {
+        return success(StatusCode::OK, manager.reserve_outbound(&line_id,request.expected_revision));
+    };
+    if !request.confirm_charges || !call_id_valid(&confirmation) { return failure("app_account_outbound_confirmation_required"); }
+    success(StatusCode::ACCEPTED, manager.start_outbound_call(&line_id, request.expected_revision, &request.target,
+        &confirmation, request.confirm_charges, now()).await)
 }
 pub async fn reserved_outbound_message(State(manager): State<Arc<AccountManager>>, Path(line_id): Path<String>,
     request: Result<Json<OutboundMessageRequest>, JsonRejection>) -> Response {

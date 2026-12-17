@@ -21,6 +21,9 @@ impl NativeCallPolicy{
         NativeCallTiming{ticket:ticket.captured_copy(),milliseconds:self.milliseconds.to_string(),period:Duration::from_millis(self.milliseconds.into()),
             started:None,accepted:None,connected:None,next:None,accept_reported:false,connection_reported:false}
     }
+    pub(super) fn config(self) -> NativeCallLifecycleConfig {
+        NativeCallLifecycleConfig { session_timer_seconds: self.milliseconds / 1000 }
+    }
 }
 pub(super) struct NativeCallTiming{
     ticket:CallControlTicket,milliseconds:String,period:Duration,started:Option<Instant>,accepted:Option<Instant>,connected:Option<Instant>,next:Option<Instant>,
@@ -41,6 +44,15 @@ impl NativeCallTiming{
     }
     pub(super) fn accepted(&mut self,ticket:&CallControlTicket,reply:&OwnedCallOperationReply,now:Instant)->Result<(),&'static str>{
         if !self.original(ticket)||self.accepted.is_some()||!reply.original_call(ticket)||reply.operation()!=CallOperation::Accept||!reply.accepted(){return Err(SCOPE);}
+        self.arm(now)
+    }
+    pub(super) fn remote_accepted(&mut self, ticket: &CallControlTicket, answer: &super::call_control::RemoteAnswer,
+        started: Instant, now: Instant) -> Result<(), &'static str> {
+        if !self.original(ticket) || !ticket.outbound() || self.started.is_some() || answer.properties_for(ticket).is_none() { return Err(SCOPE); }
+        self.started = Some(started);
+        self.arm(now)
+    }
+    fn arm(&mut self, now: Instant) -> Result<(), &'static str> {
         let start=self.started.ok_or(SCOPE)?;now.checked_duration_since(start).ok_or(SCOPE)?;
         self.next=if self.period.is_zero(){None}else{Some(now.checked_add(self.period).ok_or(SCOPE)?)};
         self.accepted=Some(now);Ok(())

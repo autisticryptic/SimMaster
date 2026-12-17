@@ -27,6 +27,12 @@ pub fn initialize_schema(conn: &Connection) -> Result<(), &'static str> {
     super::native_invite_receipts::initialize_schema(conn)
 }
 pub(super) fn insert(db: &Database, run: &RunToken, local_id: &str, caller: &str) -> Result<HistoryTicket, &'static str> {
+    insert_direction(db, run, local_id, caller, "incoming")
+}
+pub(super) fn outgoing(db: &Database, run: &RunToken, local_id: &str, target: &str) -> Result<HistoryTicket, &'static str> {
+    insert_direction(db, run, local_id, target, "outgoing")
+}
+fn insert_direction(db: &Database, run: &RunToken, local_id: &str, caller: &str, direction: &'static str) -> Result<HistoryTicket, &'static str> {
     if !account_store::valid_line_id(run.line_id()) || local_id.len() != 32 || !local_id.bytes().all(|byte| byte.is_ascii_hexdigit()) { return Err(SCOPE); }
     let (id, event) = db.with_conn(|conn| {
         let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(|_| STORAGE)?;
@@ -35,10 +41,10 @@ pub(super) fn insert(db: &Database, run: &RunToken, local_id: &str, caller: &str
         let metadata = account_store::metadata(&tx, run.line_id())?.ok_or(SCOPE)?;
         if metadata.revision != run.revision() { return Err(SCOPE); }
         let now = chrono::Utc::now().to_rfc3339();
-        tx.execute("INSERT INTO call_history(line_id,direction,phone_number,duration,start_time,answered,app_call_token) VALUES(?1,'incoming',?2,0,?3,0,?4)",
-            params![run.line_id(), caller, now, local_id]).map_err(|_| STORAGE)?;
+        tx.execute("INSERT INTO call_history(line_id,direction,phone_number,duration,start_time,answered,app_call_token) VALUES(?1,?5,?2,0,?3,0,?4)",
+            params![run.line_id(), caller, now, local_id, direction]).map_err(|_| STORAGE)?;
         let id = tx.last_insert_rowid();
-        let payload = serde_json::json!({"call_id":id,"direction":"incoming","phone_number":caller,"answered":false,"transport":"app_voice"}).to_string();
+        let payload = serde_json::json!({"call_id":id,"direction":direction,"phone_number":caller,"answered":false,"transport":"app_voice"}).to_string();
         let event = insert_app_event_for_conn(&tx,"call.started",Some(run.line_id()),Some("app_voice"),&payload,&now).map_err(|_| STORAGE)?;
         tx.commit().map_err(|_| STORAGE)?; Ok((id,event))
     })?;
