@@ -457,6 +457,7 @@ mod app_voice_accounts {
             (reqwest::Method::POST, format!("/api/non-3gpp/accounts/{line}/calls/0123456789abcdef0123456789abcdef/reject")),
             (reqwest::Method::GET, format!("/api/non-3gpp/accounts/{line}/trunk")),
             (reqwest::Method::POST, format!("/api/non-3gpp/accounts/{line}/outbound/calls")),
+            (reqwest::Method::POST, format!("/api/non-3gpp/accounts/{line}/outbound/calls/prepare")),
             (reqwest::Method::POST, format!("/api/non-3gpp/accounts/{line}/outbound/messages")),
         ];
         for (method, path) in cases {
@@ -607,6 +608,9 @@ mod app_voice_accounts {
         let mut bytes=[0;4096];let(count,source)=tokio::time::timeout(std::time::Duration::from_secs(4),audio_peer.recv_from(&mut bytes)).await.unwrap().unwrap();assert_eq!(source,local);assert_eq!(&bytes[..count],down);audio_peer.send_to(&up,local).await.unwrap();tokio::time::timeout(std::time::Duration::from_secs(4),saw_audio).await.unwrap().unwrap();tokio::time::timeout(std::time::Duration::from_secs(4),sms_seen).await.unwrap().unwrap();
         let(status,headers,body)=account_request(&served,reqwest::Method::GET,&format!("{path}/messages"),None,Some(&cookie)).await;assert_eq!(status,StatusCode::OK);no_store(&headers);let json:serde_json::Value=serde_json::from_str(&body).unwrap();assert_eq!(json["data"][0]["content"],"fixture simultaneous SMS");redacted_call(&body);
         let(status,headers,body)=account_request(&served,reqwest::Method::POST,&format!("{path}/outbound/calls"),Some(serde_json::json!({"expected_revision":1,"target":"fixture-paid-target"})),Some(&cookie)).await;assert_eq!(status,StatusCode::NOT_IMPLEMENTED);no_store(&headers);no_secrets(&body);
+        let (status, headers, body) = account_request(&served, reqwest::Method::POST, &format!("{path}/outbound/calls"),
+            Some(serde_json::json!({"expected_revision":1,"target":"+12025550101","confirmation":"0123456789abcdef0123456789abcdef","confirm_charges":false})), Some(&cookie)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN); no_store(&headers); no_secrets(&body);
         let(status,headers,body)=account_request(&served,reqwest::Method::POST,&format!("{path}/calls/{id}/hangup"),Some(serde_json::json!({"expected_revision":1})),Some(&cookie)).await;assert_eq!(status,StatusCode::OK,"{body}");no_store(&headers);redacted_call(&body);assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["data"]["media_active"],false);
         media_task.await.unwrap();let reused=UdpSocket::bind(local).await.unwrap();assert_eq!(reused.local_addr().unwrap(),local);let row=state.app.database.get_call_by_id(history_id).unwrap().unwrap();assert!(row.answered);assert!(row.end_time.is_some());assert_eq!(row.line_id.as_deref(),Some(line.as_str()));
         done.send(()).unwrap();let(status,headers,body)=account_request(&served,reqwest::Method::POST,&format!("{path}/stop"),Some(serde_json::json!({"expected_revision":1})),Some(&cookie)).await;assert_eq!(status,StatusCode::OK,"{body}");no_store(&headers);no_secrets(&body);sdk_task.await.unwrap();assert!(dropped.load(Ordering::SeqCst));

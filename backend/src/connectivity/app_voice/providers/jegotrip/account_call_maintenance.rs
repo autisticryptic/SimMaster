@@ -13,7 +13,7 @@ impl CallService{
         self.start_native_keepalive(call);
         Ok(result)
     }
-    fn start_native_keepalive(self:&Arc<Self>,call:&Arc<Call>){
+    pub(super) fn start_native_keepalive(self:&Arc<Self>,call:&Arc<Call>){
         let mut slot=call.keepalive.try_lock().expect("original unstarted native call heartbeat");
         debug_assert!(slot.is_none());let weak=Arc::downgrade(self);let original=call.clone();
         *slot=Some(tokio::spawn(async move{native_keepalive(weak,original).await;}));

@@ -3,6 +3,8 @@
 mod content_direct;
 #[path="native_hosting_reconnect_tests.rs"]
 mod hosting_reconnect;
+#[path="native_outbound_account_tests.rs"]
+mod outbound;
 use super::*;
 use n::{native_call_lifecycle::NativeCallLifecycleConfig,account_call_test_support::{call_config,sdp,NATIVE_ID},
     native_audio_sdp::PlainAudioOffer,tcp_mpath_audio::tests::Peer as MediaPeer,tcp_mpath::{self,Input as MpathInput},rpc_calls::CallOperation};

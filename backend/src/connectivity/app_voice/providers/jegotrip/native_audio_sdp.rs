@@ -140,9 +140,12 @@ impl PlainAudioOffer {
     }
     fn render_local_endpoint(&self, ticket: &CallControlTicket, local: SocketAddr) -> Result<Zeroizing<Vec<u8>>, MediaError> {
         if !ticket.is_live() { return Err(MediaError::Scope); }
+        self.render_offer(ticket.native_id().expose_to_backend(), local)
+    }
+    pub(super) fn render_offer(&self, session_id: u64, local: SocketAddr) -> Result<Zeroizing<Vec<u8>>, MediaError> {
         if local.port() == 0 || local.ip().is_unspecified() || local.ip().is_multicast() { return Err(MediaError::Configuration); }
         let mut description = self.description.clone();
-        description.session_id = ticket.native_id().expose_to_backend(); description.session_version = 1; description.origin_username = "app-account".into();
+        description.session_id = session_id; description.session_version = 1; description.origin_username = "app-account".into();
         description.connection_addr = local.ip().to_string(); description.media_port = local.port();
         description.addr_type = if local.is_ipv4() { SdpAddrType::Ip4 } else { SdpAddrType::Ip6 };
         let mut rendered = description.to_sdp().replace("s=SimAdmin VoWiFi Call", "s=SimAdmin application call");
