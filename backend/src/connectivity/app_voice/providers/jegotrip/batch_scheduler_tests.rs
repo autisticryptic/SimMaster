@@ -58,6 +58,122 @@ fn batch_reply<'a>(rpc: &mut ArcRpcSession, owner: &AttemptOwner, bytes: &'a [u8
 
 fn peer() -> BatchWords { BatchWords { incarnation: 9, ..BatchWords::default() } }
 
+mod outbound {
+    use super::*;
+    use crate::connectivity::app_voice::providers::jegotrip::{account_call_test_support::sdp,
+        native_call_lifecycle::NativeCallLifecycleConfig, rpc_calls::{CreateAudioCall, NativeCallId}, rpc_stream::Reader};
+    use std::time::{Duration, Instant};
+
+    const LINE: &[u8] = b"[username:+12025550100@fixture.invalid]";
+    const TARGET: &str = "+12025550101";
+    const TIMER: NativeCallLifecycleConfig = NativeCallLifecycleConfig { session_timer_seconds: 15 };
+    const CREATED: &[u8] = &[0,1, 0,0,0,1,0,0,0,42, 0,0,0,0];
+
+    fn create(scheduler: &BatchScheduler) -> CreateAudioCall {
+        let offer = sdp("127.0.0.1:5006".parse().unwrap());
+        CreateAudioCall::prepare(&scheduler.owner, &scheduler.connection, LINE, TARGET, &offer, TIMER).unwrap()
+    }
+
+    #[test]
+    fn mixed_batch_keeps_registration_retry_but_never_redials() {
+        let (mut rpc, mut scheduler, mut tracker, owner) = setup();
+        let hosting = tracker.prepare_batch_update_status(owner.clone(), "fixture-uri", STATUS_REGISTER, &registration()).unwrap();
+        scheduler.queue_hosting(&hosting, &[]).unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        let seq = scheduler.queue_create(&mut tracker, create(&scheduler), end).unwrap();
+        assert_eq!(seq, hosting.sequence + 1);
+        assert_eq!(scheduler.queue_create(&mut tracker, create(&scheduler), end), Err(BatchError::Backpressure));
+        let batch = scheduler.prepare(1).unwrap();
+        let (id, bytes) = rpc.prepare_scheduled_swap(&batch, &[]).unwrap();
+        let outer = decode_request(bytes.expose_to_transport()).unwrap();
+        let mut args = Reader::versioned(outer.arguments).unwrap();
+        args.bytes().unwrap(); args.bytes().unwrap();
+        let payload = crate::connectivity::app_voice::providers::jegotrip::rpc_batch::read_payload(&mut args).unwrap();
+        args.finish().unwrap();
+        let call = &payload.requests[&seq];
+        assert_eq!(call.method, b"create.CallServerEx.CallEx");
+        assert_eq!(call.metadata.len(), 2);
+        assert!(call.metadata.iter().any(|p| p.key == b"id" && p.value == b"#CallServerEx"));
+        let cookie = call.metadata.iter().find(|p| p.key == b"RseEx.Cookie").unwrap().value;
+        assert_eq!(cookie.len(), 8);
+        assert!(cookie.iter().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase()));
+        let mut body = Reader::versioned(call.arguments).unwrap();
+        assert_eq!(body.bytes().unwrap(), b"[username:+12025550101@fixture.invalid]");
+        let fields = body.properties().unwrap(); body.finish().unwrap();
+        assert_eq!(fields.len(), 5);
+        assert!(fields.iter().any(|p| p.key == b"calleeDisplay" && p.value == b"+12025550100"));
+        assert!(fields.iter().any(|p| p.key == b"keepAlive" && p.value == b"15000"));
+        scheduler.commit_submission(batch, 1).unwrap();
+        let retry = scheduler.prepare(2).unwrap();
+        assert_eq!(retry.payload().requests.keys().copied().collect::<Vec<_>>(), [hosting.sequence]);
+        scheduler.cancel_prepared();
+        let ack = response(id, BatchWords { ack_incarnation:7, ack_next_batch:1, ack_batches:1, ..peer() }, &[], &[]);
+        let delivery = scheduler.on_reply(&batch_reply(&mut rpc, &owner, ack.expose_to_transport()), 3).unwrap().unwrap();
+        assert_eq!(scheduler.finish_create(Some(&delivery), Instant::now()), None);
+        let (id, _) = submit(&mut rpc, &mut scheduler, 4);
+        let reply = response(id, BatchWords { next_batch:1, batches:1, ..peer() }, &[], &[(seq, 0, CREATED)]);
+        let delivery = scheduler.on_reply(&batch_reply(&mut rpc, &owner, reply.expose_to_transport()), 5).unwrap().unwrap();
+        assert!(tracker.on_scheduled_delivery(&delivery).is_empty());
+        assert_eq!(scheduler.finish_create(Some(&delivery), Instant::now()), Some(CreateOutcome::Created(NativeCallId::from_bits(0x1_0000_002a))));
+        assert_eq!(scheduler.finish_create(Some(&delivery), Instant::now()), None);
+        assert_eq!(scheduler.pending_client_count(), 1);
+        assert!(scheduler.is_open());
+    }
+
+    #[test]
+    fn create_rejection_invalid_reply_and_deadline_do_not_retire_the_receiver() {
+        for (status, body, expected) in [(403, b"".as_slice(), CreateOutcome::Rejected),
+            (0, &[0,0][..], CreateOutcome::Rejected), (0, &CREATED[..8], CreateOutcome::Uncertain),
+            (0, CREATED, CreateOutcome::TimedOut)] {
+            let (mut rpc, mut scheduler, mut tracker, owner) = setup();
+            let end = Instant::now() + Duration::from_secs(10);
+            let seq = scheduler.queue_create(&mut tracker, create(&scheduler), end).unwrap();
+            let (id, _) = submit(&mut rpc, &mut scheduler, 0);
+            let reply = response(id, BatchWords { next_batch:1, batches:1, ack_incarnation:7, ack_next_batch:1, ack_batches:1, ..peer() }, &[], &[(seq,status,body)]);
+            let delivery = scheduler.on_reply(&batch_reply(&mut rpc, &owner, reply.expose_to_transport()), 1).unwrap().unwrap();
+            let now = if expected == CreateOutcome::TimedOut { end } else { Instant::now() };
+            assert_eq!(scheduler.finish_create(Some(&delivery), now), Some(expected));
+            assert_eq!(scheduler.finish_create(Some(&delivery), now), None);
+            assert!(scheduler.is_open());
+            assert_eq!(scheduler.pending_client_count(), 0);
+            assert!(scheduler.prepare(2).unwrap().payload().requests.is_empty());
+        }
+    }
+
+    #[test]
+    fn same_sequence_from_another_line_and_late_results_cannot_complete_a_new_call() {
+        let (mut rpc, mut a, mut tracker, owner) = setup();
+        let (_other_rpc, mut b, mut other_tracker, _) = setup();
+        let end = Instant::now() + Duration::from_secs(10);
+        assert_eq!(b.queue_create(&mut other_tracker, create(&a), end), Err(BatchError::Scope));
+        let seq = a.queue_create(&mut tracker, create(&a), end).unwrap();
+        assert_eq!(b.queue_create(&mut other_tracker, create(&b), end).unwrap(), seq);
+        let (id, _) = submit(&mut rpc, &mut a, 1);
+        let reply = response(id, BatchWords { next_batch:1, batches:1, ..peer() }, &[], &[(seq,0,CREATED)]);
+        let delivery = a.on_reply(&batch_reply(&mut rpc, &owner, reply.expose_to_transport()), 2).unwrap().unwrap();
+        assert_eq!(b.finish_create(Some(&delivery), Instant::now()), None);
+        assert_eq!(a.finish_create(None, end), Some(CreateOutcome::TimedOut));
+        assert!(a.queue_create(&mut tracker, create(&a), end + Duration::from_secs(10)).unwrap() > seq);
+        assert_eq!(a.finish_create(Some(&delivery), end), None);
+        b.connection.mark_session_revoked();
+        assert_eq!(b.finish_create(None, Instant::now()), Some(CreateOutcome::Uncertain));
+        assert!(b.prepare(0).unwrap().payload().requests.is_empty());
+    }
+
+    #[test]
+    fn invalid_call_inputs_do_not_create_routing_or_inherit_a_different_domain() {
+        let (_rpc, scheduler, _, _) = setup();
+        let offer = sdp("127.0.0.1:5006".parse().unwrap());
+        let prepare = |line: &[u8], to: &str, body: &[u8]| CreateAudioCall::prepare(&scheduler.owner, &scheduler.connection, line, to, body, TIMER);
+        for target in ["", "+0", "+0123", "+12025550100", "+12@other", "+1234567890123456", "+12\n"] {
+            assert!(prepare(LINE, target, &offer).is_err());
+        }
+        assert!(prepare(b"[username:+12025550100@fixture.invalid@other]", TARGET, &offer).is_err());
+        assert!(prepare(LINE, TARGET, b"invalid").is_err());
+        assert_eq!(format!("{:?}", create(&scheduler)), "CreateAudioCall(<redacted>)");
+    }
+}
+
 #[test]
 fn batch_words_independently_match_native_exclusive_index_masks_and_empty_poll() {
     let (mut rpc, mut scheduler, mut tracker, owner) = setup();

@@ -7,6 +7,7 @@
 use super::rpc_stream::{read_footer, CodecError, Reader, RpcBytes, RpcFooter, RpcProperty, Writer};
 use std::fmt;
 
+pub(super) const CREATE_METHOD: &[u8] = b"create.CallServerEx.CallEx";
 pub const ACCEPT_METHOD: &str = "accept.CallServerEx.CallEx";
 pub const INFORM_METHOD: &str = "inform.CallServerEx.CallEx";
 pub const RELEASE_METHOD: &str = "release.CallServerEx.CallEx";
@@ -29,6 +30,73 @@ impl NativeCallId {
 }
 impl fmt::Debug for NativeCallId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("NativeCallId(<redacted>)") }
+}
+
+/// Private, single-use input for a nested CallEx create. Identity and the
+/// negotiated local audio endpoint come from the owning line. No free-form
+/// display name, URI, routing metadata or per-request domain is accepted.
+pub(super) struct CreateAudioCall {
+    owner: super::session::AttemptOwner,
+    scope: super::rpc_pending::RpcConnectionScope,
+    arguments: RpcBytes,
+    cookie: zeroize::Zeroizing<String>,
+}
+impl fmt::Debug for CreateAudioCall {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("CreateAudioCall(<redacted>)") }
+}
+impl CreateAudioCall {
+    pub(super) fn prepare(owner: &super::session::AttemptOwner, scope: &super::rpc_pending::RpcConnectionScope,
+        line_uri: &[u8], target: &str, local_sdp: &[u8], timer: super::native_call_lifecycle::NativeCallLifecycleConfig)
+        -> Result<Self, CodecError> {
+        if !scope.is_open() || scope.session_revoked() { return Err(CodecError::InvalidField); }
+        let number = |s: &str| s.strip_prefix('+').is_some_and(|digits| (2..=15).contains(&digits.len())
+            && !digits.starts_with('0') && digits.bytes().all(|b| b.is_ascii_digit()));
+        let (caller, domain) = std::str::from_utf8(line_uri).ok().and_then(|s| s.strip_prefix("[username:"))
+            .and_then(|s| s.strip_suffix(']')).and_then(|s| s.split_once('@')).ok_or(CodecError::InvalidField)?;
+        if !number(caller) || !number(target) || caller == target || domain.len() > 253
+            || domain.split('.').any(|label| label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-')
+                || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) {
+            return Err(CodecError::InvalidField);
+        }
+        let milliseconds = timer.session_timer_seconds.checked_mul(1000)
+            .filter(|v| *v <= i32::MAX as u32).ok_or(CodecError::InvalidField)?.to_string();
+        let offer = super::native_audio_sdp::PlainAudioOffer::trunk(local_sdp, true).map_err(|_| CodecError::InvalidField)?;
+        offer.endpoint().map_err(|_| CodecError::InvalidField)?;
+        let uri = zeroize::Zeroizing::new(format!("[username:{target}@{domain}]"));
+        let mut w = Writer::versioned()?;
+        w.bytes(uri.as_bytes())?;
+        w.properties(&[
+            RpcProperty { key:b"RseEx.SDP", value:local_sdp }, RpcProperty { key:b"SDK.IsNew", value:b"1" },
+            RpcProperty { key:b"keepAlive", value:milliseconds.as_bytes() }, RpcProperty { key:b"mediaType", value:b"audio" },
+            RpcProperty { key:b"calleeDisplay", value:caller.as_bytes() },
+        ])?;
+        use ring::rand::{SecureRandom, SystemRandom};
+        let mut bytes = [0; 4];
+        SystemRandom::new().fill(&mut bytes).map_err(|_| CodecError::InvalidField)?;
+        Ok(Self { owner:owner.clone(), scope:scope.clone(), arguments:w.finish(), cookie:zeroize::Zeroizing::new(format!("{:08X}", u32::from_be_bytes(bytes))) })
+    }
+    pub(super) fn matches(&self, owner: &super::session::AttemptOwner, scope: &super::rpc_pending::RpcConnectionScope) -> bool {
+        &self.owner == owner && self.scope.matches(scope) && scope.is_open() && !scope.session_revoked()
+    }
+    pub(super) fn request(&self) -> super::rpc_batch::BatchRequest<'_> {
+        super::rpc_batch::BatchRequest { method:CREATE_METHOD, arguments:self.arguments.expose_to_transport(), metadata:vec![
+            RpcProperty { key:b"id", value:super::call_control::NATIVE_CALL_OBJECT },
+            RpcProperty { key:b"RseEx.Cookie", value:self.cookie.as_bytes() },
+        ] }
+    }
+}
+
+/// A created ID is only the correlation key for later call events. A malformed
+/// reply is ambiguous and must never trigger a second create.
+pub(super) fn decode_create_result(code: u32, bytes: &[u8]) -> Result<NativeCallId, CodecError> {
+    if code != 0 { return Err(CodecError::RemoteFailure); }
+    let mut reader = Reader::new(bytes)?;
+    if !reader.boolean()? { return Err(CodecError::RemoteFailure); }
+    let id = reader.i64()?;
+    if id <= 0 { return Err(CodecError::InvalidCallId); }
+    if reader.u32()? != 0 { return Err(CodecError::InvalidField); }
+    reader.finish()?;
+    Ok(NativeCallId(id as u64))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

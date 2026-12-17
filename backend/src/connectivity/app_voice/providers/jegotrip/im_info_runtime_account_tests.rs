@@ -54,14 +54,28 @@ async fn scenario(mode:u8){
 #[tokio::test]async fn info_account_exact_duplicates_do_not_create_events_and_changed_body_is_negative(){Box::pin(scenario(6)).await;}
 #[tokio::test]
 async fn info_account_explicit_restart_cannot_ack_old_info_before_current_payload_and_joins_each_run(){Box::pin(async{
-    let cert=Certificates::generate("IP:127.0.0.1");let listener=TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,0)).await.unwrap();let port=listener.local_addr().unwrap().port();let server=cert.server_config(&TLS13);let temp=TempDatabase::new();let manager=AccountManager::new(temp.database.clone());let account=manager.create(info_config(&cert.root,port,100,true),100).await.unwrap().account;let line=account.line_id.clone();let db=temp.database.clone();let(ready1,done1)=tokio::sync::oneshot::channel();let(ready2,done2)=tokio::sync::oneshot::channel();
+    // This fixture tests isolation across restarts. Wait for each consumer,
+    // then allow time for SQLite on a busy runner. The old-epoch hint must
+    // still expire negatively before the new payload is sent.
+    let cert=Certificates::generate("IP:127.0.0.1");let listener=TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,0)).await.unwrap();let port=listener.local_addr().unwrap().port();let server=cert.server_config(&TLS13);let temp=TempDatabase::new();let manager=AccountManager::new(temp.database.clone());let account=manager.create(info_config(&cert.root,port,1000,true),100).await.unwrap().account;let line=account.line_id.clone();let db=temp.database.clone();let(ready1,done1)=tokio::sync::oneshot::channel();let(ready2,done2)=tokio::sync::oneshot::channel();
+    let (start1, hosted1) = tokio::sync::oneshot::channel();
+    let (start2, hosted2) = tokio::sync::oneshot::channel();
     let serving=tokio::spawn(async move{bounded(async move{let original=listener.into_std().unwrap();let second=TcpListener::from_std(original.try_clone().unwrap()).unwrap();let first=TcpListener::from_std(original).unwrap();
-        let mut peer=CommonPeer::open(first,server.clone()).await;login_host(&mut peer).await;peer.send(&[info_packet(91,7,false,BODY)]).await;next_reply(&mut peer,91,true).await;ready1.send(()).unwrap();finish_account(&mut peer).await;
-        let mut peer=CommonPeer::open(second,server).await;login_host(&mut peer).await;peer.send(&[hint(91,99,7)]).await;next_reply(&mut peer,91,false).await;assert_eq!(count(&db),1);
+        let mut peer=CommonPeer::open(first,server.clone()).await;login_host(&mut peer).await;hosted1.await.unwrap();peer.send(&[info_packet(91,7,false,BODY)]).await;next_reply(&mut peer,91,true).await;ready1.send(()).unwrap();finish_account(&mut peer).await;
+        let mut peer=CommonPeer::open(second,server).await;login_host(&mut peer).await;hosted2.await.unwrap();peer.send(&[hint(91,99,7)]).await;next_reply(&mut peer,91,false).await;assert_eq!(count(&db),1);
         peer.send(&[info_packet(92,7,false,BODY)]).await;next_reply(&mut peer,92,true).await;peer.send(&[hint(93,100,7)]).await;next_reply(&mut peer,93,true).await;assert_eq!(count(&db),1);ready2.send(()).unwrap();finish_account(&mut peer).await;
     }).await});
-    bounded(manager.start(&line,account.revision,100)).await.unwrap();bounded(done1).await.unwrap();let row=manager.im_messages(&line,16).unwrap().pop().unwrap();let old:String=temp.database.with_conn(|c|c.query_row("SELECT info_epoch FROM app_voice_im_messages",[],|r|r.get(0)).map_err(|_|"fixture")).unwrap();assert!(manager.delete_im_message(&line,row.id).unwrap());
-    assert!(!bounded(manager.stop(&line,account.revision,100)).await.unwrap().io_cleanup_required);assert!(!temp.database.with_conn(|c|n::account_runs::ownership_pending(c,&line)).unwrap());bounded(manager.start(&line,account.revision,100)).await.unwrap();bounded(done2).await.unwrap();
+    let start = |signal: tokio::sync::oneshot::Sender<()>| {
+        let (manager, line) = (&manager, &line);
+        let revision = account.revision;
+        async move {
+            manager.start(line, revision, 100).await.unwrap();
+            while !manager.get(line, 100).await.unwrap().incoming_message_ready { tokio::task::yield_now().await; }
+            signal.send(()).unwrap();
+        }
+    };
+    bounded(start(start1)).await;bounded(done1).await.unwrap();let row=manager.im_messages(&line,16).unwrap().pop().unwrap();let old:String=temp.database.with_conn(|c|c.query_row("SELECT info_epoch FROM app_voice_im_messages",[],|r|r.get(0)).map_err(|_|"fixture")).unwrap();assert!(manager.delete_im_message(&line,row.id).unwrap());
+    assert!(!bounded(manager.stop(&line,account.revision,100)).await.unwrap().io_cleanup_required);assert!(!temp.database.with_conn(|c|n::account_runs::ownership_pending(c,&line)).unwrap());bounded(start(start2)).await;bounded(done2).await.unwrap();
     let current:String=temp.database.with_conn(|c|c.query_row("SELECT info_epoch FROM app_voice_im_messages",[],|r|r.get(0)).map_err(|_|"fixture")).unwrap();assert_ne!(old,current);assert!(manager.im_messages(&line,16).unwrap().is_empty());assert_eq!(temp.database.get_recent_app_events(Some(&line),16).unwrap().iter().filter(|e|e.event_type=="im.received").count(),1);no_write_markers(&temp.database);
     assert!(!bounded(manager.stop(&line,account.revision,100)).await.unwrap().io_cleanup_required);bounded(serving).await.unwrap();assert!(!temp.database.with_conn(|c|n::account_runs::ownership_pending(c,&line)).unwrap());
 }).await;}

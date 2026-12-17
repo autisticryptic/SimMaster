@@ -171,6 +171,19 @@ impl HostingRpcTracker {
         self.batch_owner.clone().filter(|_| self.connection.is_open()).ok_or(CodecError::InvalidField)
     }
 
+    /// Share the existing sequence space. The scheduler owns the single
+    /// pending create result, separate from the hosting callback map.
+    pub(super) fn next_create_sequence(&mut self, owner: &AttemptOwner, scope: &RpcConnectionScope) -> Result<i32, CodecError> {
+        if self.batch_owner.as_ref() != Some(owner) || !scope.matches(&self.connection)
+            || !scope.is_open() || scope.session_revoked() { return Err(CodecError::InvalidField); }
+        if self.pending.len() + self.client_reads.len() + self.client_replies.len() >= MAX_MAP_ENTRIES {
+            return Err(CodecError::TooLarge);
+        }
+        let sequence = self.next_id.ok_or(CodecError::InvalidCallId)?;
+        self.next_id = sequence.checked_add(1);
+        Ok(sequence)
+    }
+
     pub(super) fn prepare_client_user_entry(&mut self,query:Arc<super::user_entry_client::ClientUserEntryQuery>,auth:Box<super::arc_session::UserEntryAuth>,budget:Arc<super::native_rpc_budget::NativeRpcReservation>)->Result<Arc<super::user_entry_client::ClientUserEntryRequest>,super::user_entry_rpc::UserEntryError>{
         use super::user_entry_rpc::UserEntryError as E;
         let owner=self.batch_owner.as_ref().ok_or(E::Scope)?;
