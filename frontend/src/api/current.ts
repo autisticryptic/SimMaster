@@ -413,6 +413,7 @@ export interface AppAccountView {
   offline_progress?: { state: 'disabled' | 'syncing' | 'waiting' | 'caught_up'; received_sms: number }
   outbound_authorized: boolean
   manual_outbound_enabled?: boolean
+  trunk_outbound_enabled?: boolean
   last_error?: string
   account_alive_state?: 'absent' | 'disabled' | 'unsupported' | 'starting' | 'registering' | 'registered' | 'retrying' | 'blocked' | 'unapproved' | 'session_invalid' | 'stopped'
   startup_failure?: JegotripStartupFailure
@@ -1222,6 +1223,17 @@ class SimAdminCurrentAPI {
 
   async getAppCalls(lineId: string) {
     return request<ApiResponse<unknown>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/calls`, { cache: 'no-store', timeoutMs: 10000 })
+  }
+  async getHostedTrunkReview(lineId: string, revision: number, signal: AbortSignal) {
+    return request<ApiResponse<unknown>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/outbound/trunk?expected_revision=${revision}`, {
+      cache: 'no-store', timeoutMs: 5000, signal,
+    })
+  }
+  async decideHostedTrunkCall(lineId: string, revision: number, target: string, confirmation: string, confirmCharges: boolean) {
+    return request<ApiResponse<unknown>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/outbound/trunk`, {
+      method: 'POST', body: JSON.stringify({ expected_revision: revision, target, confirmation, confirm_charges: confirmCharges }),
+      cache: 'no-store', timeoutMs: 35000,
+    })
   }
   async prepareHostedCall(lineId: string, revision: number, target: string, sdp: string) {
     return request<ApiResponse<{ confirmation: string }>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/outbound/calls/prepare`, {

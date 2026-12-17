@@ -76,6 +76,7 @@ export default function JegotripConfigurationDialog({ open, onClose, onSaved }: 
         <Typography variant="caption" color="text.secondary">Router 兼容选项位于 runtime.profile.route.router_common。服务端先发问候时可设置 server_hello。证书服务名与拨号地址不同的线路，可在对应 anchor 设置 tls_server_name 并开启 enable_sni。请使用已确认的服务名，证书校验仍然生效。</Typography>
         <Typography variant="caption" color="text.secondary">使用原生通话控制的 Router 线路可通过 runtime.call_media.content_direct 启用实验性虚拟媒体路由，默认关闭。仅在确认来电使用 SARC 媒体地址时开启。修改安装模板不会自动更新已有接收器。</Typography>
         <Typography variant="caption" color="text.secondary">手动外呼默认关闭。开启 runtime.call_media.outbound_calls 需要原生通话控制、native_lifecycle 和外部 RTP 音频端。每次拨号须单独确认费用，套餐限制可能导致呼叫被拒。</Typography>
+        <Typography variant="caption" color="text.secondary">分机外呼单独使用 runtime.call_media.trunk_outbound，默认关闭。需要启用 Trunk 并填写来电和外呼分机绑定。请保持对应线路页可见，分机请求须在 30 秒内逐次确认。</Typography>
         <Typography variant="caption" color="text.secondary">可选 http.endpoints.device_sync 与 http.device_sync_profile 仅供已授信复用后的原设备报告。只填写本人手机观察到的 App 版本/版本码、型号、OS、渠道等资料；不制造厂商推送 token、MAC 或硬件参数。userId 从本次 user-info.accountid 取得，device_id/imei 固定使用所选原 App UUID；未配置报告资料时不发送同步。</Typography>
         <Typography variant="caption" color="text.secondary">可选 runtime.profile.native_receivers: {`{}`} 使用已还原的原生本地 MessageReceiver／Sip.Request 与 CallClientEx，不再手填这两个接收对象的固定域；仅用于原 Router/Common 连接，与旧 incoming／call_incoming 精确绑定互斥。DIRECT 域过滤与已认证 batch 分开，未知 adapter／facet 仍拒绝。来电控制、媒体与独立 Alive 注册不会因此就绪。</Typography>
         <Button component="label" variant="outlined" disabled={busy}>选择私有安装 JSON
