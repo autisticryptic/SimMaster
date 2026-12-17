@@ -405,6 +405,10 @@ export interface AppAccountView {
   incoming_call_ready: boolean
   incoming_answer_path?: 'not_configured' | 'external_rtp' | 'trunk_pending' | 'trunk_degraded' | 'trunk_listening' | 'trunk_registered'
   active_call_count?: number
+  rejected_invite?: {
+    reason: 'not_ready' | 'missing_offer' | 'invalid_offer' | 'unsupported_audio' | 'codec_mismatch' | 'capacity'
+    received_at_unix_seconds: number
+  }
   incoming_message_ready: boolean
   outbound_authorized: boolean
   last_error?: string

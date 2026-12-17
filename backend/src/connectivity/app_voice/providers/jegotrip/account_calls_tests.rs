@@ -113,13 +113,38 @@ async fn original_compressed_invitation_is_plain_for_operator_and_zlib_base64_ag
 }
 #[tokio::test]
 async fn unsupported_native_crypto_is_refused_on_original_receipt_before_history_inform_or_media(){
+    use super::super::account_call_test_support::{notice_for, NATIVE_ID, SMS_KIND};
     let temp=TempDatabase::new();let factory=Arc::new(QueuedFactory::default());let sdk=Certificates::generate("DNS:fixture.invalid");let media=Certificates::generate("IP:127.0.0.1");
     let(mut peer,_,dropped)=sdk_peer(&sdk,&factory);let manager=AccountManager::with_factory(temp.database.clone(),factory);
-    let account=manager.create(call_config(&sdk.root,&media.root),100).await.unwrap().account;let(go,invite)=oneshot::channel();let(done,stop)=oneshot::channel();let(seen,checked)=oneshot::channel();
+    let mut config = call_config(&sdk.root,&media.root);
+    config.profile.incoming.as_mut().unwrap().receiver_kind = SMS_KIND.to_vec();
+    let account=manager.create(config,100).await.unwrap().account;let(go,invite)=oneshot::channel();let(done,stop)=oneshot::channel();let(seen,checked)=oneshot::channel();
+    let (retry, next_invite) = oneshot::channel();
     let sdk_task=tokio::spawn(async move{bounded(async move{peer.authenticate().await;peer.swap(Some(4),true).await;invite.await.unwrap();let mut offer=sdp("127.0.0.1:5006".parse().unwrap());offer.extend_from_slice(b"a=crypto:1 fixture\r\n");
-        notice(&mut peer,CallNoticeKind::Invited,101,&offer,b"fixture-domain").await;receipt(&mut peer,101,false).await;seen.send(()).unwrap();stop.await.unwrap();finish_sdk(peer).await;}).await});
+        notice_for(&mut peer,CallNoticeKind::Invited,101,&offer,b"fixture-domain",NATIVE_ID - 1).await;
+        receipt(&mut peer,101,false).await;seen.send(()).unwrap();next_invite.await.unwrap();
+        notice(&mut peer,CallNoticeKind::Invited,102,&sdp("127.0.0.1:5006".parse().unwrap()),b"fixture-domain").await;
+        receipt(&mut peer,102,true).await;
+        for op in [CallOperation::Inform, CallOperation::Release] {
+            let (id, _) = operation(&mut peer, op).await;
+            reply_operation(&mut peer, id, op, true, None).await;
+        }
+        stop.await.unwrap();finish_sdk(peer).await;}).await});
     bounded(manager.start(&account.line_id,account.revision,100)).await.unwrap();ready(&manager,&account.line_id).await;go.send(()).unwrap();bounded(checked).await.unwrap();
     assert!(manager.calls(&account.line_id).await.unwrap().is_empty());assert!(temp.database.get_call_history_for_line(&account.line_id,10,0).unwrap().is_empty());
+    let state = manager.get(&account.line_id, 100).await.unwrap();
+    assert!(state.incoming_message_ready && state.incoming_call_ready);
+    let decline = state.rejected_invite.unwrap();
+    assert_eq!(decline.reason, InviteRejection::UnsupportedAudio);
+    let event = serde_json::to_value(decline).unwrap();
+    assert_eq!(event.as_object().unwrap().len(), 2);
+    assert_eq!(event["reason"], "unsupported_audio");
+    assert!(event["received_at_unix_seconds"].as_u64().unwrap() > 0);
+    retry.send(()).unwrap();
+    let call = first_call(&manager, &account.line_id).await;
+    let state = manager.get(&account.line_id, 100).await.unwrap();
+    assert!(state.rejected_invite.is_none() && state.incoming_message_ready);
+    bounded(manager.hangup_call(&account.line_id,account.revision,&call.id,100)).await.unwrap();
     done.send(()).unwrap();bounded(manager.stop(&account.line_id,account.revision,100)).await.unwrap();bounded(sdk_task).await.unwrap();assert!(dropped.load(Ordering::SeqCst));
 }
 #[tokio::test]

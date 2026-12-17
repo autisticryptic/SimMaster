@@ -9,8 +9,10 @@ async fn disabling_incoming_permission_refuses_original_notice_without_sms_sim_o
     let sdk_task=tokio::spawn(async move{bounded(async move{peer.authenticate().await;peer.swap(Some(4),true).await;invited.await.unwrap();notice(&mut peer,CallNoticeKind::Invited,101,&sdp("127.0.0.1:5006".parse().unwrap()),b"fixture-domain").await;receipt(&mut peer,101,false).await;seen.send(()).unwrap();stop.await.unwrap();finish_sdk(peer).await;}).await});
     bounded(manager.start(&account.line_id,account.revision,100)).await.unwrap();ready(&manager,&account.line_id).await;let link=manager.call_operator(&account.line_id).await.unwrap();link.set_incoming_call_allowed(false);
     assert!(!manager.get(&account.line_id,100).await.unwrap().incoming_call_ready);go.send(()).unwrap();bounded(checked).await.unwrap();assert!(manager.calls(&account.line_id).await.unwrap().is_empty());
+    assert_eq!(manager.get(&account.line_id,100).await.unwrap().rejected_invite.unwrap().reason, InviteRejection::NotReady);
     assert!(temp.database.get_call_history_for_line(&account.line_id,20,0).unwrap().is_empty());assert_eq!(manager.reserve_outbound(&account.line_id,account.revision).err(),Some("app_account_outbound_unsupported"));
     done.send(()).unwrap();bounded(manager.stop(&account.line_id,account.revision,100)).await.unwrap();bounded(sdk_task).await.unwrap();assert!(dropped.load(Ordering::SeqCst));
+    assert!(manager.get(&account.line_id,100).await.unwrap().rejected_invite.is_none());
 }
 #[tokio::test]
 async fn observer_state_contention_retries_bounded_publication_instead_of_revoking_original_call(){

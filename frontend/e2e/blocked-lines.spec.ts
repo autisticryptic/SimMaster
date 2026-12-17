@@ -8,6 +8,7 @@ test('Jegotrip occupies the selected line only and shows actual receiver progres
   const hardware = { modem, profile: { enabled: true, vowifi: { enabled: false }, trunk: { enabled: false } },
     runtime: { registered: false, connection_attempts: [], profile_attempt_results: [] } }
   const receiver = { provider_id: 'app_voice', line_id: 'app-account-test', revision: 1, phase: 'hosted',
+    rejected_invite: { reason: 'not_ready', received_at_unix_seconds: 1700000000, peer: 'private-caller' },
     incoming_message_ready: true, incoming_call_ready: false, incoming_answer_path: 'trunk_pending', io_cleanup_required: true }
   const summary = { account_id: 'fixture-A', masked_number: '***1234', masked_login_name: 'A***',
     voice_line_id: receiver.line_id, last_authenticated_at: 1 }
@@ -36,6 +37,8 @@ test('Jegotrip occupies the selected line only and shows actual receiver progres
   await expect(panel.getByText('短信就绪')).toBeVisible()
   await expect(panel.getByText('来电未就绪')).toBeVisible()
   await expect(panel.getByText(/Trunk 尚未就绪/)).toBeVisible()
+  await expect(panel.getByText(/来电未响铃.*当时来电接收器未就绪/)).toBeVisible()
+  await expect(panel.getByText(/private-caller/)).toHaveCount(0)
   expect(smsReads).toBe(0)
   await panel.getByRole('button', { name: '查看短信' }).click()
   await expect(panel.getByText('本线路短信')).toBeVisible()
@@ -49,6 +52,7 @@ test('Jegotrip occupies the selected line only and shows actual receiver progres
   await page.getByRole('button', { name: /无忧行.*4321/ }).click()
   await expect(panel.getByText(/尚未关联接收器/)).toBeVisible()
   await expect(panel.getByText(/Trunk 尚未就绪/)).toHaveCount(0)
+  await expect(panel.getByText(/来电未响铃/)).toHaveCount(0)
   await expect(panel.getByText('本线路短信')).toHaveCount(0)
   await expect(panel.getByText('短信就绪')).toHaveCount(0)
   await page.getByRole('button', { name: /Phone fixture/ }).click()

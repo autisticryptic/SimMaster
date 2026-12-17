@@ -48,6 +48,25 @@ export function jegotripLines(summaries: JegotripAccountView[], accounts: AppAcc
   return lines
 }
 
+export function rejectedInviteLabel(receiver: AppAccountView): string | undefined {
+  if (receiver.phase !== 'hosted' || receiver.cleanup_error || receiver.reconnect_state === 'scheduled') return
+  const event = receiver.rejected_invite
+  if (!event || typeof event !== 'object' || !Object.hasOwn(event, 'reason') || !Object.hasOwn(event, 'received_at_unix_seconds')) return
+  const seconds = event.received_at_unix_seconds
+  if (!Number.isSafeInteger(seconds) || seconds <= 0 || seconds > 8640000000000) return
+  let reason: string
+  switch (event.reason) {
+    case 'not_ready': reason = '当时来电接收器未就绪'; break
+    case 'missing_offer': reason = '来电缺少音频参数'; break
+    case 'invalid_offer': reason = '来电音频参数无效或冲突'; break
+    case 'unsupported_audio': reason = '当前接听方式不支持来电的音频格式'; break
+    case 'codec_mismatch': reason = '来电与线路允许的编码不匹配'; break
+    case 'capacity': reason = '当时通话数量已达上限'; break
+    default: return
+  }
+  return `来电未响铃 · ${new Date(seconds * 1000).toLocaleString()} · ${reason}`
+}
+
 export function incomingAnswerLabel(receiver: AppAccountView): string | undefined {
   if (receiver.phase !== 'hosted' || receiver.cleanup_error || receiver.reconnect_state === 'scheduled') return
   const count = receiver.active_call_count

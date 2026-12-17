@@ -25,7 +25,10 @@ pub(crate) fn call_config_json(sdk_root:&str,media_root:&str)->serde_json::Value
 }
 pub(crate) fn sdp(endpoint:SocketAddr)->Vec<u8>{format!("v=0\r\no=fixture 10 11 IN IP4 {}\r\ns=fixture\r\nc=IN IP4 {}\r\nt=0 0\r\nm=audio {} RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\na=rtcp-mux\r\n",endpoint.ip(),endpoint.ip(),endpoint.port()).into_bytes()}
 pub(crate) async fn notice(peer:&mut Peer,kind:CallNoticeKind,id:i32,body:&[u8],domain:&[u8]){
-    let mut data=Writer::versioned().unwrap();data.u64(NATIVE_ID).unwrap();if kind==CallNoticeKind::Invited{data.bytes(b"fixture-caller").unwrap();}
+    notice_for(peer, kind, id, body, domain, NATIVE_ID).await;
+}
+pub(crate) async fn notice_for(peer:&mut Peer,kind:CallNoticeKind,id:i32,body:&[u8],domain:&[u8],native_id:u64){
+    let mut data=Writer::versioned().unwrap();data.u64(native_id).unwrap();if kind==CallNoticeKind::Invited{data.bytes(b"fixture-caller").unwrap();}
     data.properties(&[RpcProperty{key:b"callServerEx.oid",value:b"#fixture-call-server"},RpcProperty{key:b"RseEx.SDP",value:body}]).unwrap();let data=data.finish();
     let method=match kind{CallNoticeKind::Invited=>super::rpc_calls::INVITED_METHOD,CallNoticeKind::Accepted=>super::rpc_calls::ACCEPTED_METHOD,CallNoticeKind::Released=>super::rpc_calls::RELEASED_METHOD};
     let magic=id.to_be_bytes();let request=encode_request(id,&[RpcProperty{key:b"id",value:b"#fixture-call-client"},RpcProperty{key:b"domain",value:domain},RpcProperty{key:b"__magic",value:&magic}],method.as_bytes(),data.expose_to_transport()).unwrap();

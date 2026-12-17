@@ -65,7 +65,17 @@ pub struct CallView { pub id:String,pub history_id:i64,pub phase:&'static str,pu
     pub sdk_invite_notification:Option<&'static str> }
 impl fmt::Debug for CallView { fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result {f.write_str("AppCallView(<redacted>)")} }
 struct Binding { owner:AttemptOwner,scope:RpcConnectionScope }
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InviteRejection { NotReady, MissingOffer, InvalidOffer, UnsupportedAudio, CodecMismatch, Capacity }
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct RejectedInvite {
+    pub reason: InviteRejection,
+    pub received_at_unix_seconds: u64,
+}
 pub(super) struct CallService { database:Arc<Database>,run:Arc<RunToken>,backend:Arc<NativeHostingBackend>,settings:CallSettings,expiry:Option<u64>,
+    rejected_invite: Mutex<Option<RejectedInvite>>,
     bound:Mutex<Option<Binding>>,accepting:AtomicBool,quiescent:AtomicBool,changed:tokio::sync::Notify,calls:Mutex<BTreeMap<String,Arc<Call>>>,
     tasks:AsyncMutex<Vec<JoinHandle<()>>>,commands:AsyncMutex<Option<JoinHandle<()>>>,operator:OperatorLink,trunk:TrunkRuntime,
     notice_planner:Option<Arc<dyn super::account_notifications::NoticePlanner>>,invites:Mutex<invites::InviteQueue> }
@@ -75,6 +85,7 @@ impl CallService {
         let operator=OperatorLink::default();operator.set_ready(false);
         let trunk=TrunkRuntime::with_operator(operator.clone());
         Arc::new(Self {database,run,backend,settings,expiry,bound:Mutex::new(None),accepting:AtomicBool::new(false),quiescent:AtomicBool::new(false),changed:tokio::sync::Notify::new(),
+            rejected_invite: Mutex::new(None),
             calls:Mutex::new(BTreeMap::new()),tasks:AsyncMutex::new(Vec::new()),commands:AsyncMutex::new(None),operator,trunk,notice_planner:None,invites:Mutex::new(invites::InviteQueue::default())})
     }
     pub(super) fn with_notifications(mut self:Arc<Self>,planner:Option<Arc<dyn super::account_notifications::NoticePlanner>>)->Arc<Self>{
@@ -161,6 +172,18 @@ impl CallService {
             }
         }));
     }
+    pub(super) fn rejected_invite(&self) -> Option<RejectedInvite> { *lock(&self.rejected_invite) }
+
+    async fn decline_invite(&self, incoming: &IncomingCallDelivery, reason: InviteRejection) -> Result<(), &'static str> {
+        // This is a local decision on an authenticated invitation. It has no
+        // history row or media worker, and must never carry peer/SDP bytes.
+        *lock(&self.rejected_invite) = Some(RejectedInvite {
+            reason, received_at_unix_seconds: super::account_runtime::unix_now(),
+        });
+        self.backend.complete_call(incoming.owner(), &incoming.connection_scope(), incoming.ticket(), false, &[])
+            .await.map_err(|_| SCOPE)?;
+        Ok(())
+    }
     pub(super) async fn delivery(self:&Arc<Self>,incoming:&IncomingCallDelivery)->Result<(),&'static str>{
         let owner=incoming.owner();let scope=incoming.connection_scope();
         if !self.matches(owner,&scope){return Err(SCOPE);}
@@ -174,22 +197,35 @@ impl CallService {
             }
             CallNoticeKind::Accepted=>{self.backend.complete_call(owner,&scope,incoming.ticket(),true,&[]).await.map_err(|_|SCOPE)?;Ok(())}
             CallNoticeKind::Invited=>{
-                if !self.ready(){self.backend.complete_call(owner,&scope,incoming.ticket(),false,&[]).await.map_err(|_|SCOPE)?;return Ok(());}
+                if !self.ready(){return self.decline_invite(incoming, InviteRejection::NotReady).await;}
                 let Some(ticket)=incoming.control_ticket()else{
                     self.backend.complete_call(owner,&scope,incoming.ticket(),true,&[]).await.map_err(|_|SCOPE)?;return Ok(());
                 };
                 if ticket.answered_elsewhere() || ticket.remote_released() {
                     self.backend.complete_call(owner,&scope,incoming.ticket(),true,&[]).await.map_err(|_|SCOPE)?;return Ok(());
                 }
-                let allow=self.settings.trunk.as_ref().map(|profile|profile.codec_allow.as_slice()).unwrap_or(&[]);
-                let offer=match PlainAudioOffer::native(incoming.notice(),ticket,true).and_then(|offer|offer.restrict(allow)){Ok(offer)=>offer,Err(_)=>{
-                    self.backend.complete_call(owner,&scope,incoming.ticket(),false,&[]).await.map_err(|_|SCOPE)?;return Ok(());}};
+                let allow = self.settings.trunk.as_ref().map(|p| p.codec_allow.as_slice()).unwrap_or(&[]);
+                let offer = match PlainAudioOffer::native(incoming.notice(), ticket, true) {
+                    Ok(offer) => offer,
+                    Err(error) => {
+                        let reason = match error {
+                            MediaError::MissingProperty => InviteRejection::MissingOffer,
+                            MediaError::Configuration => InviteRejection::UnsupportedAudio,
+                            MediaError::Scope => InviteRejection::NotReady,
+                            _ => InviteRejection::InvalidOffer,
+                        };
+                        return self.decline_invite(incoming, reason).await;
+                    }
+                };
+                let Ok(offer) = offer.restrict(allow) else {
+                    return self.decline_invite(incoming, InviteRejection::CodecMismatch).await;
+                };
                 let data=incoming.notice().data_for(owner,&scope).ok_or(SCOPE)?;
                 let caller = data.peer.and_then(super::rpc_calls::invitation_peer).unwrap_or_default().to_owned();
                 let id=super::account_runtime::local_nonce()?;
                 let active=self.active_count();
                 if active>=MAX_ACTIVE{
-                    self.backend.complete_call(owner,&scope,incoming.ticket(),false,&[]).await.map_err(|_|SCOPE)?;return Ok(());
+                    return self.decline_invite(incoming, InviteRejection::Capacity).await;
                 }
                 let evict={let calls=lock(&self.calls);if calls.len()>=MAX_CALLS{
                     calls.values().find(|call|lock(&call.state).phase==Phase::Ended).cloned()
@@ -199,7 +235,7 @@ impl CallService {
                     lock(&self.calls).remove(&old.id);
                 }
                 if lock(&self.calls).len()>=MAX_CALLS{
-                    self.backend.complete_call(owner,&scope,incoming.ticket(),false,&[]).await.map_err(|_|SCOPE)?;return Ok(());
+                    return self.decline_invite(incoming, InviteRejection::Capacity).await;
                 }
                 let notice_snapshot=if self.settings.call_notifications{
                     self.notice_planner.as_ref().ok_or("app_account_call_notification_unavailable").and_then(|planner|planner.capture_calls())
@@ -210,6 +246,9 @@ impl CallService {
                     operation:AsyncMutex::new(()),state:Mutex::new(State{phase:Phase::Checking,error:None,socket:None,local:None,media:None,connected:None,release_attempted:false,accept_queued:false,end_queued:false}),watch:AsyncMutex::new(None),
                     native_timing:Mutex::new(native_timing),keepalive:AsyncMutex::new(None),notice_snapshot:Mutex::new(Some(notice_snapshot)),notice_task:AsyncMutex::new(None),notice_error:Mutex::new(None),invite_consumed:AtomicBool::new(false)});
                 self.watch_original(&call);
+                // Clear in delivery order. A delayed Inform from an older call
+                // must not clear a more recent decline on this line.
+                *lock(&self.rejected_invite) = None;
                 lock(&self.calls).insert(id,call.clone()); lock(&self.invites).wake();
                 if self.backend.complete_call(owner,&scope,incoming.ticket(),true,&[]).await.is_err(){call.retire();return Err(SCOPE);}
                 let weak=Arc::downgrade(self);let admitted=self.spawn_task(async move{if let Some(service)=weak.upgrade(){
