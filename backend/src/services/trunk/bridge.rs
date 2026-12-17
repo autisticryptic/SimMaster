@@ -245,6 +245,9 @@ impl std::error::Error for BridgeError {}
 
 #[derive(Debug, Clone)]
 struct BridgedCall {
+    // The driver owns the only sender. CANCEL, BYE and driver teardown all
+    // invalidate the same pending approval, even before command dispatch.
+    hosted_dialog: Option<tokio::sync::watch::Sender<()>>,
     dialog: SipDialog,
     operator_call_id: String,
     invite_digest_rounds: u32,
@@ -273,6 +276,7 @@ struct CachedFinalInviteResponse {
 
 #[derive(Debug, Clone)]
 pub struct TrunkBridge {
+    hosted_invites: bool,
     local_addr: SocketAddr,
     local_aor: String,
     asterisk_target: Option<String>,
@@ -287,6 +291,7 @@ pub struct TrunkBridge {
 impl TrunkBridge {
     pub fn new(local_addr: SocketAddr, local_aor: impl Into<String>) -> Self {
         Self {
+            hosted_invites: false,
             local_addr,
             local_aor: local_aor.into(),
             asterisk_target: None,
@@ -306,6 +311,12 @@ impl TrunkBridge {
 
     pub fn set_operator(&mut self, operator: OperatorAvailability) {
         self.operator = operator;
+    }
+
+    pub(super) fn enable_hosted_invites(&mut self) { self.hosted_invites = true; }
+    pub(super) fn hosted_dialog(&self, operator_id: &str) -> Option<tokio::sync::watch::Receiver<()>> {
+        let call = self.calls.values().find(|call| call.operator_call_id == operator_id)?;
+        Some(call.hosted_dialog.as_ref()?.subscribe())
     }
 
     pub fn with_asterisk_target(mut self, target: impl Into<String>) -> Self {
@@ -384,6 +395,7 @@ impl TrunkBridge {
         self.calls.insert(
             call_id,
             BridgedCall {
+                hosted_dialog: None,
                 dialog,
                 operator_call_id,
                 invite_digest_rounds: 0,
@@ -955,6 +967,18 @@ impl TrunkBridge {
             });
         }
         if let Some(call) = self.calls.get_mut(&call_id) {
+            if call.hosted_dialog.is_some() {
+                // An INVITE retransmission while the user reviews the charge
+                // must never produce a second approval or a new native call.
+                if call.dialog.state == InviteTransactionState::Proceeding && frame == call.dialog.initial_invite.as_slice() {
+                    return Ok(BridgeOutput {
+                        asterisk_frames: vec![sip::build_response_with_body(frame, 100, "Trying", Some(&call.dialog.local_tag), &[], &[])
+                            .map_err(BridgeError::MalformedRequest)?],
+                        ..BridgeOutput::default()
+                    });
+                }
+                return Err(BridgeError::UnsupportedMedia("hosted_reinvite_unsupported".into()));
+            }
             if call.dialog.state != InviteTransactionState::Confirmed {
                 return Err(BridgeError::InvalidState(
                     "trunk_reinvite_before_confirmed".into(),
@@ -995,7 +1019,11 @@ impl TrunkBridge {
             });
         }
 
-        let offer = parse_offer(frame)?;
+        let offer = if self.hosted_invites {
+            let body = sip_frame::body(frame);
+            let audio = parse_relay_audio_sdp(body).map_err(|e| BridgeError::UnsupportedMedia(e.to_string()))?;
+            media_offer_with_audio(body, audio)?
+        } else { parse_offer(frame)? };
         let dialog =
             SipDialog::from_asterisk_invite(frame).map_err(BridgeError::MalformedRequest)?;
         let caller = sip_frame::header_uri(frame, "From").unwrap_or_else(|| "sip:unknown".into());
@@ -1010,8 +1038,15 @@ impl TrunkBridge {
         let callee = request_uri(frame)
             .or_else(|| sip_frame::header_uri(frame, "To"))
             .unwrap_or_else(|| self.local_aor.clone());
+        let (operator_id, hosted_dialog) = if self.hosted_invites {
+            let id = sip::token(16);
+            if id.len() != 32 || self.calls.values().any(|c| c.operator_call_id == id) {
+                return Err(BridgeError::InvalidState("hosted_call_identity_unavailable".into()));
+            }
+            (id, Some(tokio::sync::watch::channel(()).0))
+        } else { (call_id.clone(), None) };
         let command = OperatorCommand::StartCall {
-            call_id: call_id.clone(),
+            call_id: operator_id.clone(),
             caller,
             callee,
             trunk_local_ip: self.local_addr.ip(),
@@ -1033,8 +1068,9 @@ impl TrunkBridge {
         self.calls.insert(
             call_id.clone(),
             BridgedCall {
+                hosted_dialog,
                 dialog,
-                operator_call_id: call_id.clone(),
+                operator_call_id: operator_id.clone(),
                 invite_digest_rounds: 0,
                 pending_invite: None,
                 operator_reinvite: None,
@@ -1044,7 +1080,7 @@ impl TrunkBridge {
             },
         );
         if self.operator == OperatorAvailability::Unavailable {
-            let unavailable = self.handle_operator_event(OperatorEvent::Unavailable { call_id })?;
+            let unavailable = self.handle_operator_event(OperatorEvent::Unavailable { call_id: operator_id })?;
             output.asterisk_frames.extend(unavailable.asterisk_frames);
         }
         Ok(output)
@@ -1065,6 +1101,9 @@ impl TrunkBridge {
         let mut output = BridgeOutput::default();
         let mut remove = false;
         if let Some(call) = self.calls.get_mut(&call_id) {
+            if call.hosted_dialog.is_some() && !call.dialog.matches_hosted_request(frame, "ACK") {
+                return Ok(BridgeOutput::default());
+            }
             if call.dialog.state == InviteTransactionState::AcceptedAwaitingAck {
                 call.dialog.on_ack().map_err(BridgeError::InvalidState)?;
                 if call.hangup_after_ack {
@@ -1113,6 +1152,9 @@ impl TrunkBridge {
                 ..BridgeOutput::default()
             });
         };
+        if call.hosted_dialog.is_some() && !call.dialog.matches_hosted_request(frame, "CANCEL") {
+            return Err(BridgeError::InvalidState("hosted_cancel_mismatch".into()));
+        }
         call.dialog.on_cancel().map_err(BridgeError::InvalidState)?;
         let response =
             sip::build_response(frame, 200, "OK").map_err(BridgeError::MalformedRequest)?;
@@ -1132,10 +1174,11 @@ impl TrunkBridge {
                 expires_at: Instant::now() + FINAL_INVITE_RESPONSE_TTL,
             },
         );
+        let operator_id = call.operator_call_id.clone();
         self.calls.remove(&call_id);
         Ok(BridgeOutput {
             asterisk_frames: vec![response, final_response],
-            operator_commands: vec![OperatorCommand::CancelCall { call_id }],
+            operator_commands: vec![OperatorCommand::CancelCall { call_id: operator_id }],
         })
     }
 
@@ -1153,6 +1196,9 @@ impl TrunkBridge {
                 ..BridgeOutput::default()
             });
         };
+        if call.hosted_dialog.is_some() && !call.dialog.matches_hosted_request(frame, "BYE") {
+            return Err(BridgeError::InvalidState("hosted_bye_mismatch".into()));
+        }
         call.dialog.on_bye().map_err(BridgeError::InvalidState)?;
         let operator_call_id = call.operator_call_id.clone();
         self.calls.remove(&call_id);

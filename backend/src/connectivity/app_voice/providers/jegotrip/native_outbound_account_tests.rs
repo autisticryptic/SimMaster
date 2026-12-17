@@ -1,6 +1,8 @@
 //! Full synthetic hosted line, loopback Router, Endpoint and RTP peer only.
 use super::*;
 use n::credentials::Secret;
+#[path="native_trunk_outbound_tests.rs"]
+mod trunk;
 const TARGET: &str = "+12025550101";
 
 fn enabled(root: &str, port: u16, media: &str) -> AccountConfig {
@@ -80,15 +82,18 @@ async fn expect_control(peer: &mut CommonPeer, op: CallOperation) {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Mode { Accept, Cancel, Reject }
+enum Mode { Accept, Cancel, Reject, Trunk }
 async fn round_trip(mode: Mode) {
+    let connect = matches!(mode, Mode::Accept | Mode::Trunk);
     let sdk = Certificates::generate("IP:127.0.0.1"); let media = Certificates::generate("IP:127.0.0.1");
     let router = TcpListener::bind("127.0.0.1:0").await.unwrap(); let port = router.local_addr().unwrap().port();
     let media_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("#fixture-endpoint:tcp -h 127.0.0.1 -p {};", media_listener.local_addr().unwrap().port());
     let operator = UdpSocket::bind("127.0.0.1:0").await.unwrap(); let peer_addr = operator.local_addr().unwrap();
     let temp = TempDatabase::new(); let manager = AccountManager::new(temp.database.clone());
-    let account = manager.create(enabled(&sdk.root, port, &media.root), 100).await.unwrap().account;
+    let mut config = enabled(&sdk.root, port, &media.root);
+    let pbx = if mode == Mode::Trunk { Some(trunk::Pbx::install(&mut config).await) } else { None };
+    let account = manager.create(config, 100).await.unwrap().account;
     let line = account.line_id; let rev = account.revision;
     let server = sdk.server_config(&TLS13);
     let (bound, local) = tokio::sync::oneshot::channel(); let (proceed, wait) = tokio::sync::oneshot::channel();
@@ -100,7 +105,7 @@ async fn round_trip(mode: Mode) {
         assert_eq!(hosting_call(&mut peer).await.1, b"4");
         let address = create_result(&mut peer, mode != Mode::Reject).await;
         bound.send(address).unwrap();
-        if mode == Mode::Accept {
+        if connect {
             wait.await.unwrap();
             let mut w = Writer::versioned().unwrap(); w.u64(NATIVE_ID).unwrap();
             let remote = pcma_sdp("192.0.2.10:4998".parse().unwrap());
@@ -116,7 +121,7 @@ async fn round_trip(mode: Mode) {
     let media_server = media.server(&TLS13);
     let (observed, sent) = tokio::sync::oneshot::channel();
     let media_task = tokio::spawn(async move { bounded(async move {
-        if mode != Mode::Accept { return; }
+        if !connect { return; }
         let mut peer = MediaPeer::accept(media_listener, media_server).await;
         let req = peer.next_rpc().await.unwrap().unwrap(); n::account_call_test_support::assert_mpath_request(req.payload.expose_to_transport());
         peer.reply(true).await;
@@ -128,15 +133,31 @@ async fn round_trip(mode: Mode) {
         assert_eq!(payload.expose_to_transport(), audio(18)); observed.send(()).unwrap(); peer.eof().await;
     }).await });
     manager.start(&line, rev, 100).await.unwrap();
-    bounded(async { loop { if manager.get(&line, 100).await.unwrap().manual_outbound_enabled == Some(true) { break; } tokio::task::yield_now().await; } }).await;
+    bounded(async { loop {
+        let view = manager.get(&line, 100).await.unwrap();
+        if view.incoming_call_ready {
+            assert_eq!(view.manual_outbound_enabled.is_some(), pbx.is_none());
+            assert_eq!(view.trunk_outbound_enabled.is_some(), pbx.is_some());
+            assert!(!view.outbound_authorized); break;
+        }
+        tokio::task::yield_now().await;
+    } }).await;
     let offer = pcma_sdp(peer_addr);
-    let old = manager.prepare_outbound_call(&line, rev, TARGET, &offer, 100).await.unwrap();
-    let nonce = manager.prepare_outbound_call(&line, rev, TARGET, &offer, 100).await.unwrap();
-    assert!(manager.start_outbound_call(&line, rev, TARGET, &old, true, 100).await.is_err());
-    assert!(manager.start_outbound_call(&line, rev, TARGET, &nonce, false, 100).await.is_err());
-    assert!(manager.start_outbound_call(&line, rev, "+12025550102", &nonce, true, 100).await.is_err());
-    assert!(manager.start_outbound_call(&line, rev + 1, TARGET, &nonce, true, 100).await.is_err());
-    let result = bounded(manager.start_outbound_call(&line, rev, TARGET, &nonce, true, 100)).await;
+    let (nonce, result) = if let Some(pbx) = &pbx {
+        let nonce = pbx.review(&manager, &line, rev, &offer).await;
+        let result = bounded(manager.decide_trunk_call(&line, rev, TARGET, &nonce, true, 100)).await.map(Option::unwrap);
+        (nonce, result)
+    } else {
+        let old = manager.prepare_outbound_call(&line, rev, TARGET, &offer, 100).await.unwrap();
+        let nonce = manager.prepare_outbound_call(&line, rev, TARGET, &offer, 100).await.unwrap();
+        assert!(manager.start_outbound_call(&line, rev, TARGET, &old, true, 100).await.is_err());
+        assert!(manager.start_outbound_call(&line, rev, TARGET, &nonce, false, 100).await.is_err());
+        assert!(manager.start_outbound_call(&line, rev, "+12025550102", &nonce, true, 100).await.is_err());
+        assert!(manager.start_outbound_call(&line, rev + 1, TARGET, &nonce, true, 100).await.is_err());
+        assert!(manager.decide_trunk_call(&line, rev, TARGET, &nonce, true, 100).await.is_err());
+        let result = bounded(manager.start_outbound_call(&line, rev, TARGET, &nonce, true, 100)).await;
+        (nonce, result)
+    };
     let local = bounded(local).await.unwrap(); assert_ne!(local, peer_addr);
     if mode == Mode::Reject {
         assert_eq!(result.err(), Some("app_account_call_rejected"));
@@ -145,19 +166,26 @@ async fn round_trip(mode: Mode) {
         let call = result.unwrap(); assert_eq!(call.phase, "dialing"); assert!(!call.media_active);
         assert_eq!(call.peer_source, "outbound_target");
         assert!(manager.answer_call(&line, rev, &call.id, offer, 100).await.is_err());
-        if mode == Mode::Accept {
+        if connect {
+            if let Some(pbx) = &pbx { pbx.no_answer().await; }
             proceed.send(()).unwrap(); bounded(heartbeat).await.unwrap();
             call_phase(&manager, &line, &call.id, "connected").await;
+            if let Some(pbx) = &pbx { pbx.ack(local).await; }
             let mut bytes = [0; 1024]; let (len, from) = bounded(operator.recv_from(&mut bytes)).await.unwrap();
             assert_eq!(from, local); assert_eq!(&bytes[..len], audio(17));
             operator.send_to(&audio(18), local).await.unwrap(); bounded(sent).await.unwrap();
         }
-        let ended = bounded(manager.hangup_call(&line, rev, &call.id, 100)).await.unwrap();
+        let ended = if let Some(pbx) = &pbx {
+            pbx.bye().await;
+            call_phase(&manager, &line, &call.id, "ended").await;
+            manager.call(&line, &call.id).await.unwrap()
+        } else { bounded(manager.hangup_call(&line, rev, &call.id, 100)).await.unwrap() };
         assert_eq!(ended.phase, "ended");
         let record = temp.database.get_call_by_id(call.history_id).unwrap().unwrap();
-        assert_eq!(record.direction, "outgoing"); assert_eq!(record.answered, mode == Mode::Accept); assert!(record.end_time.is_some());
+        assert_eq!(record.direction, "outgoing"); assert_eq!(record.answered, connect); assert!(record.end_time.is_some());
     }
     assert!(manager.start_outbound_call(&line, rev, TARGET, &nonce, true, 100).await.is_err());
+    assert!(manager.decide_trunk_call(&line, rev, TARGET, &nonce, true, 100).await.is_err());
     assert!(manager.get(&line, 100).await.unwrap().incoming_message_ready);
     bounded(media_task).await.unwrap(); let _rebound = UdpSocket::bind(local).await.unwrap();
     done.send(()).unwrap(); bounded(manager.stop(&line, rev, 100)).await.unwrap(); bounded(serving).await.unwrap();
@@ -168,3 +196,5 @@ async fn hosted_outbound_duplex_pcma_heartbeat_and_release() { Box::pin(round_tr
 async fn hosted_outbound_cancel_before_answer_releases_socket_and_history() { Box::pin(round_trip(Mode::Cancel)).await; }
 #[tokio::test]
 async fn hosted_outbound_rejection_keeps_inbox_and_never_redials() { Box::pin(round_trip(Mode::Reject)).await; }
+#[tokio::test]
+async fn hosted_trunk_approval_cancel_reuse_duplex_pcma_and_bye() { Box::pin(round_trip(Mode::Trunk)).await; }

@@ -34,6 +34,9 @@ pub struct AnswerCallRequest { expected_revision: u64, sdp: String }
 pub struct PrepareOutboundCallRequest { expected_revision: u64, target: String, sdp: String }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct TrunkCallDecision { expected_revision: u64, target: String, confirmation: String, confirm_charges: bool }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OutboundCallRequest {
     expected_revision: u64, target: String, confirmation: Option<String>, #[serde(default)] confirm_charges: bool,
 }
@@ -123,6 +126,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/non-3gpp/accounts/{line_id}/trunk", get(get_call_trunk_status))
         .route("/api/non-3gpp/accounts/{line_id}/outbound/calls/prepare", post(prepare_outbound_call))
         .route("/api/non-3gpp/accounts/{line_id}/outbound/calls", post(start_outbound_call))
+        .route("/api/non-3gpp/accounts/{line_id}/outbound/trunk", get(get_trunk_review).post(decide_trunk_call))
         .route("/api/non-3gpp/accounts/{line_id}/outbound/messages", post(reserved_outbound_message))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
 }
@@ -451,6 +455,19 @@ pub async fn start_outbound_call(State(manager): State<Arc<AccountManager>>, Pat
     if !request.confirm_charges || !call_id_valid(&confirmation) { return failure("app_account_outbound_confirmation_required"); }
     success(StatusCode::ACCEPTED, manager.start_outbound_call(&line_id, request.expected_revision, &request.target,
         &confirmation, request.confirm_charges, now()).await)
+}
+pub async fn get_trunk_review(State(manager): State<Arc<AccountManager>>, Path(line_id): Path<String>,
+    request: Result<Query<RevisionRequest>, QueryRejection>) -> Response {
+    let Ok(Query(request)) = request else { return failure("app_account_request_invalid"); };
+    success(StatusCode::OK, manager.trunk_review(&line_id, request.expected_revision, now()).await)
+}
+pub async fn decide_trunk_call(State(manager): State<Arc<AccountManager>>, Path(line_id): Path<String>,
+    request: Result<Json<TrunkCallDecision>, JsonRejection>) -> Response {
+    let Ok(Json(request)) = request else { return failure("app_account_request_invalid"); };
+    if !call_id_valid(&request.confirmation) || request.target.len() > 16 { return failure("app_account_request_invalid"); }
+    let status = if request.confirm_charges { StatusCode::ACCEPTED } else { StatusCode::OK };
+    success(status, manager.decide_trunk_call(&line_id, request.expected_revision, &request.target,
+        &request.confirmation, request.confirm_charges, now()).await)
 }
 pub async fn reserved_outbound_message(State(manager): State<Arc<AccountManager>>, Path(line_id): Path<String>,
     request: Result<Json<OutboundMessageRequest>, JsonRejection>) -> Response {

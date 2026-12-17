@@ -161,6 +161,21 @@ impl SipDialog {
             self.remote_target = target;
         }
     }
+
+    pub(super) fn matches_hosted_request(&self, frame: &[u8], method: &str) -> bool {
+        let Ok(seq) = cseq_number(frame, method) else { return false; };
+        let tag = |header| sip_frame::header_value(frame, header).as_deref().and_then(header_tag);
+        if tag("From") != self.remote_tag { return false; }
+        match method {
+            "CANCEL" => seq == self.invite_cseq
+                && request_uri(frame) == request_uri(&self.initial_invite)
+                && sip_frame::header_value(frame, "Via").is_some_and(|via|
+                    Some(via) == sip_frame::header_value(&self.initial_invite, "Via")),
+            "ACK" => seq == self.invite_cseq && tag("To").as_ref() == Some(&self.local_tag),
+            "BYE" => seq > self.invite_cseq && tag("To").as_ref() == Some(&self.local_tag),
+            _ => false,
+        }
+    }
 }
 
 pub fn call_id(frame: &[u8]) -> Option<String> {

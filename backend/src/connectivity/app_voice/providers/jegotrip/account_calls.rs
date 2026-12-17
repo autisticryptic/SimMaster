@@ -43,6 +43,7 @@ impl State {
     }
 }
 struct Call { id: String, ticket: CallControlTicket, offer: PlainAudioOffer, caller: String, history: HistoryTicket,
+    trunk_dialog: Option<tokio::sync::watch::Receiver<()>>,
     received: u64, cancelled: AtomicBool, changed: tokio::sync::Notify, operation: AsyncMutex<()>, state: Mutex<State>, watch: AsyncMutex<Option<JoinHandle<()>>>,
     native_timing:Mutex<Option<super::native_call_lifecycle::NativeCallTiming>>,keepalive:AsyncMutex<Option<JoinHandle<()>>>,
     notice_snapshot:Mutex<Option<Result<Option<Box<dyn super::account_call_notifications::CallNoticeSnapshot>>,&'static str>>>,
@@ -134,14 +135,17 @@ impl CallService {
             if original.owner==*owner&&original.scope.matches(scope){return Ok(());}return Err(SCOPE);
         }*bound=Some(Binding{owner:owner.clone(),scope:scope.clone()});}
         self.accepting.store(true,Ordering::SeqCst);
+        let hosted = if self.settings.trunk_outbound {
+            Some(self.operator.subscribe_hosted_invites().ok_or(UNAVAILABLE)?)
+        } else { None };
         let receiver=self.operator.subscribe_commands();let weak=Arc::downgrade(self);let mut command=self.commands.lock().await;
-        *command=Some(tokio::spawn(command_loop(weak,receiver)));drop(command);
+        *command=Some(tokio::spawn(command_loop(weak,receiver,hosted)));drop(command);
         if let Some(profile)=&self.settings.trunk{self.trunk.activate_profile(profile).await;}
         if !self.matches(owner,scope){self.retire();return Err(SCOPE);}
         self.accepting.store(true,Ordering::SeqCst);self.operator.set_ready(true);Ok(())
     }
     pub(super) fn retire(&self) { self.accepting.store(false,Ordering::SeqCst);self.changed.notify_waiters();self.operator.set_ready(false);
-        lock(&self.outbound).clear();
+        self.clear_outbound();
         lock(&self.invites).retire();
         for call in lock(&self.calls).values(){call.retire();} }
     async fn stopped(&self){loop{let wake=self.changed.notified();tokio::pin!(wake);wake.as_mut().enable();if !self.accepting.load(Ordering::SeqCst){return;}wake.await;}}
@@ -150,7 +154,8 @@ impl CallService {
         lock(&self.calls).values().filter(|call| !matches!(lock(&call.state).phase, Phase::Ended | Phase::Failed)).count()
     }
     fn original(&self,ticket:&CallControlTicket)->bool{self.matches(ticket.owner(),&ticket.connection_scope())}
-    fn active(&self,call:&Call)->bool{self.accepting.load(Ordering::SeqCst)&&self.operator.incoming_call_allowed()&&self.original(&call.ticket)&&call.ticket.is_live()&&!call.cancelled.load(Ordering::SeqCst)}
+    fn active(&self,call:&Call)->bool{self.accepting.load(Ordering::SeqCst)&&self.operator.incoming_call_allowed()&&self.original(&call.ticket)&&call.ticket.is_live()&&!call.cancelled.load(Ordering::SeqCst)
+        && call.trunk_dialog.as_ref().is_none_or(|dialog| dialog.has_changed().is_ok())}
     pub(super) fn list(&self)->Result<Vec<CallView>,&'static str>{if !self.configuration_current(){return Err(SCOPE);}Ok(lock(&self.calls).values().map(|call|call.view()).collect())}
     pub(super) fn get(&self,id:&str)->Result<CallView,&'static str>{if !self.configuration_current(){return Err(SCOPE);}Ok(self.find(id)?.view())}
     pub(super) fn operator(&self)->OperatorLink{self.operator.clone()}
@@ -181,6 +186,7 @@ impl CallService {
         let mut watch = call.watch.try_lock().expect("unpublished original call watcher");
         debug_assert!(watch.is_none());
         *watch = Some(tokio::spawn(async move {
+            let mut dialog = original.trunk_dialog.clone();
             loop {
                 let changed = original.changed.notified(); tokio::pin!(changed); changed.as_mut().enable();
                 let (media, deadline) = {
@@ -189,6 +195,9 @@ impl CallService {
                 };
                 tokio::select! { biased;
                     _ = original.ticket.revoked() => break,
+                    _ = async { if let Some(dialog) = &mut dialog { let _ = dialog.changed().await; } else { std::future::pending::<()>().await; } } => {
+                        original.retire(); break;
+                    }
                     _ = async { if let Some(scope) = media { scope.closed().await; } else { std::future::pending::<()>().await; } } => break,
                     _ = async { if let Some(at) = deadline { tokio::time::sleep_until(at.into()).await; } else { std::future::pending::<()>().await; } } => {
                         if original.expire_unanswered(Instant::now()) {
@@ -279,7 +288,7 @@ impl CallService {
                 }else{Ok(None)};
                 let history=history::insert(&self.database,&self.run,&id,&caller)?;
                 let native_timing=self.settings.native_lifecycle.map(|policy|policy.bind(ticket));
-                let call=Arc::new(Call{id:id.clone(),ticket:ticket.captured_copy(),offer,caller,history,received:super::account_runtime::unix_now(),cancelled:AtomicBool::new(false),changed:tokio::sync::Notify::new(),
+                let call=Arc::new(Call{id:id.clone(),trunk_dialog:None,ticket:ticket.captured_copy(),offer,caller,history,received:super::account_runtime::unix_now(),cancelled:AtomicBool::new(false),changed:tokio::sync::Notify::new(),
                     operation:AsyncMutex::new(()),state:Mutex::new(State{phase:Phase::Checking,error:None,socket:None,local:None,media:None,connected:None,release_attempted:false,accept_queued:false,end_queued:false,ring_deadline:None}),watch:AsyncMutex::new(None),
                     native_timing:Mutex::new(native_timing),keepalive:AsyncMutex::new(None),notice_snapshot:Mutex::new(Some(notice_snapshot)),notice_task:AsyncMutex::new(None),notice_error:Mutex::new(None),invite_consumed:AtomicBool::new(false)});
                 self.watch_original(&call);
@@ -424,9 +433,9 @@ impl CallService {
             let plan=MediaEndpointPlan::prepare_mpath(&result,&call.ticket,self.settings.profile.clone()).map_err(|error|error.code())?;
             audio::spawn(plan,self.settings.connector.clone(),relay)
         }.map_err(|error|error.code())?;
-        self.connect_audio(call, handle, ready).await
+        self.connect_audio(call, handle, ready, None).await
     }
-    async fn connect_audio(&self, call: &Arc<Call>, handle: AudioHandle, ready: audio::AudioWaiter) -> Result<(), &'static str> {
+    async fn connect_audio(&self, call: &Arc<Call>, handle: AudioHandle, ready: audio::AudioWaiter, trunk_answer: Option<Vec<u8>>) -> Result<(), &'static str> {
         let handle=Arc::new(handle);
         lock(&call.state).media=Some(handle.clone());
         call.changed.notify_waiters();
@@ -434,7 +443,14 @@ impl CallService {
         if !self.active(call)||!ready.original(&call.ticket,&handle.scope()){return Err(SCOPE);}
         self.publish_state(call,|state|{state.phase=Phase::Connected;state.connected=Some(Instant::now());}).await?;
         history::connected(&self.database,&call.history)?;
-        call.ticket.with_media_gate(||self.operator.send_event(OperatorEvent::Connected{call_id:call.id.clone()})).ok_or(SCOPE)?;
+        call.ticket.with_media_gate(|| {
+            if let Some(body) = trunk_answer {
+                if !call.trunk_dialog.as_ref().is_some_and(|dialog| dialog.has_changed().is_ok()) { return Err(SCOPE); }
+                self.operator.send_event(OperatorEvent::Answered { call_id: call.id.clone(), body });
+            }
+            self.operator.send_event(OperatorEvent::Connected{call_id:call.id.clone()});
+            Ok(())
+        }).ok_or(SCOPE)??;
         self.native_media_connected(call)?;
         Ok(())
     }
@@ -558,9 +574,15 @@ impl Future for OperationWaiter {
     }
 }
 impl Drop for OperationWaiter{fn drop(&mut self){if !self.delivered{self.call.retire();}}}
-async fn command_loop(service:Weak<CallService>,mut commands:broadcast::Receiver<OperatorCommand>){loop{
+async fn command_loop(service:Weak<CallService>,mut commands:broadcast::Receiver<OperatorCommand>,
+    mut hosted: Option<tokio::sync::mpsc::Receiver<crate::services::trunk::operator::HostedInvite>>) {loop{
     let Some(current)=service.upgrade()else{return;};
-    let command=tokio::select!{biased;_=current.stopped()=>return,value=commands.recv()=>value};
+    let command=tokio::select!{biased;_=current.stopped()=>return,value=commands.recv()=>value,
+        invite = async { match &mut hosted { Some(rx) => rx.recv().await, None => std::future::pending().await } } => {
+            if let Some(invite) = invite { current.review_trunk(invite).await; } else { hosted = None; }
+            continue;
+        }
+    };
     let command=match command{Ok(command)=>command,Err(broadcast::error::RecvError::Closed|broadcast::error::RecvError::Lagged(_))=>{current.retire();return;}};
     match command{
         OperatorCommand::AcceptCall{call_id,body}=>match current.accept(&call_id,body).await {
