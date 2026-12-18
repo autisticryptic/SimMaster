@@ -18,11 +18,12 @@ test('Jegotrip occupies the selected line only and shows actual receiver progres
     if (url.hostname !== '127.0.0.1') return route.abort()
     if (!url.pathname.startsWith('/api/')) return route.continue()
     if (request.method() !== 'GET') { mutations.push(url.pathname); return route.abort() }
-    if (url.pathname === `/api/non-3gpp/accounts/${receiver.line_id}/messages`) {
+    if (url.pathname === '/api/sms/list') {
+      expect(url.searchParams.get('channel_id')).toBe(receiver.line_id)
       smsReads++
       const sms = { id: 5, transport: 'app_voice', direction: 'incoming', classification: 'smgw_text', line_id: receiver.line_id,
         content: '本线路短信', timestamp: '2026-12-01T01:02:03Z', timestamp_source: 'received', phone_number: 'fixture sender' }
-      return route.fulfill({ json: { status: 'ok', data: [sms, { ...sms, id: 6, line_id: 'other', content: '其他线路短信' }] } })
+      return route.fulfill({ json: { status: 'ok', data: { messages: [sms, { ...sms, id: 6, line_id: 'other', content: '其他线路短信' }] } } })
     }
     const data = url.pathname === '/api/cellular-ims/lines' ? [hardware]
       : url.pathname === '/api/jegotrip/accounts' ? [summary, { ...summary, account_id: 'fixture-B', masked_number: '***4321', voice_line_id: null }]
@@ -39,10 +40,10 @@ test('Jegotrip occupies the selected line only and shows actual receiver progres
   await expect(panel.getByText('无忧行 · ***1234')).toBeVisible()
   await expect(panel.getByRole('status', { name: '无忧行连接进度' })).toBeVisible()
   await expect(page.getByTestId('original-basic-info')).toHaveCount(0)
-  await panel.getByRole('button', { name: '安装配置' }).click()
-  await expect(panel.getByRole('region', { name: '无忧行线路配置' })).toBeVisible()
+  await expect(panel.getByRole('button', { name: /安装配置|账号登录/ })).toHaveCount(0)
+  await expect(panel.getByRole('tab')).toHaveText(['概览', 'IMS 与 Trunk', '短信', '自动化', '通知'])
+  await expect(panel.getByText('短信收件箱')).toHaveCount(0)
   await expect(page.getByRole('dialog')).toHaveCount(0)
-  await panel.getByRole('button', { name: '关闭', exact: true }).click()
   await expect(panel.getByText('短信就绪')).toBeVisible()
   await expect(panel.getByText('离线短信已同步 · 本次连接补收 2 条')).toBeVisible()
   await expect(panel.getByText(/private-position/)).toHaveCount(0)
@@ -51,16 +52,17 @@ test('Jegotrip occupies the selected line only and shows actual receiver progres
   await expect(panel.getByText(/来电未响铃.*当时来电接收器未就绪/)).toBeVisible()
   await expect(panel.getByText(/private-caller/)).toHaveCount(0)
   expect(smsReads).toBe(0)
-  await panel.getByRole('button', { name: '查看短信' }).click()
+  await panel.getByRole('tab', { name: '短信' }).click()
+  await expect(panel.getByRole('button', { name: '新建对话' })).toHaveCount(0)
+  await expect(panel.getByRole('button', { name: '短信路径策略' })).toHaveCount(0)
   await expect(panel.getByText('本线路短信')).toBeVisible()
   await expect(panel.getByText('其他线路短信')).toHaveCount(0)
   expect(smsReads).toBe(1)
-  await panel.getByRole('button', { name: '隐藏短信' }).click()
+  await panel.getByRole('tab', { name: '概览' }).click()
   await expect(panel.getByText('本线路短信')).toHaveCount(0)
-  await panel.getByRole('button', { name: '查看短信' }).click()
+  await panel.getByRole('tab', { name: '短信' }).click()
   await expect(panel.getByText('本线路短信')).toBeVisible()
-  await expect(page.getByRole('tab', { name: 'IMS 与 Trunk' })).toHaveCount(0)
-  await panel.getByRole('button', { name: '安装配置' }).click()
+  await expect(page.getByRole('tab', { name: 'IMS 与 Trunk' })).toHaveCount(1)
   await page.getByRole('button', { name: /无忧行.*4321/ }).click()
   await expect(page.getByRole('region', { name: '无忧行线路配置' })).toHaveCount(0)
   await expect(panel.getByText(/尚未关联接收器/)).toBeVisible()
@@ -88,13 +90,13 @@ test('SMS follows new arrivals only while open and visible and rejects late resu
     const request = route.request(), url = new URL(request.url())
     if (url.hostname !== '127.0.0.1' || request.method() !== 'GET') return route.abort()
     if (!url.pathname.startsWith('/api/')) return route.continue()
-    if (url.pathname.endsWith('/messages')) {
+    if (url.pathname === '/api/sms/list') {
       const id = ++reads
-      const line_id = url.pathname.split('/').at(-2)
+      const line_id = url.searchParams.get('channel_id')
       if (id === 4) await delayed
-      return route.fulfill({ json: { status: 'ok', data: [{ id, line_id, classification: 'smgw_text', transport: 'app_voice',
+      return route.fulfill({ json: { status: 'ok', data: { messages: [{ id, line_id, classification: 'smgw_text', transport: 'app_voice',
         direction: 'incoming', content: `短信 ${line_id} ${id}`, phone_number: 'fixture',
-        timestamp: '2026-12-01T01:02:03Z', timestamp_source: 'sender' }] } })
+        timestamp: '2026-12-01T01:02:03Z', timestamp_source: 'sender' }] } } })
     }
     const data = url.pathname === '/api/jegotrip/accounts' ? summaries : url.pathname === '/api/non-3gpp/accounts' ? lines : []
     return route.fulfill({ json: { status: 'ok', data } })
@@ -106,7 +108,7 @@ test('SMS follows new arrivals only while open and visible and rejects late resu
   await page.goto('/e2e/fixtures/lines.html')
   const panel = page.getByTestId('jegotrip-line')
   await page.getByRole('button', { name: /无忧行.*1000/ }).click()
-  await panel.getByRole('button', { name: '查看短信' }).click()
+  await panel.getByRole('tab', { name: '短信' }).click()
   await expect(panel.getByText('短信 first 1')).toBeVisible()
   await page.clock.fastForward(10001)
   await expect(panel.getByText('短信 first 2')).toBeVisible()
@@ -119,13 +121,112 @@ test('SMS follows new arrivals only while open and visible and rejects late resu
   await page.clock.fastForward(10001)
   await expect.poll(() => reads).toBe(4)
   await page.getByRole('button', { name: /无忧行.*1001/ }).click()
-  await panel.getByRole('button', { name: '查看短信' }).click()
+  await panel.getByRole('tab', { name: '短信' }).click()
   await expect(panel.getByText('短信 second 5')).toBeVisible()
   finishLate()
   await expect(panel.getByText(/短信 first/)).toHaveCount(0)
-  await panel.getByRole('button', { name: '隐藏短信' }).click()
+  await panel.getByRole('tab', { name: '概览' }).click()
   await page.clock.fastForward(20000)
   expect(reads).toBe(5)
+})
+
+test('hosted settings bind to the selected line and keep PBX drafts separate from readiness', async ({ page }) => {
+  const id = 'app-account-test'
+  const writes: string[] = []
+  const receiver = { line_id: id, provider_id: 'app_voice', revision: 1, phase: 'stopped', io_cleanup_required: false }
+  const trunk = { enabled: false, registration_mode: 'static_peer', asterisk_host: '', asterisk_port: 5060, local_port: 0,
+    username: '', secret: '', context: '', incoming_mode: 'bound_pending', incoming_binding: '', outgoing_binding: '',
+    ip_connect_mode: 'gsm_answer', codec_allow: [], register_expiry_secs: 600, vowifi_only: false }
+  const settings = { line_id: id, revision: 1, offline_reception: true, reconnect: null, cleanup_on_disconnect: false,
+    media_configured: false, trunk, secret_set: false, call_notifications: false }
+  await page.route('**/*', async route => {
+    const req = route.request(), url = new URL(req.url())
+    if (url.hostname !== '127.0.0.1') return route.abort()
+    if (!url.pathname.startsWith('/api/')) return route.continue()
+    const path = url.pathname
+    if (req.method() !== 'GET') {
+      expect(path).toBe(`/api/non-3gpp/accounts/${id}/settings`)
+      expect(req.method()).toBe('PUT')
+      const { change, expected_revision } = req.postDataJSON()
+      expect(expected_revision).toBe(settings.revision)
+      writes.push(change.kind)
+      if (change.kind === 'trunk') {
+        expect(change.trunk.incoming_binding).toBe('6108')
+        expect(change.trunk.enabled).toBe(false)
+        Object.assign(trunk, change.trunk)
+      } else {
+        expect(change.cleanup_on_disconnect).toBe(true)
+        expect(change.reconnect.max_attempts).toBe(5)
+        Object.assign(settings, change)
+      }
+      receiver.revision = ++settings.revision
+    }
+    if (path === '/api/notifications/logs' || path === '/api/notifications/queue') expect(url.searchParams.get('line_id')).toBe(id)
+    const data = path === '/api/non-3gpp/accounts' ? [receiver]
+      : path.endsWith('/settings') ? settings : path === '/api/notifications/config' ? { channels: [], rules: [] } : []
+    return route.fulfill({ json: { status: 'ok', data } })
+  })
+  await page.goto('/e2e/fixtures/lines.html')
+  const panel = page.getByTestId('jegotrip-line')
+  await panel.getByRole('tab', { name: 'IMS 与 Trunk' }).click()
+  await expect(panel.getByText(/缺少通话媒体/)).toBeVisible()
+  await panel.getByRole('button', { name: '配置 Trunk' }).click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog.getByText(/VoWiFi/)).toHaveCount(0)
+  await dialog.getByLabel('Asterisk 地址', { exact: true }).fill('pbx.invalid')
+  await dialog.getByLabel('呼入绑定', { exact: true }).fill('6108')
+  await dialog.getByRole('button', { name: '保存配置' }).click()
+  await expect(panel.getByText(/分机 6108/)).toBeVisible()
+  await panel.getByRole('tab', { name: '自动化' }).click()
+  await panel.getByLabel('断线后自动重连').check()
+  await panel.getByRole('button', { name: '保存自动化设置' }).click()
+  await expect.poll(() => writes).toEqual(['trunk', 'automation'])
+  await panel.getByRole('tab', { name: '通知', exact: true }).click()
+  await expect(panel.getByRole('tab', { name: '转发规则' })).toBeVisible()
+  await panel.getByRole('tab', { name: '概览' }).click()
+  await expect(panel.getByText('来电未就绪')).toBeVisible()
+})
+
+test('WLAN setup reads only the local phone report and submits one explicit authentication', async ({ page }) => {
+  const requests: string[] = []
+  await page.route('**/*', async route => {
+    const req = route.request(), url = new URL(req.url())
+    if (url.hostname !== '127.0.0.1') return route.abort()
+    if (!url.pathname.startsWith('/api/')) return route.continue()
+    if (req.method() === 'POST') {
+      requests.push(url.pathname)
+      const input = req.postDataJSON()
+      expect(input.intent).toBe('attach_hosting')
+      expect(input.start_receiver).toBe(true)
+      expect(input).not.toHaveProperty('device_id')
+      expect(JSON.stringify(input)).not.toContain('private-marker')
+      return route.fulfill({ json: { status: 'ok', data: { attempt_id: input.attempt_id, completed: true, line_id: 'new-line', phase: 'completed' } } })
+    }
+    const data = url.pathname === '/api/jegotrip/login/setup' ? { accepting: true, native_configured: true } : []
+    return route.fulfill({ json: { status: 'ok', data } })
+  })
+  await page.goto('/e2e/fixtures/lines.html')
+  await page.getByRole('button', { name: '新建 WLAN 线路' }).click()
+  await page.getByRole('combobox', { name: '接入类型' }).click()
+  await page.getByRole('option', { name: '无忧行', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog.getByText(/设备标识|安装配置|托管操作|原始备份/)).toHaveCount(0)
+  const file = dialog.locator('input[type=file]')
+  await file.setInputFiles({ name: 'bad.json', mimeType: 'application/json', buffer: Buffer.from('{}') })
+  await expect(dialog.getByText(/请选择 read_phone/)).toBeVisible()
+  await file.setInputFiles({ name: 'report.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify({
+    package: 'com.cmi.jegotrip', slots: [{ slot: 2, state: 'READY', mcc_mnc: '12345' }], hosting_status: 'not_checked',
+    sdk_settings: { values: { AudioCodec: ['PCMA'] } }, extra: 'private-marker',
+  })) })
+  await expect(dialog.getByText(/卡槽 2 · 已就绪/)).toBeVisible()
+  await expect(dialog.getByText(/音频编码 · PCMA/)).toBeVisible()
+  expect(requests).toEqual([])
+  await dialog.getByLabel('已绑定手机号').fill('123456')
+  await dialog.getByLabel('无忧行密码').fill('fixture-input')
+  await dialog.getByRole('checkbox').check()
+  await dialog.getByRole('button', { name: '认证并接收' }).click()
+  await expect(dialog.getByText(/已关联接收器/)).toBeVisible()
+  expect(requests).toEqual(['/api/jegotrip/login/attempts'])
 })
 
 test('scheduled reconnect can be cancelled after the old receiver has released all IO', async ({ page }) => {

@@ -322,7 +322,7 @@ impl RuntimeTemplate {
                 hosting: HostingCredentials {sip_number:Secret::from_owned(identity.to_owned()),sip_password:material.sip_password,
                     authname_prefix:self.hosting.authname_prefix,channel_id:self.hosting.channel_id,delete_int_code:self.hosting.delete_int_code,
                     enrollment_confirmed:true},
-            }, profile:self.profile,bootstrap:self.bootstrap,call_media:self.call_media,
+            }, profile:self.profile,bootstrap:self.bootstrap,call_media:self.call_media,pending_trunk:None,
             cleanup_on_disconnect:self.cleanup_on_disconnect,reconnect:self.reconnect,
         };
         Ok(config)

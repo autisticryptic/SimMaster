@@ -9,6 +9,8 @@ mod invite_notifications;
 mod im;
 #[path="native_multiline_account_tests.rs"]
 mod multiline;
+#[path="line_settings_tests.rs"]
+mod settings;
 use super::*;
 use n::{account_config::AccountConfig, account_runtime::AccountManager, account_test_support::{config_json, TempDatabase}};
 fn account_config(root: &str, port: u16, offline: bool) -> AccountConfig {

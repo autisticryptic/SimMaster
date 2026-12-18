@@ -33,6 +33,8 @@ mod user_read_recipient;
 mod read_status;
 #[path="account_im_send.rs"]
 mod im_send;
+#[path="line_settings.rs"]
+pub(crate) mod line_settings;
 
 pub trait AccountBackendFactory: Send + Sync {
     /// Construction only. Network work remains inside the original-owned

@@ -24,6 +24,10 @@ pub struct AccountConfig {
     pub profile: ProfileConfig,
     pub bootstrap: Option<BootstrapConfig>,
     pub call_media: Option<CallMediaConfig>,
+    /// A saved PBX destination while the carrier media profile is still missing.
+    /// This draft never participates in calls, registration or socket binding.
+    #[serde(default)]
+    pub pending_trunk: Option<crate::platform::config::TrunkProfileConfig>,
     /// Opt in to bounded cleanup of this manager's already-retired original
     /// run. Never automatic SDK startup/reconnect or unowned process takeover.
     #[serde(default)]
@@ -408,6 +412,9 @@ impl AccountConfig {
 
     /// Pure admission only: no DNS, network, SDK execution or readiness state.
     pub fn validate(&self, now: u64) -> Result<(), &'static str> {
+        if let Some(draft) = &self.pending_trunk {
+            if self.call_media.is_some() || draft.enabled { return Err(INVALID); }
+        }
         self.credentials.validate(now).map_err(|_| INVALID)?;
         let sdk = &self.credentials.sdk;
         let hosting = &self.credentials.hosting;
@@ -504,6 +511,8 @@ struct PrivateEnvelopeRef<'a> { format_version: u32, config: PrivateConfigRef<'a
 #[derive(Serialize)]
 struct PrivateConfigRef<'a> { credentials: PrivateCredentialsRef<'a>, profile: PrivateProfileRef<'a>, bootstrap:Option<PrivateBootstrapRef<'a>>,
     call_media: Option<PrivateCallMediaRef<'a>>, cleanup_on_disconnect: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending_trunk: Option<&'a crate::platform::config::TrunkProfileConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reconnect: Option<ReconnectPolicy> }
 #[derive(Serialize)]
@@ -692,6 +701,7 @@ impl<'a> PrivateConfigRef<'a> {
                 idle_poll_timeout_ms: p.idle_poll_timeout_ms,
             },
             cleanup_on_disconnect: config.cleanup_on_disconnect,
+            pending_trunk: config.pending_trunk.as_ref(),
             reconnect: config.reconnect,
             call_media: config.call_media.as_ref().map(|media| PrivateCallMediaRef { authority: media.authority.expose_to_backend(),
                 outbound_calls: media.outbound_calls,
