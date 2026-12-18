@@ -364,13 +364,23 @@ impl RouterPath {
     fn original(&self,owner:&AttemptOwner,scope:&RpcConnectionScope)->bool {
         &self.owner==owner && self.scope.matches(scope) && self.scope.is_open() && self.io.is_some()
     }
+    // Once TCP has connected, poll_before still uses ConnectError for its
+    // timer. Report the deadline that bounded this poll, even on a late wake.
+    fn io_timeout_at(&self, end: Instant) -> RouterIoError {
+        if self.engine.next_deadline().is_some_and(|tls| tls <= end) {
+            RouterIoError::Tls(TlsError::Timeout)
+        } else {
+            RouterIoError::Timeout
+        }
+    }
     async fn write_wire(&mut self,wire:&[OwnedWireFrames],deadline:Instant)->Result<(),RouterIoError> {
         let now=Instant::now();self.engine.tick(&self.owner,&self.scope,now)?;
         let mut end=deadline.min(now.checked_add(self.io_timeout).ok_or(RouterIoError::Configuration)?);
         for original in self.engine.next_deadline().into_iter().chain(self.tracker.next_deadline()).chain(self.ports.next_deadline()){
             end=end.min(original);
         }
-        if now>=end{return Err(RouterIoError::Timeout);}
+        let timeout = self.io_timeout_at(end);
+        if now>=end{return Err(timeout);}
         let scope=self.scope.clone();let owner=&self.owner;let io=self.io.as_mut().ok_or(RouterIoError::Scope)?;
         let write=async {
             for output in wire {for frame in output.frames_for(owner,&scope).ok_or(RouterIoError::Scope)? {
@@ -381,10 +391,13 @@ impl RouterPath {
                 }
             }}
             poll_before(&scope,io.flush(),end).await?.map_err(|_|RouterIoError::Io)?;
-            if Instant::now()>=end {return Err(RouterIoError::Timeout);}Ok(())
+            if Instant::now()>=end {return Err(timeout);}Ok(())
         };
         tokio::select!{biased;_=scope.closed()=>Err(RouterIoError::Scope),
-            result=tokio::time::timeout_at(end.into(),write)=>result.unwrap_or(Err(RouterIoError::Timeout))}
+            result=tokio::time::timeout_at(end.into(),write)=>match result {
+                Err(_) | Ok(Err(RouterIoError::Connect(ConnectError::Timeout))) => Err(timeout),
+                Ok(result) => result,
+            }}
     }
     async fn receive_available(&mut self,deadline:Instant)->Result<Option<VerifiedEndpointPackets>,RouterIoError>{
         use std::{future::{Future,poll_fn},task::Poll};
@@ -399,7 +412,10 @@ impl RouterPath {
                 Poll::Pending=>Poll::Ready(Ok(None)),
                 Poll::Ready(result)=>Poll::Ready(result.map(Some)),
             });
-            poll_before(&self.scope,once,deadline).await?.map_err(|_|RouterIoError::Io)?
+            match poll_before(&self.scope,once,deadline).await {
+                Err(ConnectError::Timeout) => return Err(RouterIoError::Timeout),
+                result => result?.map_err(|_|RouterIoError::Io)?,
+            }
         };
         let Some(count)=count else{return Ok(None);};
         Ok(Some(self.process_read(&buffer[..count],deadline).await?))
@@ -411,12 +427,19 @@ impl RouterPath {
         let now=Instant::now();self.engine.tick(&self.owner,&self.scope,now)?;
         let end=self.engine.next_deadline().map_or(read_deadline,|tls|tls.min(read_deadline));
         if now>=end{return Ok(None);}
+        let timeout = self.io_timeout_at(end);
         let mut buffer=[0u8;16384];let io=self.io.as_mut().ok_or(RouterIoError::Scope)?;
         let read=async {poll_before(&self.scope,io.read(&mut buffer),end).await?.map_err(|_|RouterIoError::Io)};
         let outcome=tokio::select!{biased;_=self.scope.closed()=>return Err(RouterIoError::Scope),
             result=tokio::time::timeout_at(end.into(),read)=>result};
         let n=match outcome {
-            Err(_)|Ok(Err(RouterIoError::Connect(ConnectError::Timeout)))=>return Ok(None),
+            Err(_)|Ok(Err(RouterIoError::Connect(ConnectError::Timeout)))=>{
+                // An earlier keepalive wake must still return control to the driver.
+                return match timeout {
+                    RouterIoError::Timeout => Ok(None),
+                    error => Err(error),
+                };
+            }
             Ok(result)=>result?,
         };
         Ok(Some(self.process_read(&buffer[..n],write_deadline).await?))

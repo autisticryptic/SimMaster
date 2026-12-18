@@ -416,6 +416,35 @@ pub(crate) fn delay_original_io_after(path:&mut RouterPath,point:DelayPoint,dela
 }
 
 #[tokio::test]
+async fn silent_tls_peer_preserves_the_first_deadline_after_tcp_connected() {
+    let cert = Certificates::generate("IP:127.0.0.1");
+    let policy = policy(&cert.root, 12001);
+    for tls_first in [true, false] {
+        let original = owner();
+        let scope = RpcConnectionScope::fresh();
+        let (io, mut peer) = tokio::io::duplex(32768);
+        let connected = ConnectedRouterIo::original(&original, &scope, &policy, 0, io).unwrap();
+        let mut bounds = timeouts();
+        let short = Duration::from_millis(250);
+        let expected = if tls_first {
+            bounds.handshake = short;
+            RouterIoError::Tls(TlsError::Timeout)
+        } else {
+            bounds.startup = short;
+            RouterIoError::Timeout
+        };
+        let now = Instant::now();
+        let result = RouterPath::attach(original, scope.clone(), &policy, connected, &[],
+            bounds, now, now + bounds.startup, None).await;
+        assert_eq!(result.err(), Some(expected));
+        assert!(!scope.is_open());
+        let mut received = Vec::new();
+        peer.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received.first(), Some(&22)); // TLS ClientHello reached the peer.
+    }
+}
+
+#[tokio::test]
 async fn original_tls_handshake_deadline_bounds_blocked_first_clienthello_write(){
  let cert=Certificates::generate("IP:127.0.0.1");let listener=TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,0)).await.unwrap();let port=listener.local_addr().unwrap().port();let p=policy(&cert.root,port);
  let server=async move{let(mut tcp,_)=listener.accept().await.unwrap();let mut bytes=[0u8;1];assert!(matches!(tokio::time::timeout(Duration::from_secs(2),tcp.read(&mut bytes)).await.unwrap(),Ok(0)|Err(_)));};
@@ -423,7 +452,7 @@ async fn original_tls_handshake_deadline_bounds_blocked_first_clienthello_write(
   let original=owner();let scope=RpcConnectionScope::fresh();let tcp=tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST,port)).await.unwrap();let pauses=std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
   let io=SlowOriginalIo{inner:Box::new(tcp),point:DelayPoint::Write,delay:Duration::from_millis(300),sleep:None,waited:false,skip:0,pauses:pauses.clone()};
   let connected=ConnectedRouterIo::original(&original,&scope,&p,0,io).unwrap();let now=Instant::now();let mut bounds=timeouts();bounds.handshake=Duration::from_millis(80);
-  assert!(RouterPath::attach(original,scope.clone(),&p,connected,&[],bounds,now,now+Duration::from_secs(2),None).await.is_err());
+  assert_eq!(RouterPath::attach(original,scope.clone(),&p,connected,&[],bounds,now,now+Duration::from_secs(2),None).await.err(),Some(RouterIoError::Tls(TlsError::Timeout)));
   assert!(now.elapsed()<Duration::from_secs(1));assert!(!scope.is_open());assert!(pauses.load(std::sync::atomic::Ordering::Acquire)>0);
  };tokio::join!(server,client);
 }
@@ -439,7 +468,7 @@ async fn retained_endpoint_tls_partial_deadline_bounds_control_write_and_flush()
   let client=async move{let original=owner();let scope=RpcConnectionScope::fresh();let mut bounds=timeouts();bounds.partial=Duration::from_millis(80);
    let mut path=RouterPath::open(original.clone(),scope.clone(),&p,&[],bounds).await.unwrap();assert!(path.engine.next_deadline().is_some());
    let pauses=delay_original_io_after(&mut path,point,Duration::from_millis(300),0);let now=Instant::now();let timing=path.timing(now).unwrap();let control=path.tracker.prepare_node_probe(&original,&scope,timing,now).unwrap().unwrap();
-   assert!(path.send_control(&control,now+Duration::from_secs(2)).await.is_err());assert!(now.elapsed()<Duration::from_secs(1));assert!(pauses.load(std::sync::atomic::Ordering::Acquire)>0);path.close();assert!(!scope.is_open());
+   assert_eq!(path.send_control(&control,now+Duration::from_secs(2)).await.err(),Some(RouterIoError::Tls(TlsError::Timeout)));assert!(now.elapsed()<Duration::from_secs(1));assert!(pauses.load(std::sync::atomic::Ordering::Acquire)>0);path.close();assert!(!scope.is_open());
   };tokio::join!(server,client);
  }
 }
