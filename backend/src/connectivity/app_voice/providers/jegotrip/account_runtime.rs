@@ -356,6 +356,9 @@ impl Drop for Retirement { fn drop(&mut self) { if self.armed { self.run.retire(
 struct AccountSlot {
     operation: AsyncMutex<()>,
     run: Mutex<Option<Arc<ManagedRun>>>,
+    // Only observed on an explicit start, without opening private account
+    // configuration during inventory polling. Never applies to a new revision.
+    expired_revision: Mutex<Option<u64>>,
 }
 
 /// One manager per application state, not a process-global credential registry.
@@ -513,6 +516,9 @@ impl AccountManager {
             if self.database.with_conn(|conn|account_runs::ownership_pending(conn,&metadata.line_id))? {
                 return Ok(view(metadata,Phase::Disconnected,true,Some("app_account_runtime_owner_unconfirmed")));
             }
+            if lock(&self.slots).get(&metadata.line_id).is_some_and(|slot| *lock(&slot.expired_revision) == Some(metadata.revision)) {
+                return Ok(view(metadata, Phase::CredentialExpired, false, Some("app_account_credential_expired")));
+            }
             return Ok(view(metadata, Phase::Unconfigured, false, None));
         };
         if run.revision != metadata.revision { return Err("app_account_revision_conflict"); }
@@ -528,9 +534,13 @@ impl AccountManager {
         let mut controller = run.controller.lock().await;
         controller.tick(now, Instant::now());
         let terminal = *lock(&run.terminal_observation);
-        let observed_phase = terminal.map_or(controller.phase(), |terminal| terminal.phase);
+        let observed_phase = terminal.map_or_else(|| {
+            if run.finalized.load(Ordering::SeqCst) && run.credential_expiry.is_some_and(|at| at <= now) {
+                Phase::CredentialExpired
+            } else { controller.phase() }
+        }, |terminal| terminal.phase);
         let error = terminal.map(|terminal| terminal.error).or_else(|| {
-            if controller.phase() == Phase::CredentialExpired { Some("app_account_credential_expired") }
+            if observed_phase == Phase::CredentialExpired { Some("app_account_credential_expired") }
             else { run.failure_reason(&controller) }
         });
         let mut snapshot = view(metadata, observed_phase, !controller.resources_released() || !run.finalized.load(Ordering::SeqCst), error);
@@ -817,6 +827,11 @@ impl AccountManager {
         let StoredAccount { metadata: stored, config } = self.database.with_conn(|conn| account_store::load(conn, line_id))?
             .ok_or("app_account_not_found")?;
         if stored.revision != metadata.revision { return Err("app_account_revision_conflict"); }
+        if config.credentials.sdk.expires_at_unix_seconds.is_some_and(|at| at <= now) {
+            *lock(&slot.expired_revision) = Some(metadata.revision);
+            return Err("app_account_credential_expired");
+        }
+        *lock(&slot.expired_revision) = None;
         config.validate(now)?;
         let inbox_nonce = local_nonce()?;
         let sms_supported = config.profile.native_receivers.is_some()

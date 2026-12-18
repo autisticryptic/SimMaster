@@ -38,8 +38,27 @@ async fn im_status_account_sql_failure_nacks_and_preserves_healthy_sdk_cleanup_w
 }).await;}
 #[tokio::test]
 async fn im_status_account_read_observation_cannot_ack_message_hint_or_skip_current_message_storage(){Box::pin(async{
-    let cert=Certificates::generate("IP:127.0.0.1");let listener=TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,0)).await.unwrap();let port=listener.local_addr().unwrap().port();let server=cert.server_config(&TLS13);let temp=TempDatabase::new();let manager=AccountManager::new(temp.database.clone());let account=manager.create(config(&cert.root,port,100),100).await.unwrap().account;let line=account.line_id.clone();let(done,finished)=tokio::sync::oneshot::channel();let observed=temp.database.clone();
-    let serving=tokio::spawn(async move{bounded(async move{let mut peer=CommonPeer::open(listener,server).await;login_host(&mut peer).await;peer.send(&[status(91,7,n::im_status::LAST_READ,b"7")]).await;next_reply(&mut peer,91,true).await;peer.send(&[hint(92,99,7)]).await;next_reply(&mut peer,92,false).await;assert_eq!(count(&observed),0);peer.send(&[message(93,7,true)]).await;next_reply(&mut peer,93,true).await;assert_eq!(count(&observed),1);done.send(()).unwrap();finish_account(&mut peer).await;}).await});
+    let cert=Certificates::generate("IP:127.0.0.1");let listener=TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,0)).await.unwrap();let port=listener.local_addr().unwrap().port();let server=cert.server_config(&TLS13);let temp=TempDatabase::new();let manager=AccountManager::new(temp.database.clone());
+    // Each RPC has its own deadline. Exercise real hint expiry, allowing the
+    // following independent positive reply time for a durable SQLite commit.
+    let window = Duration::from_secs(1);
+    let account=manager.create(config(&cert.root,port,window.as_millis() as u64),100).await.unwrap().account;let line=account.line_id.clone();let(done,finished)=tokio::sync::oneshot::channel();let observed=temp.database.clone();
+    let serving=tokio::spawn(async move{bounded(async move{
+        let mut peer=CommonPeer::open(listener,server).await;login_host(&mut peer).await;
+        peer.send(&[status(91,7,n::im_status::LAST_READ,b"7")]).await;
+        next_reply(&mut peer,91,true).await;
+        let sent = std::time::Instant::now();
+        peer.send(&[hint(92,99,7)]).await;
+        next_reply(&mut peer,92,false).await;
+        assert!(sent.elapsed() >= window, "read status must not settle the pending hint early");
+        assert_eq!(count(&observed),0);
+        peer.send(&[message(93,7,true)]).await;
+        next_reply(&mut peer,93,true).await;
+        assert_eq!(count(&observed),1);
+        peer.send(&[hint(94,99,7)]).await;
+        next_reply(&mut peer,94,false).await;
+        done.send(()).unwrap();finish_account(&mut peer).await;
+    }).await});
     bounded(manager.start(&line,account.revision,100)).await.unwrap();bounded(finished).await.unwrap();assert_eq!(stored(&temp.database),1);assert_eq!(manager.im_messages(&line,16).unwrap().len(),1);assert!(manager.messages(&line,16).unwrap().is_empty());assert!(!bounded(manager.stop(&line,account.revision,100)).await.unwrap().io_cleanup_required);bounded(serving).await.unwrap();
 }).await;}
 #[tokio::test]

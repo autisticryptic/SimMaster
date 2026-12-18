@@ -41,6 +41,8 @@ python -X utf8 $script --root --slot 1 --output '.\.local\jegotrip\phone\01.json
 
 ## 看报告
 
+在支持五个线路页签的版本中，打开「SIM 卡 → 新建 WLAN 线路 → 无忧行」并选择脚本输出的 JSON 文件。浏览器在本地预览卡槽、运营商代码和可识别的音频编码，不上传文件。此操作可跳过。首次关联时仍需本人完成认证，已有线路直接从概览启动接收。
+
 - `app_version`、`app_version_code`、`android_api` 和 `android_release` 只供参考，无法确定时为 `null`。`background_app_op` 是系统对应用后台活动的设置。
 - `slots` 列出卡槽状态和可用的运营商代码 `mcc_mnc`。没有读数时可能为空。
 - `sdk_settings.values` 列出手机端筛选出的连接、保活、音频编码、打包时间和抖动缓冲等设置。列表中可能同时有多个历史配置的值。脚本无法确认哪一份属于当前账号或卡槽，不能直接用它覆盖线路配置。

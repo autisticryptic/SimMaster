@@ -30,6 +30,31 @@ async fn bootstrap_startup_diagnostic_survives_retirement_only_for_its_original_
 }
 
 #[tokio::test]
+async fn outer_handoff_timeout_records_bootstrap_without_claiming_a_tls_or_login_failure() {
+    let cert = Certificates::generate("IP:127.0.0.1");
+    // Keep a local listener alive but never send a TLS reply. Only the shared
+    // handoff deadline expires, before any per-stage deadline can fire.
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut route = bootstrap_route();
+    route.handoff_timeout = Duration::from_millis(150);
+    let profile = RuntimeProfile::supplied_common_bootstrap(bootstrap_inputs(), bootstrap_common(&cert.root, port), route).unwrap();
+    let connector = Arc::new(LegacyDenied { calls: AtomicUsize::new(0) });
+    let (backend, _events) = NativeHostingBackend::new(profile, connector.clone());
+    let original = owner();
+    let request = SdkLoginRequest { server_address: BOOTSTRAP_SDK, ..request(&cert.root) };
+    assert_eq!(backend.login(original.clone(), request).await, Err(BackendFailure::Disconnected));
+    let diagnostic = backend.startup_failure_observation(&original).unwrap();
+    assert_eq!(diagnostic.phase, StartupPhase::Bootstrap);
+    assert_eq!(diagnostic.stage, StartupStage::Attempt);
+    assert_eq!(diagnostic.code, "jegotrip_startup_timeout");
+    assert!(backend.startup_tls_detail_observation(&original).is_none());
+    assert!(backend.startup_connect_detail_observation(&original).is_none());
+    assert_eq!(connector.calls.load(Ordering::Acquire), 0);
+    backend.logout(original).await.unwrap();
+}
+
+#[tokio::test]
 async fn direct_common_account_startup_failure_is_not_mislabeled_as_bootstrap() {
     let cert=Certificates::generate("DNS:wrong.fixture.invalid");let listener=TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,0)).await.unwrap();
     let port=listener.local_addr().unwrap().port();let server=tokio::spawn(no_payload_on_bad_name(listener,cert.server_config(&TLS13)));
