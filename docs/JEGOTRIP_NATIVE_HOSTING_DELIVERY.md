@@ -38,6 +38,7 @@
 - [x] 09m 单次积压提示跨多页补收，服务端暂时没有更新时等待下一次提示。工作台显示当前连接的补收状态和实际新增短信数。
 - [x] 09n 来电持续响铃 120 秒仍无人接听时，释放本地端口并结束原通话。已排队的接听请求、接通后的媒体和其他线路不受该计时器影响。
 - [x] 09o 原生收件器可单独设置空闲长轮询的回复时限，验证等待期间仍能收信、重复定时检查不续期、主动唤醒仍按原时限退出。
+- [ ] 09p 外部 RTP 线路的来电控制已接入工作台，等待 Actions 回归。外呼关闭时也能接听、拒接和挂断。拒接仅限仍在响铃且没有排队接听的原来电。Trunk 仍由分机接听。
 
 ### 可选外呼
 
@@ -57,9 +58,9 @@
 
 ### 设备验收
 
-- [ ] 10 用户已用 MobaXterm 登录 410。设备检查按用户要求暂停，恢复后再核对版本、服务与空闲状态。
-- [ ] 11 确认通过 CI 的 ARM64 制品、安装配置和现有数据兼容后部署，检查服务、SIM 工作台和 eSIM 实卡操作。
-- [ ] 12 由用户发起或明确授权账号实测，确认 Router、SDK 登录、托管注册和每条线路的实际接收能力。记录首个失败阶段。
+- [x] 10 已通过原主机指纹确认 410，核对 ARM64 架构、服务和空闲状态。网络恢复后已有默认路由，时间已同步。
+- [ ] 11 已部署 `96a3a183`，核对管理服务、前端资源、原配置和数据库。待在指定 eSIM 配置上执行切换并回读，缓存条目不计作实测。
+- [ ] 12 两个原 Router 均通过无账号 TLS 检查并发来问候，已更新安装模板及现有线路。待确认同账号手机没有占用接收会话，在原线路启动一次，核对程序内 Router 连接、SDK 登录、托管注册和收件就绪状态。记录首个失败阶段。
 - [ ] 13 在线接收一条真实短信，离线期间接收后重新上线补收，核对归属、内容和重复记录。
 - [ ] 14 先确认接听端、线路来电就绪和空闲状态，再通知用户拨入。观察响铃，在已配置的接听端接听，双方确认持续可听。分两次验证来电方和接听方挂断，检查端口释放和短信接收状态。仅有 RTP 包不能证明可听。
 - [ ] 15 长时间在线，断网恢复后再次收短信和接听来电，停止接收后无残留任务、租约或自动重启。遇到会话撤销不得争抢登录。
@@ -95,8 +96,10 @@
 | `15abdd32` | 前端 50128270735、Beta 50128271084、构建 50128270746 均通过 | 手动外呼 B 至 D 通过隔离验证。已确认异常消息回归通过。未部署、未拨打真实号码 |
 | `ab789e57` | Beta 50180937872、构建 50180937785 均通过 | 分机发起、逐次确认、取消和挂断通过回环验证 |
 | `671fb99f` | 前端 50182834761、Beta 50182834665、构建 50182834698 均通过。Actions 列出 `pkg-arm64` 制品 17177237698，未部署 | 分机确认界面和账号层组合验证通过。继续验证分机丢失应答、未回 ACK 及迟到 ACK |
+| `96a3a183` | Beta 50187814091、构建 50187814095 均通过。已校验并部署 `pkg-arm64` 17177569661 的 29 个文件。主服务健康检查 200，自动重启 0 次，辅助服务未重启，数据库检查通过 | 分机应答重传、未回 ACK 和迟到 ACK 通过隔离验证。实卡和托管验收继续进行 |
+| `96a3a183` 现场配置 | 物理地址用作证书名时返回主机名错误 62。按 Rindt `aeb14f7` 区分证书服务名和拨号地址，使用原根证书验证两个端点的证书链和精确 SAN。两端均在 TLS 后约 2 秒发来 23 字节问候，备用端点还完成了双向问候 | 安装模板与原线路同一事务由版本 1 升到 2。每份增加两个 `tls_server_name` 和一个 `server_hello`，其余配置逐字节一致。账号关联保留，运行租约和未完成登录均为 0。未提交 SDK 登录或业务变更 |
 
-IMS 与 Trunk 下的三个诊断折叠项暂时保留，等待用户决定。它们不阻塞托管开发。
+IMS 与 Trunk 下的「IMS 承载适配器能力（只读）」「实际注册与恢复依据」「基带原生 IMS 观测（历史样本，非主机就绪）」暂时保留，等待用户决定。
 
 ## 1. 已验证的软件状态
 
@@ -568,10 +571,9 @@ PUT 示例（全新标识）：
 | 本地短信显示与通知 | 落库及 SSE/UI 事件已接线；启用规则/目标、静默时段、频率限制、目标指纹、有限重试会影响后续外部通知送达 |
 | 本地来电显示/操作 | 来电历史/SSE、原 Inform/Accept/Release 和支持的双向媒体已实现；来电 Webhook/Telegram 等第三方通知转发目前未接线，不承诺已正常 |
 
-当前 410 的只读快照（5f7a0e9 基线）表明：原生接收账号/租约/无忧行短信来电记录均为0，
-安装模板的短信 incoming、call_incoming、call_control、call_media 缺省。
-这不是已经确诊的收件解码bug，而是**尚未启动和装配接收链**；合法授信/业务开启后仍要补齐、
-核验真实接收器namespace和媒体，不能声称“只差开通、后续必然成功”。
+410 在 `96a3a183` 的现场检查中已有 1 个关联原生账号。`native_receivers`、`client_ex` 和
+`offline_reception` 已配置，真实接收仍待验证。`native_call_control` 尚未启用，`call_media` 缺失，
+还需要确认音频接听端及媒体信任配置。旧版 `5f7a0e9` 的零账号快照仅供历史对照。
 
 ### 2.4.1 只读推送诊断
 
@@ -628,8 +630,9 @@ Common/TLS matched Alive分类可见且不创造注册结果；原软件与真�
       "router_common": {
         "reference": "Router:tls -h <router-host> -p <router-port> -ri <router-id>;",
         "anchors": [ { "router_id": <id>, "host": "<router-host>", "port": <port>,
-                       "authority": "<cert-name>", "root_der_base64": "<router root>",
-                       "enable_sni": false } ],
+                       "authority": "<router-host>", "root_der_base64": "<router root>",
+                       "enable_sni": true, "tls_server_name": "<confirmed-service-dns-name>" } ],
+        "server_hello": true,
         "access": [],
         "endpoint_index": 0, "resolved_host_index": 0,
         "startup_timeout_ms": 5000, "attempt_timeout_ms": 8000, "compress_above": null
@@ -648,6 +651,8 @@ Common/TLS matched Alive分类可见且不创造注册结果；原软件与真�
 
 规则（实现即断言）：
 
+- 上例适用于证书服务名独立、服务端先发问候的 Router。`authority` 与 `host` 保持一致。只为有独立可信来源的服务名设置 `tls_server_name`，并开启该端点的 SNI。`server_hello` 需要所有端点的 `-ri` 为正数，其他部署按实际协议选择，默认关闭。
+- 安装模板用于新建接收器。已有接收器持有独立的配置与版本，更新模板后需分开核对。不要重复创建线路来更新连接参数。
 - bootstrap 模式下**目的地未知**：`server_address` 只是 bootstrap 入口，最终逻辑入口与
   `DomainName/DomainId/AppId/CC` 只能来自匹配的 `getAppConfigs` 回复；预填这些字段、
   预填 `id`、非零 endpoint/resolved 偏移都会被拒绝。
@@ -662,7 +667,7 @@ Common/TLS matched Alive分类可见且不创造注册结果；原软件与真�
    可以携带上面同一份 `profile`）。
 2. `POST .../start`（或 App 登录主入口）→ 提交阶段返回 `sdk_login_pending`。
 3. 轮询账号视图直到 `phase == "hosted"`；此时按能力分别观察：
-   - `incoming_message_ready`（需要 `incoming.receiver_kind == "Sip.Request"`）
+   - `incoming_message_ready`（原生 `native_receivers` 或旧式 `incoming.receiver_kind == "Sip.Request"`）
    - `incoming_call_ready`（需要通话配置）
    - `provider_availability` 仅在对应能力就绪时变为 `available`
 4. 收件：`GET .../messages`、`GET .../inbox`。短信只有在原始正文、`Sip.Message.From`、

@@ -1,6 +1,31 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { sdkInviteLabel, sdkInviteRows } from '../src/policies/sdkInviteNotifications.ts'
+import { hostedAudioAnswer, sdkInviteLabel, sdkInviteRows } from '../src/policies/sdkInviteNotifications.ts'
+void test('only a current inbound call can be answered, no raw offer data is projected', () => {
+  const sdp = 'v=0\r\no=private-identity 19 1 IN IP4 192.0.2.1\r\nc=IN IP4 192.0.2.1\r\nm=audio 4900 RTP/AVP 8 18 101\r\na=rtpmap:8 PCMA/8000\r\na=rtpmap:18 G729/8000\r\na=rtpmap:101 telephone-event/8000\r\na=rtcp-mux\r\n'
+  const call = { history_id: 17, id: '2'.repeat(32), phase: 'ringing', peer_source: 'native_invitation_peer', media_active: false, sdp }
+  const [row] = sdkInviteRows([call])
+  assert.deepEqual(row.incoming, { id: call.id, phase: 'ringing', localPort: 4900, codecs: ['PCMA (PT 8)', 'G729 (PT 18)'] })
+  assert.doesNotMatch(JSON.stringify(row), /private-identity|192\.0\.2\.1|telephone-event/)
+  assert.equal(row.outboundId, undefined)
+  for (const invalid of [{ ...call, id: '../bad' }, { ...call, media_active: true }, { ...call, phase: 'ended' },
+    { ...call, peer_source: 'outbound_target' }, { ...call, phase: 'checking' }, { ...call, phase: 'ending' },
+    Object.assign(Object.create({ peer_source: call.peer_source }), { id: call.id, history_id: 3, phase: 'ringing', media_active: false })]) {
+    assert.equal(sdkInviteRows([invalid])[0].incoming, undefined)
+  }
+})
+void test('operator-provided RTP answer is bounded and previews one explicit audio destination', () => {
+  const sdp = 'v=0\nc=IN IP4 192.0.2.2\nm=audio 5000 RTP/AVP 8\na=rtcp-mux'
+  const answer = hostedAudioAnswer(sdp)
+  assert.equal(answer?.destination, '192.0.2.2:5000')
+  assert.equal(answer?.body, sdp.replaceAll('\n', '\r\n') + '\r\n')
+  assert.equal(hostedAudioAnswer(sdp.replace('IP4 192.0.2.2', 'IP6 2001:db8::1'))?.destination, '[2001:db8::1]:5000')
+  for (const invalid of ['', sdp.replace('5000', '0'), sdp.replace('5000', '65536'), sdp.replace('rtcp-mux', 'sendrecv'),
+    sdp.replace('192.0.2.2', '0.0.0.0'), sdp.replace('192.0.2.2', '239.1.1.1'), sdp.replace('IP4 192.0.2.2', 'IP6 ::'),
+    sdp + '\nc=IN IP4 192.0.2.1', sdp + '\nm=video 5002 RTP/AVP 96', sdp + '\ns=' + '字'.repeat(6000)]) {
+    assert.equal(hostedAudioAnswer(invalid), undefined)
+  }
+})
 void test('only an active original outgoing call has a local hangup action', () => {
   const call = { history_id: 11, id: 'a'.repeat(32), peer_source: 'outbound_target', phase: 'dialing', peer: 'private-number' }
   const [row] = sdkInviteRows([call])

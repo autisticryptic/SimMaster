@@ -606,6 +606,10 @@ impl AccountManager {
         let calls = self.active_calls(line_id, revision, now).await?;
         calls.hangup(call_id).await?.await
     }
+    pub async fn reject_call(&self, line_id: &str, revision: u64, call_id: &str, now: u64) -> Result<CallView, &'static str> {
+        let calls = self.active_calls(line_id, revision, now).await?;
+        calls.reject(call_id).await?.await
+    }
     pub async fn call_trunk_status(&self, line_id: &str) -> Result<crate::services::trunk::runtime::TrunkRuntimeStatus, &'static str> {
         let slot = self.slot(line_id)?; let run = lock(&slot.run).clone().ok_or("app_account_call_runtime_unavailable")?;
         run.configuration_current()?; let calls = run.calls.as_ref().ok_or("app_account_call_runtime_unavailable")?;

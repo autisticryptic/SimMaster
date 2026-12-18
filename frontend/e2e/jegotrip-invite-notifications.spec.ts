@@ -1,4 +1,63 @@
 import { test, expect } from '@playwright/test'
+test('external RTP reception stays on the selected call with outbound disabled and checks the result after a lost reply', async ({ page }) => {
+  const writes: string[] = []
+  const id = '7'.repeat(32)
+  const line = 'app-account-fedcba9876543210fedcba9876543210'
+  const offer = 'v=0\r\no=private-session 20 1 IN IP4 192.0.2.1\r\nc=IN IP4 192.0.2.1\r\nm=audio 4500 RTP/AVP 8\r\na=rtpmap:8 PCMA/8000\r\na=rtcp-mux\r\n'
+  const answer = 'v=0\nc=IN IP4 192.0.2.2\nm=audio 5000 RTP/AVP 8\na=rtcp-mux\n'
+  let phase = 'ringing'
+  await page.route(url => url.pathname.startsWith('/api/'), async route => {
+    const req = route.request(); const path = new URL(req.url()).pathname
+    if (req.method() === 'GET') {
+      expect(path.endsWith('/calls')).toBeTruthy()
+      return route.fulfill({ json: { status: 'ok', data: [{ id, history_id: 5, peer_source: 'native_invitation_peer', phase,
+        media_active: phase === 'connected', peer: 'private-peer', sdp: offer }] } })
+    }
+    expect(req.method()).toBe('POST')
+    writes.push(path)
+    if (path.endsWith('/answer')) {
+      expect(req.postDataJSON()).toEqual({ expected_revision: 3, sdp: answer.replaceAll('\n', '\r\n') })
+      phase = 'connected'
+      return route.abort('failed')
+    }
+    expect(req.postDataJSON()).toEqual({ expected_revision: 3 })
+    phase = 'ended'
+    return route.fulfill({ json: { status: 'ok', data: { id, phase } } })
+  })
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto('/e2e/fixtures/app-invite-notifications.html?incoming')
+  const button = (name: string) => page.getByRole('button', { name, exact: true })
+  await button('接听来电').click()
+  await expect(page.getByText(/本机音频端口 4500.*PCMA/)).toBeVisible()
+  await expect(button('挂断外呼')).toHaveCount(0)
+  await expect(page.getByText(/private-session|private-peer|192\.0\.2\.1/)).toHaveCount(0)
+  await page.getByLabel('接听端 SDP').fill(answer)
+  await expect(page.getByText(/明文 RTP 将发往 192\.0\.2\.2:5000/)).toBeVisible()
+  await button('切换原账号').click()
+  await button('接听来电').click()
+  await expect(page.getByLabel('接听端 SDP')).toHaveValue('')
+  await expect(button('确认接听')).toBeDisabled()
+  expect(writes).toHaveLength(0)
+  await page.getByLabel('接听端 SDP').fill(answer)
+  await button('确认接听').click()
+  await expect(page.getByText('已接通 · 媒体已启动')).toBeVisible()
+  await expect(button('拒接来电')).toHaveCount(0)
+  await button('挂断来电').click()
+  await expect(page.getByText('已结束', { exact: true })).toBeVisible()
+  expect(writes).toEqual([`/api/non-3gpp/accounts/${line}/calls/${id}/answer`, `/api/non-3gpp/accounts/${line}/calls/${id}/hangup`])
+  phase = 'ringing'
+  await page.reload()
+  await button('拒接来电').click()
+  await expect(page.getByText('已结束', { exact: true })).toBeVisible()
+  expect(writes).toHaveLength(3)
+  expect(writes[2]).toMatch(new RegExp(`/calls/${id}/reject$`))
+  phase = 'ringing'
+  await page.goto('/e2e/fixtures/app-invite-notifications.html?outbound')
+  await expect(page.getByText('来电响铃中')).toBeVisible()
+  await expect(button('接听来电')).toHaveCount(0)
+  await expect(button('拒接来电')).toHaveCount(0)
+  expect(writes).toHaveLength(3)
+})
 test('Trunk reviews require explicit per-line decisions and never repeat a submitted review', async ({ page }) => {
   const writes: unknown[] = []
   let rejected = false

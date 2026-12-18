@@ -5,7 +5,7 @@ use super::*;
 use crate::connectivity::app_voice::providers::jegotrip as native;
 use native::{account_call_test_support::NATIVE_ID, rpc_stream::Writer, runtime_backend::tests::swap_result};
 
-async fn cancelled_before_admission(answer: bool) {
+async fn cancelled_before_admission(answer: bool, reject: bool) {
     let temp = TempDatabase::new(); let factory = Arc::new(QueuedFactory::default());
     let sdk = Certificates::generate("DNS:fixture.invalid"); let media = Certificates::generate("IP:127.0.0.1");
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -76,12 +76,24 @@ async fn cancelled_before_admission(answer: bool) {
             }
         }).await;
         assert!(!call.expire_unanswered(deadline));
+        // The GET snapshot still says ringing, but the accepted operation
+        // owns this call even before its worker can take the operation lock.
+        assert_eq!(call.view().phase, "ringing");
+        assert_eq!(bounded(manager.reject_call(&account.line_id, account.revision, &view.id, 100)).await.err(),
+            Some("app_account_call_operation_pending"));
         assert!(call.ticket.is_live());
         drop(operation);
         let accepted = bounded(waiter).await.unwrap();
         assert_eq!(accepted.phase, "connected"); assert!(accepted.media_active);
+        assert_eq!(bounded(manager.reject_call(&account.line_id, account.revision, &view.id, 100)).await.err(),
+            Some("app_account_call_operation_pending"));
+        assert!(call.view().media_active);
     }
-    let ended = bounded(manager.hangup_call(&account.line_id, account.revision, &view.id, 100)).await.unwrap();
+    let ended = if reject {
+        bounded(manager.reject_call(&account.line_id, account.revision, &view.id, 100)).await.unwrap()
+    } else {
+        bounded(manager.hangup_call(&account.line_id, account.revision, &view.id, 100)).await.unwrap()
+    };
     assert_eq!(ended.phase, "ended"); assert!(!ended.media_active);
     if let Some(task) = media_task { bounded(task).await.unwrap(); }
     let rebound = UdpSocket::bind(offered).await.unwrap(); assert_eq!(rebound.local_addr().unwrap(), offered);
@@ -94,11 +106,15 @@ async fn cancelled_before_admission(answer: bool) {
 
 #[tokio::test]
 async fn cancelled_answer_before_task_admission_remains_retryable_without_stranded_flags() {
-    cancelled_before_admission(true).await;
+    cancelled_before_admission(true, false).await;
 }
 #[tokio::test]
 async fn cancelled_hangup_before_task_admission_preserves_original_call_until_retry() {
-    cancelled_before_admission(false).await;
+    cancelled_before_admission(false, false).await;
+}
+#[tokio::test]
+async fn reject_ringing_call_releases_the_original_socket_without_answer() {
+    cancelled_before_admission(false, true).await;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
