@@ -43,7 +43,7 @@ export default function HostedLineSettings({ receiver, page, locked, refresh }: 
       if (!value || value.line_id !== id || value.revision !== revision || !Array.isArray(value.trunk?.codec_allow)) throw new Error()
       setData(value)
     }).catch(() => { if (active) setError('无法读取当前线路的设置。') })
-    return () => { active = false; current.current = false; fileGeneration.current++ }
+    return () => { active = false; current.current = false }
   }, [id, revision, reload])
 
   const save = async (change: HostedChange) => {
@@ -71,8 +71,8 @@ export default function HostedLineSettings({ receiver, page, locked, refresh }: 
       const input = JSON.parse(await file.text())
       if (!input || typeof input.authority !== 'string' || !input.root_der_base64 || !input.audio_bind_ip || !Array.isArray(input.routing)
         || input.allow_plain_media !== true || input.trunk || input.outbound_calls || input.trunk_outbound || input.call_notifications) throw new Error()
-      if (version === fileGeneration.current) setMedia(input)
-    } catch { if (version === fileGeneration.current) setError('请选择此线路的通话媒体 JSON，手机报告不含媒体证书与路由。') }
+      if (current.current && version === fileGeneration.current) setMedia(input)
+    } catch { if (current.current && version === fileGeneration.current) setError('请选择此线路的通话媒体 JSON，手机报告不含媒体证书与路由。') }
   }
   if (!data) return error ? <Alert severity="warning" action={<Button onClick={() => { refresh(); setReload(v => v + 1) }}>重试</Button>}>{error}</Alert> : <CircularProgress size={20} />
   const disabled = locked || saving || data.revision !== revision
