@@ -958,10 +958,10 @@ export default function SMSPage({ embeddedLineId, receiveOnly = false }: SmsPage
           <Typography variant="h6" color="success.main" fontWeight={600}>{smsStats.incoming}</Typography>
           <Typography variant="caption" color="text.secondary">接收</Typography>
         </Paper>
-        <Paper sx={{ p: 1, flex: 1, minWidth: 60, textAlign: 'center' }}>
+        {!receiveOnly && <Paper sx={{ p: 1, flex: 1, minWidth: 60, textAlign: 'center' }}>
           <Typography variant="h6" color="info.main" fontWeight={600}>{smsStats.outgoing}</Typography>
           <Typography variant="caption" color="text.secondary">发送</Typography>
-        </Paper>
+        </Paper>}
         <Paper sx={{ p: 1, flex: 1, minWidth: 60, textAlign: 'center' }}>
           <Tooltip title={`推送成功 ${pushCount} 条，尝试推送 ${pushAttemptedCount} 条`}>
             <Typography variant="h6" component="div">
