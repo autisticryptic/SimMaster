@@ -98,6 +98,7 @@
 | `671fb99f` | 前端 50182834761、Beta 50182834665、构建 50182834698 均通过。Actions 列出 `pkg-arm64` 制品 17177237698，未部署 | 分机确认界面和账号层组合验证通过。继续验证分机丢失应答、未回 ACK 及迟到 ACK |
 | `96a3a183` | Beta 50187814091、构建 50187814095 均通过。已校验并部署 `pkg-arm64` 17177569661 的 29 个文件。主服务健康检查 200，自动重启 0 次，辅助服务未重启，数据库检查通过 | 分机应答重传、未回 ACK 和迟到 ACK 通过隔离验证。实卡和托管验收继续进行 |
 | `96a3a183` 现场配置 | 物理地址用作证书名时返回主机名错误 62。按 Rindt `aeb14f7` 区分证书服务名和拨号地址，使用原根证书验证两个端点的证书链和精确 SAN。两端均在 TLS 后约 2 秒发来 23 字节问候，备用端点还完成了双向问候 | 安装模板与原线路同一事务由版本 1 升到 2。每份增加两个 `tls_server_name` 和一个 `server_hello`，其余配置逐字节一致。账号关联保留，运行租约和未完成登录均为 0。未提交 SDK 登录或业务变更 |
+| `63f949a7` | 前端 50222215170、Beta 50222215093 的后端回归通过。构建 50222215190 的浏览器报告为 34 项通过、2 项失败。新增来电测试通过，两个外呼切线测试发现旧确认框残留 | 修正测试页同级组件重复的 React key，与正式页保持一致。保留切线清空断言 |
 
 IMS 与 Trunk 下的「IMS 承载适配器能力（只读）」「实际注册与恢复依据」「基带原生 IMS 观测（历史样本，非主机就绪）」暂时保留，等待用户决定。
 
@@ -670,10 +671,11 @@ Common/TLS matched Alive分类可见且不创造注册结果；原软件与真�
    - `incoming_message_ready`（原生 `native_receivers` 或旧式 `incoming.receiver_kind == "Sip.Request"`）
    - `incoming_call_ready`（需要通话配置）
    - `provider_availability` 仅在对应能力就绪时变为 `available`
-4. 收件：`GET .../messages`、`GET .../inbox`。短信只有在原始正文、`Sip.Message.From`、
+4. 外部 RTP 接听时，在响铃的原线路点「接听来电」，在外部音频端配置本机音频端口，填入该音频端生成的应答 SDP。核对明文 RTP 目标地址后点「确认接听」。浏览器只控制通话，分机线路在分机接听。拒接只处理仍在响铃且尚未排队接听的来电。响应丢失时先回读当前通话，避免重复提交。
+5. 收件：`GET .../messages`、`GET .../inbox`。短信只有在原始正文、`Sip.Message.From`、
    可选 `Sip.Message.Time` 全部符合受支持文本子集时才分类为 `smgw_text`；其他保持
    `unclassified` 且不写短信表。原 DIRECT/batch 票据在本地提交**之后**才 ACK。
-5. `stop`：先 `updateStatus(SipFlag=3)` 注销，再 `logoutSession`，全部 Join 完成才标记
+6. `stop`：先 `updateStatus(SipFlag=3)` 注销，再 `logoutSession`，全部 Join 完成才标记
    `stopped` 并释放运行记录。未 ACK 的注销请求可能被原始批次重传，属正常行为。
 
 排障要点：`last_error` 与 `phase` 是权威；不要把 socket 关闭、HTTP 200 或 SDK 回调单独
