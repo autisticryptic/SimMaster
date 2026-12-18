@@ -455,10 +455,25 @@ impl CallService {
         Ok(())
     }
     pub(super) async fn hangup(self:&Arc<Self>,id:&str)->Result<OperationWaiter,&'static str>{
+        self.queue_end(id, false).await
+    }
+    pub(super) async fn reject(self:&Arc<Self>,id:&str)->Result<OperationWaiter,&'static str>{
+        self.queue_end(id, true).await
+    }
+    async fn queue_end(self:&Arc<Self>, id:&str, ringing_only:bool)->Result<OperationWaiter,&'static str>{
         let call=self.find(id)?;if !self.original(&call.ticket){return Err(SCOPE);}
         let mut tasks = self.task_admission().await.ok_or(SCOPE)?;
         if !self.original(&call.ticket) { return Err(SCOPE); }
-        {let mut state=lock(&call.state);if state.end_queued{return Err("app_account_call_operation_pending");}state.end_queued=true;}
+        // Reject may arrive from a stale ringing screen. Serialize its final
+        // check with Accept admission, including the window before Accept runs.
+        if ringing_only && (call.ticket.outbound() || !self.active(&call)) { return Err(SCOPE); }
+        {
+            let mut state=lock(&call.state);
+            if state.end_queued || (ringing_only && (state.phase != Phase::Ringing || state.accept_queued)) {
+                return Err("app_account_call_operation_pending");
+            }
+            state.end_queued=true;
+        }
         call.retire();
         let(sender,receiver)=oneshot::channel();let service=self.clone();let original=call.clone();
         tasks.push(tokio::spawn(async move{

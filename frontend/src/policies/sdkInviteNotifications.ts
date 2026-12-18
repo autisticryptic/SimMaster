@@ -8,7 +8,64 @@ export function sdkInviteLabel(value: unknown): string {
   if (value === undefined || value === null) return absent
   return unknown
 }
-export interface SdkInviteRow { historyId: number; label: string; phase: string; active: boolean; traffic?: string; failure?: string; outboundId?: string }
+export interface HostedIncomingCall {
+  id: string
+  phase: 'ringing' | 'accepting' | 'connected'
+  localPort?: number
+  codecs: string[]
+}
+export interface SdkInviteRow { historyId: number; label: string; phase: string; active: boolean; traffic?: string; failure?: string; outboundId?: string; incoming?: HostedIncomingCall }
+
+// Only project the local listen port and recognised payloads from the relay's
+// offer. Never prefill an answer from that offer or display raw session data.
+function incomingCall(call: Record<string, unknown>): HostedIncomingCall | undefined {
+  if (!Object.hasOwn(call, 'peer_source') || call.peer_source !== 'native_invitation_peer'
+    || !Object.hasOwn(call, 'id') || typeof call.id !== 'string' || !/^[0-9a-f]{32}$/.test(call.id)
+    || !Object.hasOwn(call, 'phase') || !Object.hasOwn(call, 'media_active') || typeof call.media_active !== 'boolean') return
+  const { id, phase } = call
+  if (phase !== 'ringing' && phase !== 'accepting' && phase !== 'connected') return
+  if (phase !== 'connected' && call.media_active) return
+  const result: HostedIncomingCall = { id, phase, codecs: [] }
+  if (!Object.hasOwn(call, 'sdp') || typeof call.sdp !== 'string' || call.sdp.length > 16384) return result
+  const lines = call.sdp.split('\r\n')
+  const media = lines.filter(line => line.startsWith('m='))
+  const audio = media.length === 1 && /^m=audio (\d{1,5}) RTP\/AVP ((?:\d{1,3} ){0,19}\d{1,3})$/.exec(media[0])
+  if (!audio || !Number(audio[1]) || Number(audio[1]) > 65535 || !lines.includes('a=rtcp-mux')) return result
+  result.localPort = Number(audio[1])
+  const payloads = audio[2].split(' ')
+  for (const line of lines) {
+    const codec = /^a=rtpmap:(\d{1,3}) (PCMA|PCMU|G729|AMR|AMR-WB|EVS|opus)\/(8000|16000|48000)(?:\/[12])?$/.exec(line)
+    if (codec && Number(codec[1]) <= 127 && payloads.includes(codec[1]) && result.codecs.length < 16) {
+      result.codecs.push(`${codec[2]} (PT ${codec[1]})`)
+    }
+  }
+  return result
+}
+
+// Preview only the destination the operator entered. Reject ambiguous routing
+// before submission. Codec, endpoint and call ownership checks stay server-side.
+export function hostedAudioAnswer(text: string) {
+  if (!text || text.length > 16384 || text.includes('\0')) return
+  const body = text.replace(/\r?\n/g, '\r\n').trimEnd() + '\r\n'
+  if (!body.startsWith('v=0\r\n') || new TextEncoder().encode(body).length > 16384) return
+  const lines = body.split('\r\n')
+  const media = lines.filter(line => line.startsWith('m='))
+  const targets = lines.filter(line => line.startsWith('c='))
+  if (media.length !== 1 || targets.length !== 1 || !lines.includes('a=rtcp-mux')) return
+  const audio = /^m=audio (\d{1,5}) RTP\/AVP \d{1,3}(?: \d{1,3})*$/.exec(media[0])
+  const target = /^c=IN (IP4|IP6) ([0-9a-fA-F:.]{2,45})$/.exec(targets[0])
+  if (!audio || !target || !Number(audio[1]) || Number(audio[1]) > 65535) return
+  const host = target[2]
+  if (target[1] === 'IP4') {
+    const parts = host.split('.')
+    if (parts.length !== 4 || parts.some(part => !/^(0|[1-9]\d{0,2})$/.test(part) || Number(part) > 255)
+      || Number(parts[0]) === 0 || Number(parts[0]) >= 224) return
+  } else {
+    if (!host.includes(':') || /^ff/i.test(host) || /^[0:]+$/.test(host)) return
+    if (!URL.canParse(`http://[${host}]/`)) return
+  }
+  return { body, destination: `${target[1] === 'IP4' ? host : `[${host}]`}:${Number(audio[1])}` }
+}
 function callFailure(entry: Record<string, unknown>): string | undefined {
   if (!Object.hasOwn(entry, 'last_error') || !Object.hasOwn(entry, 'phase')) return
   if (entry.phase !== 'ended' && entry.phase !== 'failed') return
@@ -73,7 +130,7 @@ export function sdkInviteRows(value: unknown): SdkInviteRow[] {
     }
     const outboundId = outbound && status.active && call.phase !== 'ending' && Object.hasOwn(call, 'id') && typeof call.id === 'string'
       && /^[0-9a-f]{32}$/.test(call.id) ? call.id : undefined
-    seen.add(id); rows.push({ historyId: id, label: outbound ? '本线路外呼' : sdkInviteLabel(state), ...status, outboundId, traffic: callTraffic(call), failure: callFailure(call) })
+    seen.add(id); rows.push({ historyId: id, label: outbound ? '本线路外呼' : sdkInviteLabel(state), ...status, outboundId, incoming: incomingCall(call), traffic: callTraffic(call), failure: callFailure(call) })
   }
   // The server stores calls by opaque ID. Show live calls before history.
   return rows.sort((a, b) => Number(b.active) - Number(a.active) || Number(!!b.phase) - Number(!!a.phase)

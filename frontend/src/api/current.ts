@@ -1245,6 +1245,16 @@ class SimAdminCurrentAPI {
       method: 'POST', body: JSON.stringify({ expected_revision: revision, target, confirmation, confirm_charges: true }), cache: 'no-store', timeoutMs: 35000,
     })
   }
+  async answerHostedCall(lineId: string, revision: number, callId: string, sdp: string) {
+    return request<ApiResponse<unknown>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/calls/${encodeURIComponent(callId)}/answer`, {
+      method: 'POST', body: JSON.stringify({ expected_revision: revision, sdp }), cache: 'no-store', timeoutMs: 35000,
+    })
+  }
+  async rejectHostedCall(lineId: string, revision: number, callId: string) {
+    return request<ApiResponse<unknown>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/calls/${encodeURIComponent(callId)}/reject`, {
+      method: 'POST', body: JSON.stringify({ expected_revision: revision }), cache: 'no-store', timeoutMs: 35000,
+    })
+  }
   async endHostedCall(lineId: string, revision: number, callId: string) {
     return request<ApiResponse<unknown>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/calls/${encodeURIComponent(callId)}/hangup`, {
       method: 'POST', body: JSON.stringify({ expected_revision: revision }), cache: 'no-store', timeoutMs: 35000,

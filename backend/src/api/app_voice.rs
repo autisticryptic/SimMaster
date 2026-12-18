@@ -122,7 +122,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/non-3gpp/accounts/{line_id}/calls/{call_id}", get(get_call))
         .route("/api/non-3gpp/accounts/{line_id}/calls/{call_id}/answer", post(answer_call))
         .route("/api/non-3gpp/accounts/{line_id}/calls/{call_id}/hangup", post(hangup_call))
-        .route("/api/non-3gpp/accounts/{line_id}/calls/{call_id}/reject", post(hangup_call))
+        .route("/api/non-3gpp/accounts/{line_id}/calls/{call_id}/reject", post(reject_call))
         .route("/api/non-3gpp/accounts/{line_id}/trunk", get(get_call_trunk_status))
         .route("/api/non-3gpp/accounts/{line_id}/outbound/calls/prepare", post(prepare_outbound_call))
         .route("/api/non-3gpp/accounts/{line_id}/outbound/calls", post(start_outbound_call))
@@ -434,6 +434,12 @@ pub async fn hangup_call(State(manager): State<Arc<AccountManager>>, Path((line_
     let Ok(Json(request)) = request else { return failure("app_account_request_invalid"); };
     if !call_id_valid(&call_id) { return failure("app_account_request_invalid"); }
     success(StatusCode::OK, manager.hangup_call(&line_id,request.expected_revision,&call_id,now()).await)
+}
+pub async fn reject_call(State(manager): State<Arc<AccountManager>>, Path((line_id, call_id)): Path<(String,String)>,
+    request: Result<Json<RevisionRequest>, JsonRejection>) -> Response {
+    let Ok(Json(request)) = request else { return failure("app_account_request_invalid"); };
+    if !call_id_valid(&call_id) { return failure("app_account_request_invalid"); }
+    success(StatusCode::OK, manager.reject_call(&line_id,request.expected_revision,&call_id,now()).await)
 }
 pub async fn get_call_trunk_status(State(manager): State<Arc<AccountManager>>, Path(line_id): Path<String>) -> Response {
     success(StatusCode::OK, manager.call_trunk_status(&line_id).await)

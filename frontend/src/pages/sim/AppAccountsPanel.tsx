@@ -70,7 +70,10 @@ export default function AppAccountsPanel({ line, state, onLogin, onSettings }: P
           <AppCallNotificationsPane lineId={receiver.line_id} />
           {current && receiver.manual_outbound_enabled === true && <HostedDialer key={`dial:${receiver.line_id}:${receiver.revision}`} lineId={receiver.line_id} revision={receiver.revision} busy={busy || !!receiver.active_call_count} />}
           {current && receiver.trunk_outbound_enabled === true && <HostedTrunkReview key={`trunk:${receiver.line_id}:${receiver.revision}`} lineId={receiver.line_id} revision={receiver.revision} busy={busy || !!receiver.active_call_count} />}
-          {current && receiver.incoming_call_ready && <AppInviteNotificationsPane key={`${receiver.line_id}:${receiver.revision}`} lineId={receiver.line_id} enabled revision={receiver.manual_outbound_enabled || receiver.trunk_outbound_enabled ? receiver.revision : undefined} />}
+          {current && receiver.incoming_call_ready && <AppInviteNotificationsPane key={`${receiver.line_id}:${receiver.revision}`}
+            lineId={receiver.line_id} enabled busy={busy}
+            incomingRevision={receiver.incoming_answer_path === 'external_rtp' ? receiver.revision : undefined}
+            revision={receiver.manual_outbound_enabled || receiver.trunk_outbound_enabled ? receiver.revision : undefined} />}
         </>}
       </Stack>
     </Paper>
