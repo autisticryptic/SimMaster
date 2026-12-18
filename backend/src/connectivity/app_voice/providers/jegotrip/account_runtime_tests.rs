@@ -51,6 +51,30 @@ async fn normal_peer(mut peer: super::super::runtime_backend::tests::Peer) {
 }
 
 #[tokio::test]
+async fn expired_on_first_start_surfaces_on_original_revision_without_io_or_new_lease() {
+    let cert = Certificates::generate("DNS:fixture.invalid");
+    let temp = TempDatabase::new();
+    let factory = Arc::new(QueuedFactory::default());
+    let manager = AccountManager::with_factory(temp.database.clone(), factory.clone());
+    let mut initial = config(&cert.root);
+    initial.credentials.sdk.expires_at_unix_seconds = Some(120);
+    let line = manager.create(initial, 100).await.unwrap().account.line_id;
+    assert_eq!(manager.start(&line, 1, 120).await.unwrap_err(), "app_account_credential_expired");
+    let view = manager.list(120).await.unwrap().pop().unwrap();
+    assert_eq!(view.phase, "credential_expired");
+    assert_eq!(view.last_error, Some("app_account_credential_expired"));
+    assert!(!view.io_cleanup_required);
+    assert_eq!(factory.build_count(), 0);
+    assert!(!temp.database.with_conn(|c| account_runs::ownership_pending(c, &line)).unwrap());
+    let mut renewed = config(&cert.root);
+    renewed.credentials.sdk.expires_at_unix_seconds = None;
+    manager.replace(&line, 1, renewed, 121).await.unwrap();
+    let updated = manager.get(&line, 121).await.unwrap();
+    assert_eq!(updated.phase, "stopped");
+    assert_eq!(updated.last_error, None);
+}
+
+#[tokio::test]
 async fn import_list_reopen_and_crud_never_construct_backend_or_restore_ready() {
     let cert = Certificates::generate("DNS:fixture.invalid"); let temp = TempDatabase::new();
     let factory = Arc::new(QueuedFactory::default());

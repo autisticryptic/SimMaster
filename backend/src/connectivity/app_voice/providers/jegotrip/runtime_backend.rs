@@ -859,9 +859,11 @@ impl NativeHostingBackend {
             state.owners.push(owner);state.incarnations.push(incarnation);state.slot=Some(attempt.clone());attempt
         };
         let mut retirement=Retirement::new(attempt.clone());let _work=attempt.work.lock().await;
+        let mut in_bootstrap = bootstrap.is_some();
         let operation=async{
             if !attempt.scope.is_open()||lock(&attempt.state).retired{return Err(BackendFailure::Disconnected);}
             let plan=match bootstrap{Some(bootstrap)=>Some(self.bootstrap_common_original(&attempt,&captured,bootstrap).await?),None=>None};
+            in_bootstrap = false;
             if let Some(plan)=&plan {
                 *lock(&attempt.user_entry)=plan.user_entry_for(&attempt.owner,&attempt.scope,&common.router);
                 *lock(&attempt.user_entry_uid_local)=plan.user_entry_uid_local_for(&attempt.owner,&attempt.scope,&common.router);
@@ -908,7 +910,25 @@ impl NativeHostingBackend {
             if !submitted.submitted_on(&attempt.owner,&attempt.scope){return Err(BackendFailure::Disconnected);}Ok(())
         };
         let deadline=match &self.profile.common_bootstrap{Some(bootstrap)=>begin.checked_add(bootstrap.handoff_timeout).ok_or(BackendFailure::Unavailable)?.min(end),None=>end};
-        tokio::time::timeout_at(deadline.into(),operation).await.map_err(|_|BackendFailure::Disconnected)??;
+        // The outer handoff/attempt deadline can cancel the inner connect
+        // before it returns its own error. Preserve the phase without guessing
+        // a TCP/TLS cause or replacing a more precise first observation.
+        let result = tokio::time::timeout_at(deadline.into(),operation).await;
+        match result {
+            Ok(result) => result?,
+            Err(_) => {
+                if let Some((destination, bootstrap)) = &attempt.startup_traces {
+                    if in_bootstrap {
+                        if let (Some(trace), Some(scope)) = (bootstrap, &attempt.bootstrap_scope) {
+                            trace.runtime(&attempt.owner, scope, RuntimeError::Timeout);
+                        }
+                    } else {
+                        destination.runtime(&attempt.owner, &attempt.scope, RuntimeError::Timeout);
+                    }
+                }
+                return Err(BackendFailure::Disconnected);
+            }
+        }
         retirement.disarm();Ok(())
     }
     /// One matched bootstrap over the ORIGINAL Common/Router transport. Only
