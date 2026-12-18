@@ -92,6 +92,8 @@ function conversationKey(channelId: string, phoneNumber: string): string {
 
 function smsTransportInfo(transport?: string) {
   switch (transport) {
+    case 'app_voice':
+      return { label: '无忧行', color: '#1976d2' }
     case 'vowifi_ims':
       return { label: 'VoWiFi', color: '#2aae67' }
     case 'cellular_ims':
@@ -181,9 +183,10 @@ function renderHighlightedText(text: string, query: string): ReactNode {
 type SmsPageProps = {
   /** When embedded in a SIM line workbench, restrict all reads and sends to that line. */
   embeddedLineId?: string
+  receiveOnly?: boolean
 }
 
-export default function SMSPage({ embeddedLineId }: SmsPageProps = {}) {
+export default function SMSPage({ embeddedLineId, receiveOnly = false }: SmsPageProps = {}) {
   const isMobile = useMediaQuery<Theme>((theme: Theme) => theme.breakpoints.down('md'))
 
   const [messages, setMessages] = useState<SmsMessage[]>([])
@@ -220,6 +223,8 @@ export default function SMSPage({ embeddedLineId }: SmsPageProps = {}) {
   // 聊天区域滚动引用
   const chatEndRef = useRef<HTMLDivElement>(null)
   const messagesRef = useRef<SmsMessage[]>([])
+  const listGeneration = useRef(0)
+  const chatGeneration = useRef(0)
 
   const scrollToBottom = useCallback(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -235,6 +240,7 @@ export default function SMSPage({ embeddedLineId }: SmsPageProps = {}) {
   }, [scrollToBottom])
 
   const fetchMessages = useCallback(async (isBackground = false) => {
+    const generation = ++listGeneration.current
     if (!isBackground) {
       setLoading(true)
       setError(null)
@@ -245,10 +251,12 @@ export default function SMSPage({ embeddedLineId }: SmsPageProps = {}) {
         offset: 0,
         channel_id: selectedChannelId || undefined,
       })
+      if (generation !== listGeneration.current) return
       if (response.status === 'ok' && response.data) {
-        messagesRef.current = response.data.messages
-        setMessages(response.data.messages)
-        setConversations(buildConversations(response.data.messages))
+        const rows = receiveOnly ? response.data.messages.filter(m => m.line_id === embeddedLineId && m.transport === 'app_voice' && m.direction === 'incoming') : response.data.messages
+        messagesRef.current = rows
+        setMessages(rows)
+        setConversations(buildConversations(rows))
       } else {
         if (!isBackground) setError(response.message)
       }
@@ -261,7 +269,7 @@ export default function SMSPage({ embeddedLineId }: SmsPageProps = {}) {
     } finally {
       if (!isBackground) setLoading(false)
     }
-  }, [selectedChannelId])
+  }, [selectedChannelId, embeddedLineId, receiveOnly])
 
   const fetchConversation = useCallback(async (
     phone: string,
@@ -269,6 +277,8 @@ export default function SMSPage({ embeddedLineId }: SmsPageProps = {}) {
     scrollTargetId?: number,
     isBackground = false,
   ) => {
+    const generation = ++chatGeneration.current
+    if (receiveOnly && channelId !== embeddedLineId) return
     if (!isBackground) {
       setConversationLoading(true)
     }
@@ -279,7 +289,8 @@ export default function SMSPage({ embeddedLineId }: SmsPageProps = {}) {
         channel_id: channelId || undefined,
       })
       if (response.status === 'ok' && response.data) {
-        const sorted = [...response.data.messages].sort(compareSmsChronological)
+        if (generation !== chatGeneration.current) return
+        const sorted = response.data.messages.filter(m => !receiveOnly || (m.line_id === embeddedLineId && m.phone_number === phone && m.direction === 'incoming' && m.transport === 'app_voice')).sort(compareSmsChronological)
         setConversationMessages(sorted)
         if (!isBackground) {
           setTimeout(() => {
@@ -292,6 +303,7 @@ export default function SMSPage({ embeddedLineId }: SmsPageProps = {}) {
         }
       }
     } catch {
+      if (generation !== chatGeneration.current) return
       const localMsgs = messagesRef.current.filter((m) => (
         m.phone_number === phone && (!channelId || smsChannelId(m) === channelId)
       ))
@@ -311,7 +323,7 @@ export default function SMSPage({ embeddedLineId }: SmsPageProps = {}) {
         setConversationLoading(false)
       }
     }
-  }, [scrollToBottom, scrollToMessage, selectedChannelId])
+  }, [scrollToBottom, scrollToMessage, selectedChannelId, receiveOnly, embeddedLineId])
 
   const fetchStats = useCallback(async () => {
     try {
@@ -325,6 +337,7 @@ export default function SMSPage({ embeddedLineId }: SmsPageProps = {}) {
   }, [selectedChannelId])
 
   const fetchLines = useCallback(async () => {
+    if (receiveOnly) return
     try {
       const response = await api.getCellularImsLines()
       const nextLines = response.data ?? []
@@ -348,7 +361,7 @@ export default function SMSPage({ embeddedLineId }: SmsPageProps = {}) {
     } catch (err) {
       console.warn('Failed to load modem lines:', err)
     }
-  }, [embeddedLineId])
+  }, [embeddedLineId, receiveOnly])
 
   useEffect(() => {
     if (!embeddedLineId) return
@@ -362,6 +375,33 @@ export default function SMSPage({ embeddedLineId }: SmsPageProps = {}) {
   }, [embeddedLineId])
 
   useEffect(() => {
+    if (receiveOnly) {
+      let active = true
+      let timer: number | undefined
+      let epoch = 0
+      const refresh = async (background: boolean) => {
+        if (!active || document.hidden) return
+        const version = ++epoch
+        await Promise.all([fetchMessages(background), fetchStats()])
+        if (!active || document.hidden || version !== epoch) return
+        if (selectedConversation) await fetchConversation(phoneNumber, selectedConversationChannelId, undefined, true)
+        if (active && !document.hidden && version === epoch) timer = window.setTimeout(() => void refresh(true), 10_000)
+      }
+      const reset = () => {
+        window.clearTimeout(timer)
+        listGeneration.current++
+        chatGeneration.current++
+        if (document.hidden) {
+          messagesRef.current = []
+          setMessages([]); setConversations([]); setConversationMessages([])
+          setSelectedConversation(null); setSelectedConversationChannelId(''); setPhoneNumber('')
+          setDeleteTarget(null); setSelectedMessageIds(new Set()); setSelectedConversationPhones(new Set())
+        } else void refresh(false)
+      }
+      document.addEventListener('visibilitychange', reset)
+      void refresh(false)
+      return () => { active = false; window.clearTimeout(timer); document.removeEventListener('visibilitychange', reset) }
+    }
     const eventSource = api.openAppEventStream({ lineId: embeddedLineId || undefined })
     let fallbackTimer: number | undefined
     let refreshDebounce: number | undefined
@@ -429,13 +469,14 @@ export default function SMSPage({ embeddedLineId }: SmsPageProps = {}) {
     selectedConversationChannelId,
     selectedChannelId,
     embeddedLineId,
+    receiveOnly,
   ])
 
   const channelById = useMemo(() => new Map(
     smsChannels.map((channel) => [channel.id, channel]),
   ), [smsChannels])
   const selectedChannel = selectedChannelId ? channelById.get(selectedChannelId) : undefined
-  const channelCannotSend = Boolean(selectedChannel && selectedChannel.kind !== 'modem_line')
+  const channelCannotSend = receiveOnly || Boolean(selectedChannel && selectedChannel.kind !== 'modem_line')
 
   const selectChannel = (channelId: string) => {
     setSelectedChannelId(channelId)
@@ -962,11 +1003,11 @@ export default function SMSPage({ embeddedLineId }: SmsPageProps = {}) {
             </>
           ) : (
             <>
-              <Tooltip title="新建对话">
+              {!receiveOnly && <Tooltip title="新建对话">
                 <IconButton size="small" color="primary" onClick={() => setNewChatDialogOpen(true)}>
                   <Add />
                 </IconButton>
-              </Tooltip>
+              </Tooltip>}
               <Tooltip title="刷新">
                 <IconButton size="small" color="primary" onClick={() => void fetchMessages()} disabled={loading}>
                   <Refresh />
@@ -1035,7 +1076,7 @@ export default function SMSPage({ embeddedLineId }: SmsPageProps = {}) {
       {loading && conversations.length === 0 ? (
         <Box display="flex" justifyContent="center" py={4}><CircularProgress /></Box>
       ) : conversations.length === 0 ? (
-        <Box p={2}><Alert severity="info">暂无对话，点击 + 开始新对话</Alert></Box>
+        <Box p={2}><Alert severity="info">{receiveOnly ? '此线路暂无短信' : '暂无对话，点击 + 开始新对话'}</Alert></Box>
       ) : visibleConversations.length === 0 ? (
         <Box p={2}><Alert severity="info">未找到匹配的对话</Alert></Box>
       ) : (
@@ -1168,7 +1209,7 @@ export default function SMSPage({ embeddedLineId }: SmsPageProps = {}) {
           <Box display="flex" justifyContent="center" py={4}><CircularProgress /></Box>
         ) : conversationMessages.length === 0 ? (
           <Box display="flex" justifyContent="center" alignItems="center" height="100%">
-            <Typography color="text.secondary">开始发送第一条消息</Typography>
+            <Typography color="text.secondary">{receiveOnly ? '暂无短信' : '开始发送第一条消息'}</Typography>
           </Box>
         ) : (
           <>
@@ -1283,14 +1324,7 @@ export default function SMSPage({ embeddedLineId }: SmsPageProps = {}) {
         )}
       </Box>
 
-      <Box
-        sx={{
-          p: 2,
-          borderTop: 1,
-          borderColor: 'divider',
-          bgcolor: 'background.paper',
-        }}
-      >
+      {!receiveOnly && <Box sx={{ p: 2, borderTop: 1, borderColor: 'divider', bgcolor: 'background.paper' }}>
         <Box display="grid" gridTemplateColumns={embeddedLineId ? 'minmax(0, 1fr)' : { xs: '1fr', md: '230px minmax(0, 1fr)' }} gap={1} alignItems="start">
           {!embeddedLineId && <ModemLineSelector
               lines={cellularImsLines}
@@ -1335,7 +1369,7 @@ export default function SMSPage({ embeddedLineId }: SmsPageProps = {}) {
             ? '当前通道仅用于查看归档，尚未接入短信发送运行时'
             : `${content.length} 字符 · ${selectedLineId ? '' : '未选择发送线路 · '}Enter 发送，Shift+Enter 换行`}
         </Typography>
-      </Box>
+      </Box>}
     </Box>
   )
 
@@ -1343,10 +1377,10 @@ export default function SMSPage({ embeddedLineId }: SmsPageProps = {}) {
     <Box sx={{ height: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', p: 4 }}>
       <SmsIcon sx={{ fontSize: 64, color: 'text.secondary', mb: 2 }} />
       <Typography variant="h6" color="text.secondary" gutterBottom>
-        选择一个对话开始聊天
+        {receiveOnly ? '选择对话查看短信' : '选择一个对话开始聊天'}
       </Typography>
       <Typography variant="body2" color="text.secondary">
-        或点击左上角 + 开始新对话
+        {receiveOnly ? '此线路仅接收短信' : '或点击左上角 + 开始新对话'}
       </Typography>
     </Box>
   )
@@ -1385,7 +1419,7 @@ export default function SMSPage({ embeddedLineId }: SmsPageProps = {}) {
         </Tabs>
       </Box>}
 
-      {embeddedLineId && <Box display="flex" justifyContent="flex-end" mb={1}>
+      {embeddedLineId && !receiveOnly && <Box display="flex" justifyContent="flex-end" mb={1}>
         <Tooltip title="短信路径策略">
           <IconButton size="small" onClick={() => setPathPolicyOpen(true)}>
             <Settings />
@@ -1465,11 +1499,11 @@ export default function SMSPage({ embeddedLineId }: SmsPageProps = {}) {
           <Button onClick={handleStartNewChat} variant="contained">开始对话</Button>
         </DialogActions>
       </Dialog>
-      <SmsPathPolicyDialog
+      {!receiveOnly && <SmsPathPolicyDialog
         open={pathPolicyOpen}
         lineId={selectedLineId}
         onClose={() => setPathPolicyOpen(false)}
-      />
+      />}
     </Box>
   )
 }

@@ -179,6 +179,18 @@ pub fn create(conn: &Connection, id: &str, config: &AccountConfig, now: u64)
 
 pub fn replace(conn: &Connection, id: &str, expected_revision: u64, config: &AccountConfig, now: u64)
     -> Result<AccountMetadata, &'static str> {
+    replace_checked(conn, id, expected_revision, config, now, false)
+}
+
+// Only the settings editor can make an identity-preserving change. General
+// account replacement must never inherit a different receiver's cursor.
+pub(super) fn replace_settings(conn: &Connection, id: &str, expected_revision: u64, config: &AccountConfig, now: u64)
+    -> Result<AccountMetadata, &'static str> {
+    replace_checked(conn, id, expected_revision, config, now, true)
+}
+
+fn replace_checked(conn: &Connection, id: &str, expected_revision: u64, config: &AccountConfig, now: u64,
+    preserve_cursor: bool) -> Result<AccountMetadata, &'static str> {
     check_id(id)?;
     let expected = check_revision(expected_revision)?;
     let tx = immediate(conn)?;
@@ -194,6 +206,11 @@ pub fn replace(conn: &Connection, id: &str, expected_revision: u64, config: &Acc
         params![revision, private.as_slice(), time, id, expected],
     ).map_err(|_| STORAGE)?;
     if changed != 1 { return Err(CONFLICT); }
+    if preserve_cursor {
+        if super::account_runs::ownership_pending(&tx, id)? { return Err("app_account_stop_before_replace"); }
+        tx.execute("UPDATE app_voice_offline_cursors SET revision=?1 WHERE line_id=?2 AND revision=?3",
+            params![revision, id, expected]).map_err(|_| STORAGE)?;
+    }
     let metadata = metadata(&tx, id)?.ok_or(STORAGE)?;
     tx.commit().map_err(|_| STORAGE)?;
     Ok(metadata)

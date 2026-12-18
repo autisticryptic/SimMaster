@@ -392,6 +392,23 @@ export interface AppCallNotificationStatus {
   attempts: number
   expires_at: number
 }
+export interface HostedReconnect { max_attempts: number; initial_delay_ms: number; max_delay_ms: number }
+export interface HostedLineSettings {
+  line_id: string
+  revision: number
+  offline_reception: boolean
+  cleanup_on_disconnect: boolean
+  reconnect: HostedReconnect | null
+  media_configured: boolean
+  call_notifications: boolean
+  trunk: TrunkProfileConfig
+  secret_set: boolean
+}
+export type HostedChange =
+  | { kind: 'automation'; offline_reception: boolean; cleanup_on_disconnect: boolean; reconnect: HostedReconnect | null }
+  | { kind: 'call_notifications'; enabled: boolean }
+  | { kind: 'trunk'; trunk: TrunkProfileConfig; media?: unknown }
+
 export interface AppAccountView {
   line_id: string
   provider_id: string
@@ -1262,8 +1279,14 @@ class SimAdminCurrentAPI {
     })
   }
 
-  async getHostedSms(lineId: string, signal?: AbortSignal) {
-    return request<ApiResponse<unknown>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/messages?limit=20`, { cache: 'no-store', timeoutMs: 10000, signal })
+  async getHostedSettings(lineId: string) {
+    return request<ApiResponse<HostedLineSettings>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/settings`, { cache: 'no-store', timeoutMs: 10000 })
+  }
+
+  async saveHostedSettings(lineId: string, revision: number, change: HostedChange) {
+    return request<ApiResponse<HostedLineSettings>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/settings`, {
+      method: 'PUT', body: JSON.stringify({ expected_revision: revision, change }), timeoutMs: 15000,
+    })
   }
 
   async getAppCallNotifications(lineId: string) {
@@ -1390,7 +1413,7 @@ class SimAdminCurrentAPI {
     if (params?.direction) query.append('direction', params.direction)
     if (params?.channel_id) query.append('channel_id', params.channel_id)
     const queryStr = query.toString() ? `?${query.toString()}` : ''
-    return request<ApiResponse<SmsListResponse>>(`/sms/list${queryStr}`)
+    return request<ApiResponse<SmsListResponse>>(`/sms/list${queryStr}`, { cache: 'no-store', timeoutMs: 15000 })
   }
 
   async getSmsConversation(params: SmsConversationRequest) {
@@ -1398,7 +1421,7 @@ class SimAdminCurrentAPI {
     query.append('phone_number', params.phone_number)
     if (params.limit) query.append('limit', params.limit.toString())
     if (params.channel_id) query.append('channel_id', params.channel_id)
-    return request<ApiResponse<SmsListResponse>>(`/sms/conversation?${query.toString()}`)
+    return request<ApiResponse<SmsListResponse>>(`/sms/conversation?${query.toString()}`, { cache: 'no-store', timeoutMs: 15000 })
   }
 
   async getSmsChannels() {
@@ -1407,7 +1430,7 @@ class SimAdminCurrentAPI {
 
   async getSmsStats(channelId?: string) {
     const query = channelId ? `?channel_id=${encodeURIComponent(channelId)}` : ''
-    return request<ApiResponse<SmsStats>>(`/sms/stats${query}`)
+    return request<ApiResponse<SmsStats>>(`/sms/stats${query}`, { cache: 'no-store', timeoutMs: 10000 })
   }
 
   openAppEventStream(params?: { lineId?: string; afterId?: number }) {

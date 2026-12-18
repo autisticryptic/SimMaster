@@ -10,6 +10,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use crate::connectivity::app_voice::providers::jegotrip::account_runtime::line_settings::SettingsChange;
 use crate::{
     api::models::ApiResponse,
     connectivity::app_voice::providers::jegotrip::{account_config::AccountConfig, account_runtime::AccountManager, app_login::{AppLoginManager, LoginRequest, JegotripLoginRequest, ConfigurationWriteRequest, AppVersionWriteRequest, DeviceIdentityWriteRequest}, PROVIDER_ID},
@@ -26,6 +27,9 @@ pub struct ReplaceAccountRequest { expected_revision: u64, config: AccountConfig
 #[derive(Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RevisionRequest { expected_revision: u64 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LineSettingsRequest { expected_revision: u64, change: SettingsChange }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AnswerCallRequest { expected_revision: u64, sdp: String }
@@ -101,6 +105,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/non-3gpp/accounts/{line_id}", get(get_account).put(replace_account).delete(delete_account))
         .route("/api/non-3gpp/accounts/{line_id}/start", post(start_account))
         .route("/api/non-3gpp/accounts/{line_id}/stop", post(stop_account))
+        .route("/api/non-3gpp/accounts/{line_id}/settings", get(get_line_settings).put(change_line_settings))
         .route("/api/non-3gpp/accounts/{line_id}/inbox", get(get_inbox))
         .route("/api/non-3gpp/accounts/{line_id}/messages", get(get_messages))
         .route("/api/non-3gpp/accounts/{line_id}/notifications", get(get_notifications))
@@ -480,6 +485,15 @@ pub async fn reserved_outbound_message(State(manager): State<Arc<AccountManager>
     let Ok(Json(request)) = request else { return failure("app_account_request_invalid"); };
     if request.target.trim().is_empty() || request.target.len()>128 || request.body.is_empty() || request.body.len()>16_384 { return failure("app_account_request_invalid"); }
     success(StatusCode::OK, manager.reserve_outbound(&line_id,request.expected_revision))
+}
+
+async fn get_line_settings(State(manager): State<Arc<AccountManager>>, Path(line_id): Path<String>) -> Response {
+    success(StatusCode::OK, manager.line_settings(&line_id))
+}
+async fn change_line_settings(State(manager): State<Arc<AccountManager>>, Path(line_id): Path<String>,
+    request: Result<Json<LineSettingsRequest>, JsonRejection>) -> Response {
+    let Ok(Json(request)) = request else { return failure("app_account_request_invalid"); };
+    success(StatusCode::OK, manager.change_line_settings(&line_id, request.expected_revision, request.change, now()).await)
 }
 
 pub async fn start_account(State(manager): State<Arc<AccountManager>>, Path(line_id): Path<String>,

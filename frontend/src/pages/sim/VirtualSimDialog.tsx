@@ -5,7 +5,6 @@ import {
 } from '@mui/material'
 import { api, type Non3gppProviderView, type VirtualSimProfileView } from '../../api/current'
 import AppAccountLoginPane from './AppAccountLoginPane'
-import JegotripConfigurationDialog from './JegotripConfigurationDialog'
 
 interface Props {
   open: boolean
@@ -57,8 +56,6 @@ export default function VirtualSimDialog({ open, onClose, onSaved, onAppSaved, i
   const [accessKind, setAccessKind] = useState<AccessKind>('five_codes')
   const [draft, setDraft] = useState<Draft>(emptyDraft)
   const [providers, setProviders] = useState<Non3gppProviderView[]>([])
-  const [settingsOpen, setSettingsOpen] = useState(false)
-  const [settingsRevision, setSettingsRevision] = useState(0)
 
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -139,7 +136,7 @@ export default function VirtualSimDialog({ open, onClose, onSaved, onAppSaved, i
               onChange={(event) => setAccessKind(event.target.value === 'app_voice' ? 'app_voice' : 'five_codes')}
             >
               <MenuItem value="five_codes">五码（虚拟 SIM）</MenuItem>
-              <MenuItem value="app_voice">{providers.find((provider) => provider.id === 'app_voice')?.label ?? '无忧行'}（账号登录）</MenuItem>
+              <MenuItem value="app_voice">无忧行</MenuItem>
               {providers.filter((provider) => provider.id !== 'app_voice').map((provider) => (
                 <MenuItem key={provider.id} value={`provider:${provider.id}`} disabled>
                   {provider.label}（接口已预留，未接入）
@@ -228,12 +225,7 @@ export default function VirtualSimDialog({ open, onClose, onSaved, onAppSaved, i
           </Box>
 
           {error ? <Alert severity="error">{error}</Alert> : null}
-          </> : <>
-            <Button variant="outlined" size="small" sx={{ alignSelf: 'flex-start' }} onClick={() => setSettingsOpen(true)}>无忧行安装配置</Button>
-            <JegotripConfigurationDialog open={open && settingsOpen} onClose={() => setSettingsOpen(false)}
-              onSaved={() => { setSettingsRevision(v => v + 1); onAppSaved?.() }} />
-            <AppAccountLoginPane key={settingsRevision} open={open} onCreated={onAppSaved} />
-          </>}
+          </> : open && <AppAccountLoginPane open lineSetup onCreated={onAppSaved} />}
         </Stack>
       </DialogContent>
       <DialogActions>

@@ -8,7 +8,7 @@ import JegotripConfigurationDialog from '../../src/pages/sim/JegotripConfigurati
 export function Fixture() {
   const [configurationOpen, setConfigurationOpen] = useState(false)
   return <Container maxWidth="md" sx={{ py: 2 }}>
-    <AppAccountLoginPane open />
+    <AppAccountLoginPane open lineSetup={false} />
     <Button onClick={() => setConfigurationOpen(true)}>无忧行安装配置</Button>
     <JegotripConfigurationDialog open={configurationOpen} onClose={() => setConfigurationOpen(false)} onSaved={() => undefined} />
   </Container>
