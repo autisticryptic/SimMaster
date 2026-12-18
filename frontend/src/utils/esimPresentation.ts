@@ -30,7 +30,7 @@ export function profileDeleteBlockReason(profile: EsimProfile) {
 
 export function profileStateLabel(profile: EsimProfile) {
   if (esimProfileActive(profile)) return '已启用'
-  return ['disabled', 'inactive', '0'].includes(profile.state.trim().toLowerCase()) ? '已禁用' : '状态未知'
+  return ['disabled', 'inactive', '0', 'false'].includes(profile.state.trim().toLowerCase()) ? '已禁用' : '状态未知'
 }
 
 export function parseLpaCode(code: string): EsimDownloadRequest | null {

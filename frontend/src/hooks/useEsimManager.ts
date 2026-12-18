@@ -15,7 +15,7 @@ function getManager(lineId: string) {
     manager = createEsimManager(lineId, {
       status: async () => requireData(await api.getEsimLpacStatus()),
       euicc: async (id, force) => requireData(await api.getEsimEuicc(id, force)),
-      profiles: async (id) => requireData(await api.getEsimProfiles(id)).profiles,
+      profiles: async (id, cardOnly) => requireData(cardOnly ? await api.getEsimProfiles(id, true) : await api.getEsimProfiles(id)).profiles,
       progress: async (id) => requireData(await api.getBasebandRestartStatus(id)),
       enable: async (id, iccid) => requireData(await api.enableEsimProfile(id, iccid)),
       rename: async (id, iccid, name) => requireData(await api.renameEsimProfile(id, iccid, name)),

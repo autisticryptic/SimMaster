@@ -616,9 +616,10 @@ class SimAdminCurrentAPI {
     })
   }
 
-  async getEsimProfiles(lineId: string) {
-    return request<ApiResponse<EsimProfilesResponse>>(modemLinePath(lineId, '/esim/profiles'), {
-      timeoutMs: 30000,
+  async getEsimProfiles(lineId: string, cardOnly = false) {
+    const suffix = cardOnly ? '/esim/profiles?card_only=true' : '/esim/profiles'
+    return request<ApiResponse<EsimProfilesResponse>>(modemLinePath(lineId, suffix), {
+      timeoutMs: 30000, cache: 'no-store',
     })
   }
 
@@ -720,7 +721,7 @@ class SimAdminCurrentAPI {
   }
 
   async getBasebandRestartStatus(lineId: string) {
-    return request<ApiResponse<BasebandRestartResponse>>(modemLinePath(lineId, '/baseband/restart/status'), { timeoutMs: 10000 })
+    return request<ApiResponse<BasebandRestartResponse>>(modemLinePath(lineId, '/baseband/restart/status'), { timeoutMs: 10000, cache: 'no-store' })
   }
 
   async restartService() {

@@ -870,10 +870,17 @@ pub async fn get_cached_esim_profiles_handler(State(app): State<AppState>) -> im
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct EsimProfilesQuery {
+    #[serde(default)]
+    card_only: bool,
+}
+
 /// GET /api/modem/lines/{line_id}/esim/profiles
 pub async fn get_esim_profiles_handler(
     State(app): State<AppState>,
     Path(line_id): Path<String>,
+    Query(query): Query<EsimProfilesQuery>,
 ) -> impl IntoResponse {
     let line = match resolve_line_esim_gate(&app, &line_id, false).await {
         Ok((line, _)) => line,
@@ -882,6 +889,12 @@ pub async fn get_esim_profiles_handler(
     match app.esim_supervisor.get_profiles_for_line(&line_id).await {
         Ok(mut data) => {
             hydrate_profiles_from_cache(&app.database, &mut data.profiles);
+            // The switch preflight and readback need live eUICC state, not two
+            // extra modem queries while MM is re-enumerating. Cached metadata
+            // never supplies `state` or policy. Don't persist partial results.
+            if query.card_only {
+                return (StatusCode::OK, Json(ApiResponse::success_with_message("Success", data)));
+            }
             let binding = line.binding();
             if binding.present && !binding.modem_path.is_empty() {
                 match tokio::time::timeout(

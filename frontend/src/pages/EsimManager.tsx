@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Alert, Box, Button, Chip, CircularProgress, Dialog, DialogActions, DialogContent, DialogContentText, DialogTitle, IconButton, LinearProgress, Paper, Snackbar, Stack, TextField, Typography } from '@mui/material'
 import { ContentCopy, Memory } from '@mui/icons-material'
 import jsQR from 'jsqr'
@@ -14,6 +14,15 @@ import type { EsimDownloadRequest, EsimProfile } from '../api/types'
 type ManagerState = ReturnType<typeof useEsimManager>
 type ProfileDialog = { type: 'details' | 'rename' | 'switch' | 'delete'; iccid: string }
 const EMPTY_DOWNLOAD: EsimDownloadRequest = { smdp: '', matching_id: '', confirmation_code: '', imei: '' }
+
+function SwitchElapsed({ started }: { started: number }) {
+  const [seconds, setSeconds] = useState(() => Math.max(0, Math.floor((Date.now() - started) / 1000)))
+  useEffect(() => {
+    const timer = window.setInterval(() => setSeconds(Math.max(0, Math.floor((Date.now() - started) / 1000))), 1000)
+    return () => window.clearInterval(timer)
+  }, [started])
+  return <Typography variant="caption" color="text.secondary" component="span">已等待 {seconds} 秒</Typography>
+}
 
 function ProfileDetails({ profile, defaultSmdp }: { profile: EsimProfile; defaultSmdp: string }) {
   const carrier = formatCarrierName(profile.mcc, profile.mnc)
@@ -118,7 +127,10 @@ export function EsimProfileManager({ state, disabled = false, visible = true }: 
       {loading && <LinearProgress aria-label="正在读取 eSIM" sx={{ mb: 1.5 }} />}
       {error && <Alert severity="warning" sx={{ mb: 1.5 }}>{error}</Alert>}
       {needsRefresh && <Alert severity="warning" sx={{ mb: 1.5 }}>请先刷新确认当前状态，勿连续重复提交。</Alert>}
-      {operation && <Alert severity="info" sx={{ mb: 1.5 }}>{switchStage || '正在执行 eSIM 操作，请勿重复提交…'}</Alert>}
+      {operation && <Alert severity="info" sx={{ mb: 1.5 }}>{switchStage || '正在执行 eSIM 操作，请勿重复提交…'}
+        {state.switchStartedAt !== null && !dialog && <> · <SwitchElapsed started={state.switchStartedAt} /></>}
+      </Alert>}
+      {disabled && !busy && <Alert severity="info" sx={{ mb: 1.5 }}>当前线路离线或正在配置，恢复后可切换。</Alert>}
       {(lpac?.usable || euicc) && <>
         <Box data-testid="esim-summary" display="grid" gridTemplateColumns="repeat(2, minmax(0, 1fr))" gap={1.25} mb={2}>
           <Paper data-testid="esim-eid-card" variant="outlined" sx={{ p: 1.25, minWidth: 0 }}>
@@ -178,10 +190,11 @@ export function EsimProfileManager({ state, disabled = false, visible = true }: 
           <TextField fullWidth autoFocus label={`请输入 ${CONFIRM_DELETE_PROFILE}`} value={confirmation} disabled={busy} onChange={(event) => setConfirmation(event.target.value)} />
         </>}
         {busy && <Box role="status" display="flex" alignItems="center" gap={1} mt={2}><CircularProgress size={18} /><Typography variant="body2">{switchStage || '正在处理…'}</Typography></Box>}
+        {state.switchStartedAt !== null && <SwitchElapsed started={state.switchStartedAt} />}
         {dialog?.type === 'switch' && !busy && unavailable && <Alert severity="warning" sx={{ mt: 1 }}>当前线路不可操作，请关闭弹窗后刷新确认。</Alert>}
       </DialogContent>
       <DialogActions>
-        <Button disabled={busy} onClick={() => setDialog(null)}>{dialog?.type === 'details' ? '关闭' : '取消'}</Button>
+        <Button disabled={busy && operation !== 'switch'} onClick={() => setDialog(null)}>{operation === 'switch' ? '后台等待' : dialog?.type === 'details' ? '关闭' : '取消'}</Button>
         {dialog?.type !== 'details' && <Button variant="contained" color={dialog?.type === 'delete' ? 'error' : 'primary'} onClick={() => void confirmProfileAction()} disabled={unavailable || !selected || (dialog?.type === 'rename' && !rename.trim()) || (dialog?.type === 'delete' && (confirmation !== CONFIRM_DELETE_PROFILE || Boolean(selected && profileDeleteBlockReason(selected)))) || (dialog?.type === 'switch' && Boolean(selected && esimSwitchBlockReason(selected, profiles)))}>
           {dialog?.type === 'delete' ? '确认删除' : dialog?.type === 'switch' ? '确认切换' : '保存'}
         </Button>}

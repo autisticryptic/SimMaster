@@ -10,6 +10,7 @@ async function setup(page: Page, euiccOverrides: Record<string, unknown> = {}) {
   let releaseEnable: (() => void) | undefined
   let blockEnable = false
   let loseEnableReply = false
+  const cardOnly: (string | null)[] = []
   // Deny all non-local requests and fully intercept every API, including unknown
   // ones, so this suite can never mutate host/device/IMS state.
   await page.route('**/*', async (route) => {
@@ -25,7 +26,10 @@ async function setup(page: Page, euiccOverrides: Record<string, unknown> = {}) {
     const lineId = url.pathname.match(/\/lines\/([^/]+)/)?.[1] || 'line-a'
     if (url.pathname.endsWith('/esim/euicc')) return respond({ eid: EID, manufacturer: lineId === 'line-a' ? 'Thales' : '', memory_available_kb: 192, raw: { EuiccConfiguredAddresses: { defaultDpAddress: 'default.example' } }, ...euiccOverrides })
     if (/restart.*status|restart-status/.test(url.pathname)) return respond({ running: false, steps: [] })
-    if (url.pathname.endsWith('/esim/profiles') && method === 'GET') return respond({ profiles: byLine[lineId] })
+    if (url.pathname.endsWith('/esim/profiles') && method === 'GET') {
+      cardOnly.push(url.searchParams.get('card_only'))
+      return respond({ profiles: byLine[lineId] })
+    }
     if (url.pathname.endsWith('/rename')) {
       const iccid = url.pathname.split('/').at(-2)
       byLine[lineId] = byLine[lineId].map((profile) => profile.iccid === iccid ? { ...profile, name: (body as { name: string }).name } : profile)
@@ -44,8 +48,26 @@ async function setup(page: Page, euiccOverrides: Record<string, unknown> = {}) {
   })
   await page.goto('/e2e/fixtures/esim.html')
   await expect(page.getByTestId('esim-profile-card')).toHaveCount(6)
-  return { requests, blockSwitch: () => { blockEnable = true }, releaseSwitch: () => releaseEnable?.(), loseReply: () => { loseEnableReply = true } }
+  return { requests, cardOnly, blockSwitch: () => { blockEnable = true }, releaseSwitch: () => releaseEnable?.(), loseReply: () => { loseEnableReply = true } }
 }
+
+test('slow switch can continue in the background with the same single submission and card-only reads', async ({ page }) => {
+  const fixture = await setup(page)
+  fixture.blockSwitch()
+  const card = page.getByTestId('esim-profile-card').nth(1)
+  await card.getByRole('button', { name: '切换', exact: true }).click()
+  await page.getByRole('button', { name: '确认切换' }).click()
+  await expect.poll(() => fixture.requests.filter(r => r.path.endsWith('/enable')).length).toBe(1)
+  await expect(page.getByRole('dialog')).toContainText('已等待')
+  await page.getByRole('button', { name: '后台等待' }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(card.getByRole('button', { name: '切换', exact: true })).toBeDisabled()
+  await expect(page.getByText(/正在等待线路释放并提交切换/)).toBeVisible()
+  fixture.releaseSwitch()
+  await expect(card).toContainText('已启用')
+  expect(fixture.requests.filter(r => r.path.endsWith('/enable'))).toHaveLength(1)
+  expect(fixture.cardOnly).toEqual([null, 'true', 'true'])
+})
 
 test('switch with lost HTTP reply verifies the new profile without replaying the write', async ({ page }) => {
   const fixture = await setup(page)
