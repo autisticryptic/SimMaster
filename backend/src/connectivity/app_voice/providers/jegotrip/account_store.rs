@@ -182,8 +182,8 @@ pub fn replace(conn: &Connection, id: &str, expected_revision: u64, config: &Acc
     replace_checked(conn, id, expected_revision, config, now, false)
 }
 
-// Only the settings editor can make an identity-preserving change. General
-// account replacement must never inherit a different receiver's cursor.
+// Used for line settings and verified same-identity renewal. General account
+// replacement must never inherit a different receiver's cursor.
 pub(super) fn replace_settings(conn: &Connection, id: &str, expected_revision: u64, config: &AccountConfig, now: u64)
     -> Result<AccountMetadata, &'static str> {
     replace_checked(conn, id, expected_revision, config, now, true)

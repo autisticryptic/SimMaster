@@ -251,7 +251,22 @@ async fn missing_callback_has_a_bounded_deadline_and_late_success_cannot_revive_
     let owner = controller.start(100).await.unwrap();
     controller.tick(101, Instant::now() + Duration::from_secs(31));
     assert_eq!(controller.phase(), Phase::Disconnected);
+    assert_eq!(controller.callback_timeout(), Some("app_account_sdk_reply_timeout"));
     assert!(!controller.on_callback(&owner, Callback::SdkLogin { success: true }, 101).await.unwrap());
+}
+
+#[tokio::test]
+async fn missing_hosting_ack_is_distinct_from_login_timeout_and_clears_on_stop() {
+    let mut controller = HostingController::new("line-a".into(), Some(MockBackend::new(false)));
+    controller.import(imported(), 100).unwrap();
+    let owner = controller.start(100).await.unwrap();
+    assert!(controller.on_callback(&owner, Callback::SdkLogin { success: true }, 100).await.unwrap());
+    controller.tick(101, Instant::now() + Duration::from_secs(31));
+    assert_eq!(controller.phase(), Phase::Disconnected);
+    assert_eq!(controller.callback_timeout(), Some("app_account_hosting_reply_timeout"));
+    assert!(!controller.on_callback(&owner, Callback::HostingAck { success: true }, 101).await.unwrap());
+    controller.stop().await.unwrap();
+    assert_eq!(controller.callback_timeout(), None);
 }
 
 #[tokio::test]
@@ -372,6 +387,7 @@ async fn expiry_wins_over_callback_timeout_and_repeated_ticks_do_not_change_it()
     let owner = controller.session.current_owner();
     controller.tick(201, Instant::now() + Duration::from_secs(60));
     assert_eq!(controller.phase(), Phase::CredentialExpired);
+    assert_eq!(controller.callback_timeout(), None);
     assert_eq!(controller.session.current_owner(), owner);
 }
 

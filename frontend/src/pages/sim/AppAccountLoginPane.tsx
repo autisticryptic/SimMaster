@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Alert, Button, Checkbox, CircularProgress, Divider, FormControlLabel, MenuItem, Stack, TextField, Typography } from '@mui/material'
-import { api, type AppLoginAttempt, type AppLoginSetup, type JegotripAppVersionView } from '../../api/current'
+import { api, type AppLoginAttempt, type AppLoginSetup, type JegotripAppVersionView, type JegotripLoginInput } from '../../api/current'
 import { appBusinessLabel, appLoginError, jegotripLoginInput, appLoginNeedsPolling, appLoginPhase, canSubmitJegotripLogin, emptyAppLoginDraft, validJegotripDeviceId, validPhoneAppUuid, deviceTrustQueryLabel, deviceSyncLabel, callForwardingQueryLabel, localReceiverTaskLabel, type AppLoginDraft } from '../../policies/appLogin'
 import JegotripCommunicationInput from './JegotripCommunicationInput'
 import { communicationObservationLabel, communicationStatusLines, isCommunicationAction } from '../../policies/communicationOps'
@@ -12,7 +12,9 @@ import JegotripConfigurationDialog from './JegotripConfigurationDialog'
 
 const emptyDraft = emptyAppLoginDraft
 
-export default function AppAccountLoginPane({ open, onCreated, lineSetup = true }: { open: boolean; onCreated?: () => void; lineSetup?: boolean }) {
+export default function AppAccountLoginPane({ open, onCreated, lineSetup = true, target }: {
+  open: boolean; onCreated?: () => void; lineSetup?: boolean; target?: JegotripLoginInput['line_target']
+}) {
   const [draft, setDraft] = useState<AppLoginDraft>(emptyDraft)
   const [setup, setSetup] = useState<AppLoginSetup | null>(null)
   const [appVersion, setAppVersion] = useState<JegotripAppVersionView | null>(null)
@@ -44,8 +46,9 @@ export default function AppAccountLoginPane({ open, onCreated, lineSetup = true 
     setAttempt(null); setSubmitting(false); setError(null); setSetup(null); setBackupNote(null)
     setAppVersion(null); setVersionInput(''); setVersionNote(null); setDeviceRefresh(0)
     if (open) void api.getJegotripLoginSetup().then((response) => {
-      if (scope.active) setSetup(response.data ?? null)
-    }).catch(() => { if (scope.active) setError('无法读取数据库账号登录配置。') })
+      if (!response.data || typeof response.data.accepting !== 'boolean') throw new Error('missing setup')
+      if (scope.active) setSetup(response.data)
+    }).catch(() => { if (scope.active) setError('无法读取线路设置，请重试。') })
     if (open && !lineSetup) void api.getJegotripAppVersion().then((response) => {
       if (!scope.active) return
       setAppVersion(response.data ?? null); setVersionInput(response.data?.stored?.version ?? '')
@@ -64,7 +67,7 @@ export default function AppAccountLoginPane({ open, onCreated, lineSetup = true 
         const response = await api.getJegotripLoginAttempt(attemptId)
         if (!active) return
         const value = response.data
-        if (!value) throw new Error('missing attempt')
+        if (!value || value.attempt_id !== attemptId) throw new Error('missing attempt')
         setAttempt(value)
         if (value.error) setError(appLoginError(value.error))
         if (!appLoginNeedsPolling(value)) {
@@ -91,7 +94,9 @@ export default function AppAccountLoginPane({ open, onCreated, lineSetup = true 
     inFlight.current = true
     setSubmitting(true); setError(null); setAttempt(null)
     try {
-      const response = await api.submitJegotripLogin(jegotripLoginInput(id, draft))
+      const input = jegotripLoginInput(id, draft)
+      if (target) input.line_target = target
+      const response = await api.submitJegotripLogin(input)
       if (scope.active) {
         if (!response.data || response.data.attempt_id !== id) throw new Error('missing attempt')
         setAttempt(response.data)
@@ -113,7 +118,7 @@ export default function AppAccountLoginPane({ open, onCreated, lineSetup = true 
 
   const pending = submitting || (attempt !== null && appLoginNeedsPolling(attempt))
   if (lineSetup) return <Stack spacing={1.75}>
-    <PhoneReport disabled={pending} />
+    {!target && <PhoneReport disabled={pending} />}
     {error && <Alert severity="warning">{error}</Alert>}
     {!setup && !error && <Typography role="status">正在读取线路设置…</Typography>}
     {!setup && error && <Button onClick={() => setRefreshSetup(v => v + 1)}>重试</Button>}
@@ -122,7 +127,7 @@ export default function AppAccountLoginPane({ open, onCreated, lineSetup = true 
     </Alert>}
     {provisioning && <JegotripConfigurationDialog open onClose={() => setProvisioning(false)} onSaved={() => { setProvisioning(false); setRefreshSetup(v => v + 1) }} />}
     {accepting && !(attempt?.completed && attempt.line_id) && <>
-      <Typography variant="subtitle2">认证已开通托管的号码</Typography>
+      <Typography variant="subtitle2">{target?.receiver ? '重新认证此线路，保留短信和 Trunk 设置' : '认证已开通托管的号码'}</Typography>
       <Stack direction="row" spacing={1}>
         {draft.mode === 'phone' && <TextField size="small" label="区号" sx={{ width: 96 }} disabled={pending} value={draft.country}
           onChange={e => setDraft({ ...draft, country: e.target.value, consent: false })} />}
@@ -136,7 +141,7 @@ export default function AppAccountLoginPane({ open, onCreated, lineSetup = true 
         {draft.mode === 'phone' ? '改用账号认证' : '改用手机号认证'}
       </Button>
       <FormControlLabel control={<Checkbox checked={draft.consent} disabled={pending} onChange={(_, consent) => setDraft({ ...draft, consent })} />}
-        label="授权认证本人号码并启动接收，保留现有托管和呼转设置" />
+        label="授权认证本人号码、按服务要求登记设备并启动接收，保留现有托管和呼转设置" />
       <Button variant="contained" disabled={pending || !canSubmitJegotripLogin(draft)} onClick={() => void submit()}>
         {pending ? '正在认证…' : '认证并接收'}
       </Button>

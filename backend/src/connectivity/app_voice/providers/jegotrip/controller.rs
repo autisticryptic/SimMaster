@@ -10,6 +10,7 @@ pub struct HostingController {
     // Retained original IO owner even after the session retires its callbacks.
     backend_owner: Option<AttemptOwner>,
     pending_deadline: Option<Instant>,
+    timed_out_waiting: Option<Phase>,
     operation_timeout: Duration,
 }
 
@@ -32,7 +33,7 @@ pub enum Callback {
 impl HostingController {
     pub fn new(line_id: String, backend: Option<Arc<dyn HostingBackend>>) -> Self {
         Self { session: HostingSession::new(line_id), backend, backend_owner: None, pending_deadline: None,
-            operation_timeout: Duration::from_secs(30) }
+            timed_out_waiting: None, operation_timeout: Duration::from_secs(30) }
     }
 
     /// Only local configuration. Import never submits a network operation.
@@ -58,6 +59,7 @@ impl HostingController {
         let backend = self.backend.clone()
             .ok_or(ControllerFailure::Backend(BackendFailure::Unavailable))?;
         let owner = self.session.begin_login(now).map_err(ControllerFailure::Credentials)?;
+        self.timed_out_waiting = None;
         self.backend_owner = Some(owner.clone());
         self.pending_deadline = Some(Instant::now() + self.operation_timeout);
         let request = self.session.login_request(&owner).map_err(ControllerFailure::Credentials)?;
@@ -159,6 +161,8 @@ impl HostingController {
             return;
         }
         if self.pending_deadline.is_some_and(|at| monotonic_now >= at) {
+            self.timed_out_waiting = Some(self.session.phase());
+            tracing::warn!(waiting_for = ?self.timed_out_waiting, "Jegotrip receiver callback timed out");
             let owner = self.session.current_owner();
             self.session.on_failure(&owner, BackendFailure::Disconnected);
             self.pending_deadline = None;
@@ -176,6 +180,7 @@ impl HostingController {
     /// waits for original logout; cancellation retains owner for another wait.
     pub async fn stop(&mut self) -> Result<(), ControllerFailure> {
         self.pending_deadline = None;
+        self.timed_out_waiting = None;
         let phase = self.session.phase(); let backend = self.backend.clone(); let original = self.backend_owner.clone();
         let mut released = original.is_none(); let mut failure = None;
         if phase != Phase::Unconfigured {
@@ -213,6 +218,13 @@ impl HostingController {
     pub(super) fn resources_released(&self) -> bool { self.backend_owner.is_none() }
 
     pub fn phase(&self) -> Phase { self.session.phase() }
+    pub(super) fn callback_timeout(&self) -> Option<&'static str> {
+        match self.timed_out_waiting {
+            Some(Phase::SdkLoginPending) => Some("app_account_sdk_reply_timeout"),
+            Some(Phase::HostingPending) => Some("app_account_hosting_reply_timeout"),
+            _ => None,
+        }
+    }
     pub fn incoming_call_ready(&self) -> bool { self.session.incoming_call_ready() }
     pub fn incoming_message_ready(&self) -> bool { self.session.incoming_message_ready() }
     pub fn outbound_authorized(&self) -> bool { self.session.outbound_authorized() }

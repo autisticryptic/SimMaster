@@ -141,7 +141,7 @@ fn no_store(mut response: Response) -> Response {
 }
 fn error_status(code: &str) -> StatusCode {
     match code {
-        "app_login_communication_unresolved" | "app_login_attempt_exists" | "app_login_configuration_revision_conflict" | "app_login_migration_conflict"
+        "app_login_line_conflict" | "app_login_communication_unresolved" | "app_login_attempt_exists" | "app_login_configuration_revision_conflict" | "app_login_migration_conflict"
             | "app_login_device_identity_conflict" | "app_login_device_identity_revision_conflict" | "app_login_device_identity_in_use" => StatusCode::CONFLICT,
         "app_login_busy" | "app_login_attempt_limit" | "app_login_account_limit" | "app_login_rate_limited" | "app_login_device_identity_limit" => StatusCode::TOO_MANY_REQUESTS,
         "app_login_storage_failed" => StatusCode::INTERNAL_SERVER_ERROR,

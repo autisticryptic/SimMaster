@@ -229,6 +229,46 @@ test('WLAN setup reads only the local phone report and submits one explicit auth
   expect(requests).toEqual(['/api/jegotrip/login/attempts'])
 })
 
+test('only the rejected login offers renewal and submits its original receiver revision', async ({ page }) => {
+  const receivers = ['app_account_hosting_rejected', 'app_account_authentication_rejected'].map((last_error, index) => ({
+    line_id: `app-account-${String(index).repeat(32)}`, provider_id: 'app_voice', revision: index + 2,
+    phase: 'authentication_failed', io_cleanup_required: false, last_error,
+  }))
+  const summaries = receivers.map(({ line_id }, index) => ({ account_id: String(index + 2).repeat(32),
+    masked_number: `***${7100 + index}`, masked_login_name: 'A***', voice_line_id: line_id, last_authenticated_at: 1 }))
+  let setups = 0
+  const targets: unknown[] = []
+  await page.route('**/*', async route => {
+    const request = route.request(), url = new URL(request.url())
+    if (url.hostname !== '127.0.0.1') return route.abort()
+    if (!url.pathname.startsWith('/api/')) return route.continue()
+    if (request.method() !== 'GET') {
+      expect(url.pathname).toBe('/api/jegotrip/login/attempts')
+      const input = request.postDataJSON()
+      targets.push(input.line_target)
+      return route.fulfill({ json: { status: 'ok', data: { attempt_id: input.attempt_id, completed: true,
+        line_id: receivers[1].line_id, phase: 'completed' } } })
+    }
+    if (url.pathname === '/api/jegotrip/login/setup') setups++
+    const data = url.pathname === '/api/jegotrip/accounts' ? summaries : url.pathname === '/api/non-3gpp/accounts' ? receivers
+      : url.pathname === '/api/jegotrip/login/setup' ? { accepting: true } : []
+    return route.fulfill({ json: { status: 'ok', data } })
+  })
+  await page.goto('/e2e/fixtures/lines.html')
+  const panel = page.getByTestId('jegotrip-line')
+  await page.getByRole('button', { name: /无忧行.*7100/ }).click()
+  await expect(panel.getByText('托管注册被拒')).toBeVisible()
+  await expect(panel.getByLabel('无忧行密码')).toHaveCount(0)
+  expect(setups).toBe(0)
+  await page.getByRole('button', { name: /无忧行.*7101/ }).click()
+  await panel.getByLabel('已绑定手机号').fill('123456')
+  await panel.getByLabel('无忧行密码').fill('fixture-input')
+  await panel.getByRole('checkbox').check()
+  await panel.getByRole('button', { name: '认证并接收' }).click()
+  await expect.poll(() => targets).toEqual([{ account_id: summaries[1].account_id,
+    receiver: { line_id: receivers[1].line_id, revision: 3 } }])
+})
+
 test('scheduled reconnect can be cancelled after the old receiver has released all IO', async ({ page }) => {
   const writes: string[] = []
   const lineId = 'app-account-reconnect-fixture'

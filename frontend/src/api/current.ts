@@ -325,6 +325,7 @@ export interface JegotripCommunicationObservation {
   server_code: number | null
 }
 export interface JegotripLoginInput {
+  line_target?: { account_id?: string; receiver?: { line_id: string; revision: number } }
   attempt_id: string
   username: string
   password: string
@@ -1157,7 +1158,7 @@ class SimAdminCurrentAPI {
   }
 
   async getJegotripLoginSetup() {
-    return request<ApiResponse<AppLoginSetup>>('/jegotrip/login/setup')
+    return request<ApiResponse<AppLoginSetup>>('/jegotrip/login/setup', { timeoutMs: 10000, cache: 'no-store' })
   }
 
   async submitJegotripLogin(input: JegotripLoginInput) {
@@ -1167,7 +1168,7 @@ class SimAdminCurrentAPI {
   }
 
   async getJegotripLoginAttempt(attemptId: string) {
-    return request<ApiResponse<AppLoginAttempt>>(`/jegotrip/login/attempts/${encodeURIComponent(attemptId)}`)
+    return request<ApiResponse<AppLoginAttempt>>(`/jegotrip/login/attempts/${encodeURIComponent(attemptId)}`, { timeoutMs: 10000, cache: 'no-store' })
   }
 
   async getJegotripLoginAttempts() {
