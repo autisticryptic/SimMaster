@@ -928,6 +928,55 @@ async fn device_enrolment_id_is_kept_for_the_next_login_body_only() {
     assert_eq!(seen[1].body["enrollId"],"fixture-enroll-0001");
 }
 #[tokio::test]
+async fn attach_on_original_line_keeps_settings_and_refuses_duplicate_wrong_or_stale_targets() {
+    let mut steps = normal_steps(true);
+    steps.extend(app_only_steps());
+    steps.extend(app_only_steps());
+    steps.extend(normal_steps(true));
+    let f = Fixture::new(steps, false);
+    f.manager.configure(ConfigurationWriteRequest {expected_revision:0,configuration:database_configuration(&f,true)}).unwrap();
+    let make = |attempt: &str, target: Value| -> JegotripLoginRequest {
+        serde_json::from_value(json!({"attempt_id":attempt,"username":"user@example.invalid","password":" p@ss ",
+            "intent":"attach_hosting","consent":true,"start_receiver":false,"line_target":target})).unwrap()
+    };
+    let first = id();
+    f.manager.submit_jegotrip(make(&first, Value::Null)).unwrap();
+    let created = terminal(&f.manager, &first).await;
+    let line = created.line_id.unwrap();
+    let account = created.account_id.unwrap();
+    let mut old = f.temp.database.with_conn(|c| account_store::load(c,&line)).unwrap().unwrap().config;
+    old.cleanup_on_disconnect = true;
+    old.credentials.sdk.expires_at_unix_seconds = Some(200);
+    f.accounts.replace(&line, 1, old, 100).await.unwrap();
+    let target = json!({"account_id":account,"receiver":{"line_id":line,"revision":2}});
+    let mut stale = target.clone(); stale["receiver"]["revision"] = json!(1);
+    assert_eq!(f.manager.submit_jegotrip(make(&id(), stale)).unwrap_err().code,"app_login_line_conflict");
+    let mut wrong = target.clone(); wrong["account_id"] = json!(id());
+    for (value, reason) in [(wrong,"app_login_identity_mismatch"),(Value::Null,"app_login_line_conflict")] {
+        let attempt = id();
+        f.manager.submit_jegotrip(make(&attempt, value)).unwrap();
+        let failed = terminal(&f.manager, &attempt).await;
+        assert_eq!(failed.error, Some(reason));
+        assert!(failed.line_id.is_none());
+    }
+    let attempt = id();
+    f.manager.submit_jegotrip(make(&attempt, target)).unwrap();
+    let renewed = terminal(&f.manager, &attempt).await;
+    assert_redacted(&renewed);
+    assert_eq!(renewed.error,None);
+    assert_eq!(renewed.line_id.as_deref(), Some(line.as_str()));
+    assert_eq!(renewed.account_id.as_deref(), Some(account.as_str()));
+    let stored = f.temp.database.with_conn(|c| account_store::load(c,&line)).unwrap().unwrap();
+    assert_eq!(stored.metadata.revision,3);
+    assert!(stored.config.cleanup_on_disconnect);
+    assert_eq!(stored.config.credentials.sdk.expires_at_unix_seconds,None);
+    assert_eq!(f.accounts.list(now() as u64).await.unwrap().len(),1);
+    assert_eq!(f.script.paths().iter().filter(|p| p.as_str()=="/voip").count(),2);
+    assert!(!f.script.paths().contains(&"/enable".to_owned()));
+    assert_eq!(f.factory.build_count(),0);
+    f.manager.shutdown().await;
+}
+#[tokio::test]
 async fn attach_hosting_never_writes_the_business_switch_and_fails_closed_when_it_is_off() {
     // login, user, csb/token, voip, then the read-only business state.
     let mut steps=prefix();

@@ -54,7 +54,7 @@ const ERRORS: &[&str] = &[
     "app_login_account_creation_failed", "app_login_receiver_start_failed", "app_login_internal_failed",
     "app_login_communication_unresolved",
     "app_login_communication_not_configured", "app_login_communication_writes_disabled", "app_login_communication_unconfirmed",
-    "app_login_receiver_device_check_missing",
+    "app_login_receiver_device_check_missing", "app_login_line_conflict",
 ];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Error { pub code: &'static str, pub server_code: Option<u32> }
@@ -117,7 +117,16 @@ fn default_start_receiver() -> bool { true }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ReceiverTarget { line_id: String, revision: u64 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LineTarget { account_id: Option<String>, receiver: Option<ReceiverTarget> }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JegotripLoginRequest {
+    #[serde(default)] pub line_target: Option<LineTarget>,
     pub attempt_id:String, pub username:Secret, pub password:Secret,
     pub country_code:Option<String>, #[serde(default)] pub intent:LoginIntent,
     pub consent:bool, #[serde(default="default_start_receiver")] pub start_receiver:bool,
@@ -183,6 +192,7 @@ pub struct LoginSetup {
 #[derive(Default)]
 struct Admissions { aliases:BTreeSet<Vec<u8>>, devices:BTreeSet<String> }
 struct ActiveGuard {
+    target: Option<LineTarget>,
     manager:Weak<AppLoginManager>, alias:Vec<u8>, devices:BTreeSet<String>,
     snapshot:device_identity::Snapshot, _permit:OwnedSemaphorePermit,
 }
@@ -372,6 +382,15 @@ impl AppLoginManager {
         request.validate()?;self.submit_internal(request,LoginIntent::EnableHosting,None)
     }
     pub(crate) fn submit_jegotrip(self:&Arc<Self>,request:JegotripLoginRequest)->Result<AttemptView,Error> {
+        if let Some(target) = &request.line_target {
+            if request.intent != LoginIntent::AttachHosting || request.device_id.is_some()
+                || (target.account_id.is_none() && target.receiver.is_none())
+                || target.account_id.as_ref().is_some_and(|id| !valid_attempt_id(id))
+                || target.receiver.as_ref().is_some_and(|r| !super::account_store::valid_line_id(&r.line_id)
+                    || r.revision == 0 || r.revision > i64::MAX as u64) {
+                return Err(Error::new("app_login_request_invalid"));
+            }
+        }
         if !request.consent || (matches!(request.intent,LoginIntent::Authenticate|LoginIntent::CheckDeviceTrust|LoginIntent::Communication) && request.start_receiver) {return Err(Error::new("app_login_request_invalid"));}
         if (request.intent==LoginIntent::Communication)!=request.communication_operation.is_some()
             ||(request.intent==LoginIntent::Communication&&(request.expected_configuration_revision.is_none()||request.communication_operation.as_ref().is_some_and(|v|v.action().writes())&&!request.write_consent))
@@ -385,12 +404,12 @@ impl AppLoginManager {
             return Err(Error::new("app_login_request_invalid"));
         }
         common.validate_identity()?;
-        self.submit_internal_operation(common,intent,preferred,request.communication_operation,request.expected_configuration_revision)
+        self.submit_internal_operation(common,intent,preferred,request.communication_operation,request.expected_configuration_revision,request.line_target)
     }
     fn submit_internal(self:&Arc<Self>,request:LoginRequest,intent:LoginIntent,preferred:Option<Secret>)->Result<AttemptView,Error> {
-        self.submit_internal_operation(request,intent,preferred,None,None)
+        self.submit_internal_operation(request,intent,preferred,None,None,None)
     }
-    fn submit_internal_operation(self:&Arc<Self>,request:LoginRequest,intent:LoginIntent,preferred:Option<Secret>,operation:Option<CommunicationOperation>,expected:Option<u64>)->Result<AttemptView,Error> {
+    fn submit_internal_operation(self:&Arc<Self>,request:LoginRequest,intent:LoginIntent,preferred:Option<Secret>,operation:Option<CommunicationOperation>,expected:Option<u64>,target:Option<LineTarget>)->Result<AttemptView,Error> {
         if self.closed.load(Ordering::SeqCst) { return Err(Error::new("app_login_shutting_down")); }
         let owner=lock(&self.owner).clone().ok_or(Error::new("app_login_unavailable"))?;
         if self.database.with_conn(|c|store::get(c,&request.attempt_id)).map_err(Error::new)?.is_some() {return Err(Error::new("app_login_attempt_exists"));}
@@ -405,7 +424,9 @@ impl AppLoginManager {
         else if intent==LoginIntent::PrepareLocalReceiver {client=client.with_local_receiver()?;}
         else if intent.reuses_trusted_device() { client=client.with_trusted_reuse()?; }
         let accounts=self.accounts.upgrade().ok_or(Error::new("app_login_unavailable"))?;
-        if intent.needs_native() {accounts.login_preflight_create().map_err(|_|Error::new("app_login_account_creation_failed"))?;}
+        if let Some(receiver) = target.as_ref().and_then(|t| t.receiver.as_ref()) {
+            accounts.login_preflight_refresh(&receiver.line_id, receiver.revision).map_err(Error::new)?;
+        } else if intent.needs_native() {accounts.login_preflight_create().map_err(|_|Error::new("app_login_account_creation_failed"))?;}
         let permit=self.active.clone().try_acquire_owned().map_err(|_|Error::new("app_login_busy"))?;
         let alias=client.login_alias_key(&request)?;
         let mut admissions=lock(&self.admissions);
@@ -427,7 +448,7 @@ impl AppLoginManager {
         client=client.with_device_id(snapshot.device_id.expose_to_backend());
         let client=client.with_version_store(Arc::new(app_version::DatabaseVersionStore::new(self.database.clone())));
         admissions.aliases.insert(alias.clone());admissions.devices.insert(snapshot.id.clone());
-        let guard=ActiveGuard {manager:Arc::downgrade(self),alias,devices:BTreeSet::from([snapshot.id.clone()]),snapshot,_permit:permit};
+        let guard=ActiveGuard {manager:Arc::downgrade(self),alias,devices:BTreeSet::from([snapshot.id.clone()]),snapshot,_permit:permit,target};
         let id=request.attempt_id.clone();let manager=self.clone();
         // No await/cancellation gap between durable admission and spawn.
         let task=tokio::spawn(async move {
@@ -512,6 +533,11 @@ impl AppLoginManager {
         self.step(owner,id,"reading_bound_number",None)?;
         let mut bound=client.bound_number(&request).await?;
         let key=client.account_key(&bound)?;
+        // Resolve the actual authenticated number first. Masked display names
+        // and client-supplied line IDs never suffice to select an account.
+        if intent == LoginIntent::AttachHosting {
+            self.database.with_conn(|c| accounts::check_target(c, &key, guard.target.as_ref(), &bound.identity())).map_err(Error::new)?;
+        }
         if self.confirm_device_identity(guard,&key,intent.requires_original_device())? {
             // A newly seen alias discovered an existing number's identity.
             // Re-authenticate ONCE with it, before any token/trust/business call;
@@ -586,7 +612,10 @@ impl AppLoginManager {
         let config:AccountConfig=runtime.bind(&bound.identity(),material)?;
         config.validate(now() as u64).map_err(|_|Error::new("app_login_native_configuration_invalid"))?;
         let accounts=self.accounts.upgrade().ok_or(Error::new("app_login_unavailable"))?;
-        accounts.login_preflight_create().map_err(|_|Error::new("app_login_account_creation_failed"))?;
+        let renewal = guard.target.as_ref().and_then(|t| t.receiver.as_ref());
+        if let Some(receiver) = renewal {
+            accounts.login_preflight_refresh(&receiver.line_id, receiver.revision).map_err(Error::new)?;
+        } else { accounts.login_preflight_create().map_err(|_|Error::new("app_login_account_creation_failed"))?; }
         self.step(owner,id,"checking_business",None)?;
         let business=client.business_enabled().await;
         let observation=DeviceTrustObservation::capture(&guard.snapshot,now(),security,existing,business);
@@ -617,7 +646,11 @@ impl AppLoginManager {
             self.step(owner,id,"creating_account",Some("enabled"))?;
         }
         // No distributed-transaction fiction and no implicit business closure.
-        let account=accounts.create(config,now() as u64).await.map_err(|_|Error::new("app_login_account_creation_failed"))?;
+        let account = if let Some(receiver) = renewal {
+            accounts.refresh_login(&receiver.line_id, receiver.revision, config, now() as u64).await.map_err(Error::new)?
+        } else {
+            accounts.create(config,now() as u64).await.map_err(|_|Error::new("app_login_account_creation_failed"))?
+        };
         let line_id=account.account.line_id.clone();
         self.database.with_conn(|c|store::set_line(c,id,owner,&line_id,now())).map_err(Error::new)?;
         if request.start_receiver {

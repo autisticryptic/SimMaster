@@ -47,6 +47,32 @@ pub(super) fn list(conn:&Connection)->Result<Vec<JegotripAccountView>,&'static s
     let rows=stmt.query_map([],decode).map_err(|_|STORAGE)?;
     rows.collect::<Result<Vec<_>,_>>().map_err(|_|STORAGE)
 }
+/// Compare the provider-confirmed identity before linking an alias, writing a
+/// summary or requesting telephone service. An unscoped add cannot rebind an
+/// existing line. A standalone receiver must match both stored identities.
+pub(super) fn check_target(conn: &Connection, key: &[u8], target: Option<&super::LineTarget>, identity: &str)
+    -> Result<(), &'static str> {
+    let row: Option<(String, Option<String>)> = conn.query_row(
+        "SELECT account_id, voice_line_id FROM jegotrip_accounts WHERE identity_key=?1", [key],
+        |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(|_| STORAGE)?;
+    if let Some(expected) = target.and_then(|t| t.account_id.as_deref()) {
+        if row.as_ref().map(|r| r.0.as_str()) != Some(expected) { return Err("app_login_identity_mismatch"); }
+    }
+    let linked = row.as_ref().and_then(|r| r.1.as_deref());
+    let receiver = target.and_then(|t| t.receiver.as_ref());
+    if linked.is_some() && linked != receiver.map(|r| r.line_id.as_str()) { return Err("app_login_line_conflict"); }
+    if let Some(r) = receiver {
+        let other: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM jegotrip_accounts WHERE voice_line_id=?1 AND identity_key<>?2)",
+            params![r.line_id, key], |row| row.get(0)).map_err(|_| STORAGE)?;
+        let current = super::super::account_store::load(conn, &r.line_id).map_err(|_| STORAGE)?.ok_or("app_login_line_conflict")?;
+        if other || current.metadata.revision != r.revision { return Err("app_login_line_conflict"); }
+        let credentials = &current.config.credentials;
+        if credentials.sdk.account_identity.expose_to_backend() != identity || credentials.hosting.sip_number.expose_to_backend() != identity {
+            return Err("app_login_identity_mismatch");
+        }
+    }
+    Ok(())
+}
 pub(super) fn record(conn:&Connection,key:&[u8],hint:&str,mask:&str,revision:u64,now:i64)->Result<String,Error> {
     if key.len()!=32 || !valid_hint(hint)
         || !valid_mask(mask) || revision>i64::MAX as u64 {return Err(Error::new(STORAGE));}

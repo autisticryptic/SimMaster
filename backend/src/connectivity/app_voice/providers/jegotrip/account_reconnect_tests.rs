@@ -45,6 +45,10 @@ fn alive_outage_counts_continuous_loss_and_defers_retirement_during_calls() {
     assert!(outage.expired(now + limit * 2, limit, false, false));
     assert!(!outage.expired(now + limit * 2, limit, true, false));
     assert!(reconnect_retryable("app_account_alive_outage"));
+    assert!(reconnect_retryable("app_account_sdk_reply_timeout"));
+    assert!(reconnect_retryable("app_account_hosting_reply_timeout"));
+    assert!(!reconnect_retryable("app_account_authentication_rejected"));
+    assert!(!reconnect_retryable("app_account_hosting_rejected"));
     assert!(!reconnect_retryable("app_account_alive_unavailable"));
     assert!(!reconnect_retryable("app_account_session_revoked"));
 }

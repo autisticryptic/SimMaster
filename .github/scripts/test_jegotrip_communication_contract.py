@@ -10,7 +10,8 @@ class CommunicationContracts(unittest.TestCase):
         self.assertIn('PrepareLocalReceiver, Communication }',text)
         self.assertIn('matches!(self,Self::PrepareLocalReceiver|Self::Communication)',text)
         self.assertIn('intent==LoginIntent::Communication&&source!="database"',text)
-        self.assertIn('self.submit_internal_operation(common,intent,preferred,request.communication_operation,request.expected_configuration_revision)',text)
+        self.assertIn('self.submit_internal_operation(common,intent,preferred,request.communication_operation,request.expected_configuration_revision,request.line_target)',text)
+        self.assertIn('request.intent != LoginIntent::AttachHosting || request.device_id.is_some()',text)
         self.assertLess(text.index('if intent==LoginIntent::Communication{return self.run_communication'),text.index('client.phone_credentials(&bound).await'))
         self.assertIn('fn default_start_receiver() -> bool { true }',text)
     def test_typed_request_has_no_endpoint_token_or_caller_grant(self):

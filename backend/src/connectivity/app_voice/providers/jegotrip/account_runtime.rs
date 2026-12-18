@@ -266,6 +266,25 @@ struct ManagedRun {
     task: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
 }
 impl ManagedRun {
+    fn failure_reason(&self, controller: &HostingController) -> Option<&'static str> {
+        let code = *lock(&self.error);
+        match code {
+            None | Some("app_account_disconnected") => controller.callback_timeout().or(code),
+            _ => code,
+        }
+    }
+
+    /// Only fixed diagnostic codes and enums reach the service log. Do not
+    /// include the line, account, raw network errors, peer or session data.
+    fn report_failure(&self, controller: &HostingController, phase: Phase, code: &'static str) {
+        let owner = controller.resource_owner();
+        let startup = owner.as_ref().and_then(|o| self.backend.startup_failure_observation(o));
+        let tls = owner.as_ref().and_then(|o| self.backend.startup_tls_detail_observation(o));
+        let connect = owner.as_ref().and_then(|o| self.backend.startup_connect_detail_observation(o));
+        tracing::warn!(phase = phase_name(phase), code, startup = ?startup, tls = ?tls, connect = ?connect,
+            "Jegotrip receiver failed");
+    }
+
     fn alive_ready(&self) -> bool {
         self.alive_timeout.is_none() || self.backend.current_alive_registered()
     }
@@ -421,6 +440,45 @@ impl AccountManager {
         if accounts.len() >= account_store::MAX_ACCOUNTS as usize { return Err("app_account_limit"); }
         Ok(())
     }
+    pub(super) fn login_preflight_refresh(&self, line: &str, revision: u64) -> Result<(), &'static str> {
+        if self.shutting_down.load(Ordering::SeqCst) { return Err("app_login_shutting_down"); }
+        self.check_revision(line, revision).map_err(|_| "app_login_line_conflict")?;
+        if self.database.with_conn(|c| account_runs::ownership_pending(c, line)).map_err(|_| "app_login_storage_failed")? {
+            return Err("app_login_line_conflict");
+        }
+        Ok(())
+    }
+
+    /// A normal, successful provider login can refresh the same identity on a
+    /// released receiver. Keep its trust roots, media, PBX and automation intact.
+    pub(super) async fn refresh_login(&self, line: &str, revision: u64, fresh: AccountConfig, now: u64)
+        -> Result<AccountView, &'static str> {
+        let slot = self.slot(line).map_err(|_| "app_login_line_conflict")?;
+        let _operation = slot.operation.lock().await;
+        self.login_preflight_refresh(line, revision)?;
+        self.require_released(line, &slot).await.map_err(|_| "app_login_line_conflict")?;
+        if lock(&slot.run).as_ref().is_some_and(|run| *lock(&run.reconnect_state) == Some("scheduled")) {
+            return Err("app_login_line_conflict");
+        }
+        let stored = self.database.with_conn(|c| account_store::load(c, line))
+            .map_err(|_| "app_login_storage_failed")?.ok_or("app_login_line_conflict")?;
+        if stored.metadata.revision != revision { return Err("app_login_line_conflict"); }
+        let mut config = stored.config;
+        let old = &mut config.credentials;
+        let new = fresh.credentials;
+        if old.sdk.account_identity.expose_to_backend() != new.sdk.account_identity.expose_to_backend()
+            || old.hosting.sip_number.expose_to_backend() != new.hosting.sip_number.expose_to_backend() {
+            return Err("app_login_identity_mismatch");
+        }
+        old.sdk.phone_login_token = new.sdk.phone_login_token;
+        old.sdk.expires_at_unix_seconds = new.sdk.expires_at_unix_seconds;
+        old.hosting.sip_password = new.hosting.sip_password;
+        config.validate(now).map_err(|_| "app_login_native_configuration_invalid")?;
+        let metadata = self.database.with_conn(|c| account_store::replace_settings(c, line, revision, &config, now))
+            .map_err(|_| "app_login_line_conflict")?;
+        if let Some(old) = lock(&slot.run).take() { old.retire(); }
+        Ok(view(metadata, Phase::Unconfigured, false, None))
+    }
     fn metadata(&self, line_id: &str) -> Result<AccountMetadata, &'static str> {
         if !account_store::valid_line_id(line_id) { return Err("app_account_line_invalid"); }
         self.database.with_conn(|conn| account_store::metadata(conn, line_id))?.ok_or("app_account_not_found")
@@ -473,7 +531,7 @@ impl AccountManager {
         let observed_phase = terminal.map_or(controller.phase(), |terminal| terminal.phase);
         let error = terminal.map(|terminal| terminal.error).or_else(|| {
             if controller.phase() == Phase::CredentialExpired { Some("app_account_credential_expired") }
-            else { *lock(&run.error) }
+            else { run.failure_reason(&controller) }
         });
         let mut snapshot = view(metadata, observed_phase, !controller.resources_released() || !run.finalized.load(Ordering::SeqCst), error);
         snapshot.cleanup_on_disconnect = Some(run.cleanup_on_disconnect);
@@ -825,7 +883,10 @@ impl AccountManager {
                 Ok(view(metadata, controller.phase(), !controller.resources_released(), None))
             }
             Err(reason) => {
-                let code = controller_error(reason); *lock(&run.error) = Some(code); Err(code)
+                let code = controller_error(reason);
+                run.report_failure(&controller, controller.phase(), code);
+                *lock(&run.error) = Some(code);
+                Err(code)
             }
         }
     }
@@ -836,8 +897,20 @@ impl AccountManager {
             if self.database.with_conn(|conn|account_runs::ownership_pending(conn,line_id))? {return Err("app_account_cleanup_unconfirmed");}
             return Ok(view(metadata, Phase::Unconfigured, false, None));
         };
+        // Retain only an explicit sign-in requirement on the released revision.
+        // A stop clears transient diagnostics and must not turn a hosting or
+        // network failure into a password prompt.
+        let login_error = {
+            let controller = run.controller.lock().await;
+            if controller.phase() == Phase::CredentialExpired { Some("app_account_credential_expired") }
+            else {
+                lock(&run.terminal_observation).map(|t| t.error).or_else(|| run.failure_reason(&controller))
+                    .filter(|e| matches!(*e, "app_account_authentication_rejected" | "app_account_credential_expired"))
+            }
+        };
         let phase=self.cleanup_run(&run,now).await?;
-        Ok(view(metadata,phase,!run.finalized.load(Ordering::SeqCst),None))
+        *lock(&run.error) = login_error;
+        Ok(view(metadata,phase,!run.finalized.load(Ordering::SeqCst),login_error))
     }
     async fn cleanup_run(&self,run:&Arc<ManagedRun>,now:u64)->Result<Phase,&'static str>{
         run.manual_cleanup.store(true, Ordering::SeqCst);
@@ -957,7 +1030,7 @@ async fn automatic_cleanup(weak: std::sync::Weak<ManagedRun>) {
             _ => Phase::Disconnected,
         };
         let error = if phase == Phase::CredentialExpired { "app_account_credential_expired" }
-            else { (*lock(&run.error)).unwrap_or("app_account_disconnected") };
+            else { run.failure_reason(&controller).unwrap_or("app_account_disconnected") };
         // The controller drops its owner on successful cleanup. Preserve only
         // this run's bounded diagnostic codes until a manual stop or fresh run.
         let owner = controller.resource_owner();
@@ -992,7 +1065,8 @@ async fn automatic_cleanup(weak: std::sync::Weak<ManagedRun>) {
 /// Authentication/hosting rejection, expiry, revision/owner, storage, channel or
 /// protocol failures need user action and are never retried automatically.
 fn reconnect_retryable(code: &str) -> bool {
-    matches!(code, "app_account_disconnected" | "app_account_backend_unavailable" | "app_account_operation_timeout" | "app_account_alive_outage")
+    matches!(code, "app_account_disconnected" | "app_account_backend_unavailable" | "app_account_operation_timeout"
+        | "app_account_sdk_reply_timeout" | "app_account_hosting_reply_timeout" | "app_account_alive_outage")
 }
 fn schedule_reconnect(run: &Arc<ManagedRun>) {
     let Some(policy) = run.reconnect else { return; };
@@ -1104,7 +1178,7 @@ async fn consume_events(run: std::sync::Weak<ManagedRun>, mut events: mpsc::Rece
             event = events.recv() => {
                 let Some(run) = run.upgrade() else { return; };
                 let Some(event) = event else {
-                    if run.accepting.load(Ordering::SeqCst) { *lock(&run.error) = Some("app_account_disconnected"); run.retire(); }
+                    if run.accepting.load(Ordering::SeqCst) { lock(&run.error).get_or_insert("app_account_disconnected"); run.retire(); }
                     return;
                 };
                 // Stop still drains this bounded queue, without callbacks or
@@ -1131,6 +1205,7 @@ async fn consume_events(run: std::sync::Weak<ManagedRun>, mut events: mpsc::Rece
                             *lock(&run.error) = Some("app_account_channels_unverified"); run.retire(); continue;
                         }
                         let hosted = matches!(callback.callback, Callback::HostingAck { success: true });
+                        let prior = controller.phase();
                         match controller.on_callback(&owner, callback.callback, unix_now()).await {
                             Ok(true) if hosted && controller.phase() == Phase::Hosted => {
                                 run.hosted_once.store(run.alive_ready(), Ordering::SeqCst);
@@ -1141,8 +1216,20 @@ async fn consume_events(run: std::sync::Weak<ManagedRun>, mut events: mpsc::Rece
                                 if let Err(code)=im::drive(&run,controller.phase(),&mut im).await{*lock(&run.error)=Some(code);run.retire();}
                                 if let Err(code)=im_sync.drive(&run,&controller,&mut im).await{*lock(&run.error)=Some(code);run.retire();}
                             },
+                            Ok(true) if matches!(callback.callback, Callback::SdkLogin { success: false } | Callback::HostingAck { success: false }) => {
+                                let code = failure_code(if matches!(callback.callback, Callback::SdkLogin { .. }) {
+                                    BackendFailure::AuthenticationRejected
+                                } else { BackendFailure::HostingRejected });
+                                run.report_failure(&controller, prior, code);
+                                *lock(&run.error) = Some(code);
+                                run.retire();
+                            }
                             Ok(_) => {},
-                            Err(reason) => { *lock(&run.error) = Some(controller_error(reason)); run.retire(); }
+                            Err(reason) => {
+                                let code = controller_error(reason);
+                                run.report_failure(&controller, prior, code);
+                                *lock(&run.error) = Some(code); run.retire();
+                            }
                         }
                     }
                     BackendEventPayload::Im(delivery)=>{
@@ -1188,6 +1275,9 @@ async fn consume_events(run: std::sync::Weak<ManagedRun>, mut events: mpsc::Rece
                         if run.backend.complete_call(&owner,&scope,call.ticket(),false,&[]).await.is_err(){run.retire();}
                     }
                     BackendEventPayload::Terminal(reason) => {
+                        if run.accepting.load(Ordering::SeqCst) && !run.stopping.load(Ordering::SeqCst) {
+                            run.report_failure(&controller, controller.phase(), failure_code(reason));
+                        }
                         let _ = controller.on_callback(&owner, Callback::Failure(reason), unix_now()).await;
                         let mut error = lock(&run.error);
                         if reason != BackendFailure::Disconnected || error.is_none() { *error = Some(failure_code(reason)); }
@@ -1244,6 +1334,10 @@ async fn consume_events(run: std::sync::Weak<ManagedRun>, mut events: mpsc::Rece
                         }
                         *lock(&run.error) = Some(code); run.retire();
                     } else { controller.tick(unix_now(), Instant::now()); }
+                    if controller.callback_timeout().is_some() && run.accepting.load(Ordering::SeqCst) {
+                        run.retire();
+                        continue;
+                    }
                     if controller.phase() == Phase::Hosted && run.accepting.load(Ordering::SeqCst) {
                         if let (Some(limit), Some(owner)) = (run.alive_timeout, controller.resource_owner()) {
                             let state = run.backend.account_alive_observation(&owner);

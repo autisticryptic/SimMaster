@@ -176,6 +176,9 @@ async fn actual_negative_login_keeps_private_failure_and_requires_original_clean
     assert!(matches!(state.phase, "authentication_failed" | "disconnected"));
     assert_eq!(state.last_error, Some("app_account_authentication_rejected")); assert!(state.io_cleanup_required);
     manager.stop(&line, 1, 100).await.unwrap(); assert!(dropped.load(Ordering::SeqCst)); serving.await.unwrap();
+    let released = manager.get(&line, 100).await.unwrap();
+    assert!(!released.io_cleanup_required);
+    assert_eq!(released.last_error, Some("app_account_authentication_rejected"));
 }
 
 #[tokio::test]

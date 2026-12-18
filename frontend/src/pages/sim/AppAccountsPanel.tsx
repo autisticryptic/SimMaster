@@ -3,7 +3,7 @@ import type { useJegotripLines } from '../../hooks/useJegotripLines'
 import { Alert, Box, Button, Card, CardContent, CardHeader, Chip, Paper, Stack, Tab, Tabs, Typography } from '@mui/material'
 import { Wifi } from '@mui/icons-material'
 import { accountAliveLabel, appBusinessLabel, appLoginError, appLoginPhase, startupConnectDetailLabel, startupFailureLabel, startupTlsDetailLabel } from '../../policies/appLogin'
-import { incomingAnswerLabel, offlineSmsLabel, receiverStatus, rejectedInviteLabel, type JegotripLine } from '../../policies/jegotripLines'
+import { incomingAnswerLabel, offlineSmsLabel, receiverNeedsLogin, receiverStatus, rejectedInviteLabel, type JegotripLine } from '../../policies/jegotripLines'
 import AppCallNotificationsPane from './AppCallNotificationsPane'
 import AppInviteNotificationsPane from './AppInviteNotificationsPane'
 import SMSPage from '../SMS'
@@ -27,7 +27,7 @@ export default function AppAccountsPanel({ line, state }: Props) {
   const lastDecline = current ? rejectedInviteLabel(receiver) : undefined
   const scheduled = receiver?.reconnect_state === 'scheduled'
   const diagnostic = receiver?.startup_failure
-  const needsLogin = !receiver || receiver.phase === 'authentication_failed' || receiver.phase === 'credential_expired'
+  const needsLogin = receiverNeedsLogin(receiver)
   const locked = busy || pending || current || scheduled || !!receiver?.io_cleanup_required
   const scope = receiver && `${receiver.line_id}:${receiver.revision}`
   return <Stack spacing={2} data-testid="jegotrip-line">
@@ -98,7 +98,9 @@ export default function AppAccountsPanel({ line, state }: Props) {
         {receiver?.reconnect_state === 'unsupervised' && <Alert severity="warning">自动重连未运行，请手动启动接收。</Alert>}
         {receiver?.reconnect_state === 'exhausted' && <Alert severity="warning">自动重连已停止，请检查网络和配置后再启动接收。</Alert>}
         {attempt && <Typography variant="body2">最近任务 · {appLoginPhase(attempt.phase)} · {appBusinessLabel(attempt.business_state)}{attempt.error && ` · ${appLoginError(attempt.error)}`}</Typography>}
-        {needsLogin && !locked && <AppAccountLoginPane key={scope} open lineSetup onCreated={state.refresh} />}
+        {needsLogin && receiver?.io_cleanup_required && <Alert severity="info">请先停止接收，再在此线路重新认证。</Alert>}
+        {needsLogin && !locked && <AppAccountLoginPane key={`${line.key}:${scope}`} open lineSetup onCreated={state.refresh}
+          target={{ account_id: summary?.account_id, receiver: receiver && { line_id: receiver.line_id, revision: receiver.revision } }} />}
         </>}
         {(page === 'overview' || page === 'ims') && answerLabel && <Typography variant="body2" color="text.secondary">接听 · {answerLabel}</Typography>}
         {(page === 'overview' || page === 'ims') && lastDecline && <Alert severity="warning">{lastDecline}</Alert>}

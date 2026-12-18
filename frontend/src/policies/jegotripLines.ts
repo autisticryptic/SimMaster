@@ -101,12 +101,27 @@ export function incomingAnswerLabel(receiver: AppAccountView): string | undefine
   }
 }
 
+export function receiverNeedsLogin(receiver?: AppAccountView): boolean {
+  if (!receiver || receiver.phase === 'credential_expired') return true
+  if (!['authentication_failed', 'disconnected', 'stopped'].includes(receiver.phase)) return false
+  return receiver.last_error === 'app_account_credential_expired' || receiver.last_error === 'app_account_authentication_rejected'
+}
+
 export function receiverStatus(receiver?: AppAccountView) {
   if (!receiver) return { label: '未关联接收器', stage: 0 }
   if (receiver.reconnect_state === 'scheduled') return { label: '等待自动重连', stage: 0 }
   if (receiver.reconnect_state === 'exhausted') return { label: '重连次数已用完', stage: 0 }
   if (receiver.reconnect_state === 'start_rejected') return { label: '重连未启动', stage: 0 }
   if (receiver.cleanup_error) return { label: '停止异常', stage: 0 }
+  if (['authentication_failed', 'disconnected'].includes(receiver.phase)) {
+    switch (receiver.last_error) {
+      case 'app_account_authentication_rejected': return { label: 'SDK 登录被拒', stage: 0 }
+      case 'app_account_session_revoked': return { label: '接收会话已撤销', stage: 0 }
+      case 'app_account_hosting_rejected': return { label: '托管注册被拒', stage: 1 }
+      case 'app_account_sdk_reply_timeout': return { label: 'SDK 登录超时', stage: 0 }
+      case 'app_account_hosting_reply_timeout': return { label: '托管注册超时', stage: 1 }
+    }
+  }
   const both = receiver.incoming_message_ready && receiver.incoming_call_ready
   switch (receiver.phase) {
     case 'sdk_login_pending': return { label: '正在登录', stage: 0 }
@@ -117,7 +132,7 @@ export function receiverStatus(receiver?: AppAccountView) {
       return { label: both ? '接收就绪' : '托管已注册', stage: both ? 3 : 2 }
     }
     case 'stopping': return { label: '正在停止', stage: 0 }
-    case 'authentication_failed': return { label: '认证失败', stage: 0 }
+    case 'authentication_failed': return { label: '接收未启动', stage: 0 }
     case 'credential_expired': return { label: '认证已过期', stage: 0 }
     case 'disconnected': return { label: '连接断开', stage: 0 }
     case 'stopped': return { label: '已停止', stage: 0 }

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { appLoginInput, canSubmitAppLogin, jegotripLoginInput, canSubmitJegotripLogin, emptyAppLoginDraft, validJegotripDeviceId, validPhoneAppUuid, deviceTrustQueryLabel, deviceSyncLabel, callForwardingQueryLabel, localReceiverTaskLabel, appLoginError, appBusinessLabel, appLoginPhase, appLoginNeedsPolling, type AppLoginDraft } from '../src/policies/appLogin.ts'
 import type { AppLoginAttempt } from '../src/api/current.ts'
-import { hostedSmsRows, incomingAnswerLabel, jegotripLines, offlineSmsLabel, receiverStatus, rejectedInviteLabel } from '../src/policies/jegotripLines.ts'
+import { hostedSmsRows, incomingAnswerLabel, jegotripLines, offlineSmsLabel, receiverNeedsLogin, receiverStatus, rejectedInviteLabel } from '../src/policies/jegotripLines.ts'
 
 void test('offline SMS counts belong to the current ready receiver and never echo unknown fields', () => {
   const receiver = { line_id: 'line', provider_id: 'app_voice', phase: 'hosted', revision: 1, io_cleanup_required: true,
@@ -81,6 +81,25 @@ void test('matching masked numbers never merge accounts or assign readiness to a
   assert.equal(receiverStatus({ ...receiver, phase: 'disconnected', reconnect_state: 'scheduled' }).label, '等待自动重连')
   assert.equal(receiverStatus({ ...receiver, phase: 'disconnected', reconnect_state: 'exhausted' }).label, '重连次数已用完')
   assert.match(appLoginError('app_account_alive_outage'), /保活通道持续离线/)
+})
+
+void test('only authentication rejection and expiry prompt a configured receiver to sign in', () => {
+  const receiver = { line_id: 'receiver', provider_id: 'app_voice', phase: 'authentication_failed', revision: 1,
+    io_cleanup_required: false, incoming_message_ready: false, incoming_call_ready: false, outbound_authorized: false }
+  assert.equal(receiverNeedsLogin(), true)
+  assert.equal(receiverNeedsLogin({ ...receiver, phase: 'credential_expired' }), true)
+  for (const phase of ['authentication_failed', 'disconnected', 'stopped']) {
+    assert.equal(receiverNeedsLogin({ ...receiver, phase, last_error: 'app_account_authentication_rejected' }), true)
+    assert.equal(receiverNeedsLogin({ ...receiver, phase }), false)
+  }
+  for (const [last_error, label, stage] of [
+    ['app_account_session_revoked', '接收会话已撤销', 0], ['app_account_hosting_rejected', '托管注册被拒', 1],
+    ['app_account_sdk_reply_timeout', 'SDK 登录超时', 0], ['app_account_hosting_reply_timeout', '托管注册超时', 1],
+  ] as const) {
+    assert.equal(receiverNeedsLogin({ ...receiver, last_error }), false)
+    assert.deepEqual(receiverStatus({ ...receiver, last_error }), { label, stage })
+    if (last_error.endsWith('_timeout')) assert.match(appLoginError(last_error), /回执超时/)
+  }
 })
 
 const id = '0123456789abcdef0123456789abcdef'
