@@ -13,14 +13,15 @@ function switchFixture() {
   let reads = 0
   let progressReads = 0
   const api: EsimQuickSwitchApi = {
-    profiles: (line) => {
+    profiles: (line, cardOnly) => {
       assert.equal(line, 'line-test')
+      assert.equal(cardOnly, true)
       reads++
       return Promise.resolve(reads === 1 ? [oldProfile, targetProfile] : [profile(oldProfile.iccid, 'disabled'), profile(targetProfile.iccid, 'enabled')])
     },
     progress: () => {
       progressReads++
-      return Promise.resolve({ running: progressReads === 2, steps: [] })
+      return Promise.resolve({ running: progressReads === 3, steps: [] })
     },
     enable: (line, iccid) => {
       assert.equal(line, 'line-test'); assert.equal(iccid, targetProfile.iccid)
@@ -36,7 +37,7 @@ void test('direct eSIM switch posts once and waits for authoritative active-prof
   const fixture = switchFixture()
   const profiles = await switchEsimProfile(fixture.api, 'line-test', targetProfile.iccid, () => true, { maxPolls: 3 })
   assert.equal(fixture.counts().enables, 1)
-  assert.equal(fixture.counts().progressReads, 3)
+  assert.equal(fixture.counts().progressReads, 4)
   assert.equal(fixture.counts().reads, 2)
   assert.equal(profiles.find((p) => p.iccid === targetProfile.iccid)?.state, 'enabled')
   assert.equal(targetProfile.state, 'disabled', 'do not optimistically mutate the initial list')
@@ -70,7 +71,7 @@ void test('line change after submitting does not publish the old line result or 
 void test('eSIM recovery failure is reported rather than claiming the profile was enabled', async () => {
   const fixture = switchFixture()
   let reads = 0
-  fixture.api.progress = () => Promise.resolve(++reads === 1 ? { running: false, steps: [] } : { running: false, steps: [{ step: '切换', status: 'error', detail: 'policy denied' }] })
+  fixture.api.progress = () => Promise.resolve(++reads <= 2 ? { running: false, steps: [] } : { running: false, steps: [{ step: '切换', status: 'error', detail: 'policy denied' }] })
   await assert.rejects(switchEsimProfile(fixture.api, 'line-test', targetProfile.iccid, () => true), /policy denied/)
   assert.equal(fixture.counts().enables, 1)
 })
@@ -87,6 +88,8 @@ void test('busy eSIM maintenance and missing target stop before mutation', async
   fixture.api.progress = () => Promise.resolve({ running: true, steps: [] })
   await assert.rejects(switchEsimProfile(fixture.api, 'line-test', targetProfile.iccid, () => true), /正在切换或恢复/)
   assert.equal(fixture.counts().enables, 0)
+  assert.equal(fixture.counts().reads, 0)
+  fixture.api.progress = () => Promise.resolve({ running: false, steps: [] })
   fixture.api.profiles = () => Promise.resolve([])
   await assert.rejects(switchEsimProfile(fixture.api, 'line-test', targetProfile.iccid, () => true), /未找到/)
   assert.equal(fixture.counts().enables, 0)
@@ -97,11 +100,23 @@ void test('temporary progress and lpac outages during recovery never resubmit th
   let progressReads = 0
   let profileReads = 0
   const profiles = f.api.profiles
-  f.api.progress = () => ++progressReads === 2 ? Promise.reject(new Error('device offline')) : Promise.resolve({ running: false, steps: [] })
-  f.api.profiles = line => ++profileReads === 2 ? Promise.reject(new Error('card resetting')) : profiles(line)
+  f.api.progress = () => ++progressReads === 3 ? Promise.reject(new Error('device offline')) : Promise.resolve({ running: false, steps: [] })
+  f.api.profiles = (line, cardOnly) => ++profileReads === 2 ? Promise.reject(new Error('card resetting')) : profiles(line, cardOnly)
   const after = await switchEsimProfile(f.api, 'line-test', targetProfile.iccid, () => true)
   assert.equal(after[1].state, 'enabled')
   assert.equal(f.counts().enables, 1)
+})
+
+void test('maintenance starting during card read or an already active target prevents an extra write', async () => {
+  const f = switchFixture()
+  let checks = 0
+  f.api.progress = () => Promise.resolve({ running: ++checks === 2, steps: [] })
+  await assert.rejects(switchEsimProfile(f.api, 'line-test', targetProfile.iccid, () => true), /正在切换或恢复/)
+  const after = await switchEsimProfile(f.api, 'line-test', targetProfile.iccid, () => true)
+  assert.equal(after[1].state, 'enabled')
+  assert.equal(f.counts().enables, 0)
+  assert.equal(esimProfileActive(profile('test', 'true')), true)
+  assert.equal(esimSwitchBlockReason(profile('test', 'false'), []), null)
 })
 
 void test('flight-mode row stays compact and never reports unknown RF as off', () => {

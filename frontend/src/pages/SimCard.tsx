@@ -447,7 +447,7 @@ function EsimWorkbenchPanel({ line, onControlChanged }: { line: CellularImsLineC
       <Box display="flex" justifyContent="space-between" alignItems="flex-start" gap={1} mb={2} flexWrap="wrap">
         <Box><Box display="flex" alignItems="center" gap={1}><Memory color={esimEnabled ? 'primary' : 'disabled'} /><Typography variant="subtitle1" fontWeight={800}>eSIM 管理</Typography></Box><Typography variant="caption" color="text.secondary">{euiccManufacturer(euicc)}</Typography></Box>
         <Stack direction="row" spacing={1} flexWrap="wrap" justifyContent="flex-end">
-          <Button size="small" variant="outlined" onClick={() => void manager.load(true)} disabled={loading || busy || operationsDisabled}>刷新</Button>
+          <Button size="small" variant="outlined" onClick={() => void manager.load(true)} disabled={loading || busy || controlMode === 'disabled' || !line.modem.present || controlSaving || lpacConfigSaving || lpacRepairing}>刷新</Button>
           <Button size="small" variant="outlined" startIcon={<Build />} onClick={() => setLpacSettingsOpen(true)} disabled={busy}>lpac 接口</Button>
         </Stack>
       </Box>

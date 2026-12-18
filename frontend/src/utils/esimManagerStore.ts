@@ -19,6 +19,7 @@ export type EsimManagerSnapshot = {
   loading: boolean
   operation: 'switch' | 'delete' | 'rename' | 'download' | null
   switchStage: string | null
+  switchStartedAt: number | null
   detected: boolean
   error: string | null
   success: string | null
@@ -29,7 +30,7 @@ export type EsimManagerSnapshot = {
 /** One store per line. Its lock survives closing/reopening the workbench and
  * reads/writes never migrate to a newly selected line. No unscoped cache reads. */
 export function createEsimManager(lineId: string, api: EsimManagerApi) {
-  let snapshot: EsimManagerSnapshot = { euicc: null, profiles: [], lpac: null, loading: false, operation: null, switchStage: null, detected: false, error: null, success: null, needsRefresh: false }
+  let snapshot: EsimManagerSnapshot = { euicc: null, profiles: [], lpac: null, loading: false, operation: null, switchStage: null, switchStartedAt: null, detected: false, error: null, success: null, needsRefresh: false }
   const listeners = new Set<() => void>()
   const publish = (patch: Partial<EsimManagerSnapshot>) => {
     snapshot = { ...snapshot, ...patch }
@@ -73,7 +74,7 @@ export function createEsimManager(lineId: string, api: EsimManagerApi) {
 
   const mutate = async (operation: NonNullable<EsimManagerSnapshot['operation']>, task: (markSubmitted: () => void) => Promise<void>, message: string) => {
     if (snapshot.loading || snapshot.operation || snapshot.needsRefresh || !snapshot.lpac?.usable || !snapshot.detected) return false
-    publish({ operation, error: null, success: null })
+    publish({ operation, switchStartedAt: operation === 'switch' ? Date.now() : null, error: null, success: null })
     let submitted = false
     try {
       await task(() => { submitted = true })
@@ -92,7 +93,7 @@ export function createEsimManager(lineId: string, api: EsimManagerApi) {
       if (submitted || operation === 'switch') publish({ needsRefresh: true })
       return false
     } finally {
-      publish({ operation: null, switchStage: null })
+      publish({ operation: null, switchStage: null, switchStartedAt: null })
     }
   }
   const assertCommand = (response: Command, fallback: string) => {

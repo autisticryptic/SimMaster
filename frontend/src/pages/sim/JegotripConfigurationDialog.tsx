@@ -3,7 +3,7 @@ import { Alert, Button, Dialog, DialogActions, DialogContent, DialogTitle, Stack
 import { api, type JegotripConfigurationView } from '../../api/current'
 import { appLoginError } from '../../policies/appLogin'
 
-export default function JegotripConfigurationDialog({ open, onClose, onSaved }: { open: boolean; onClose: () => void; onSaved: () => void }) {
+export default function JegotripConfigurationDialog({ open, onClose, onSaved, inline = false }: { open: boolean; onClose: () => void; onSaved: () => void; inline?: boolean }) {
   const [view, setView] = useState<JegotripConfigurationView | null>(null)
   const [text, setText] = useState('')
   const [advanced, setAdvanced] = useState(false)
@@ -49,9 +49,8 @@ export default function JegotripConfigurationDialog({ open, onClose, onSaved }: 
     } catch (failure) { if (scope.active) setError(appLoginError(failure)) }
     finally { if (scope.active) setBusy(false) }
   }
-  return <Dialog open={open} onClose={busy ? undefined : onClose} fullWidth maxWidth="md">
-    <DialogTitle>无忧行安装配置（独立数据库表）</DialogTitle>
-    <DialogContent><Stack spacing={2} sx={{ pt: 1 }}>
+  const content = <Stack spacing={2} sx={{ pt: 1 }}>
+      <Typography variant="body2">安装模板由所有无忧行线路共享。保存后供新建接收器使用，已有线路的配置保持不变。</Typography>
       <Alert severity="info">配置写入 jegotrip_login_settings，不再必须放置 JSON 文件。旧秘密值不会回显；保存或关闭后清空输入。安装参数不是个人 SDK 凭据。</Alert>
       {view && <Typography variant="body2">来源：{view.configuration_source} · 版本：{view.revision} · App HTTP：{view.http_configured ? '已录入' : '未录入'} · 原生接收：{view.native_configured ? '已录入，运行时另核验' : '未配置，不能登录启动'}</Typography>}
       <Alert severity="info">
@@ -98,11 +97,18 @@ export default function JegotripConfigurationDialog({ open, onClose, onSaved }: 
         <Typography variant="caption" color="text.secondary">数据库包含私有参数，不是加密保险箱。仅通过 HTTPS 或可信本机管理；不要把文件、参数或数据库提交到公开仓库。收起、保存或关闭都会清空输入。</Typography>
       </Stack>}
       {error && <Alert severity="error">{error}</Alert>}
-    </Stack></DialogContent>
-    <DialogActions>
+    </Stack>
+  const actions = <Stack direction="row" flexWrap="wrap" justifyContent="flex-end" gap={1}>
       <Button color="warning" disabled={busy || !view?.initialized || view.revision === 0} onClick={() => { void clear() }}>清空配置</Button>
       <Button disabled={busy} onClick={onClose}>关闭</Button>
       <Button variant="contained" disabled={busy || !advanced || !view?.initialized || !text.trim()} onClick={() => { void save() }}>保存到数据库</Button>
-    </DialogActions>
+    </Stack>
+  if (inline) return open ? <Stack component="section" aria-label="无忧行线路配置" spacing={1.5}>
+    {content}{actions}
+  </Stack> : null
+  return <Dialog open={open} onClose={busy ? undefined : onClose} fullWidth maxWidth="md">
+    <DialogTitle>无忧行安装配置（独立数据库表）</DialogTitle>
+    <DialogContent>{content}</DialogContent>
+    <DialogActions>{actions}</DialogActions>
   </Dialog>
 }

@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import type { useJegotripLines } from '../../hooks/useJegotripLines'
 import { Alert, Box, Button, Chip, Paper, Stack, Typography } from '@mui/material'
 import { accountAliveLabel, appBusinessLabel, appLoginError, appLoginPhase, startupConnectDetailLabel, startupFailureLabel, startupTlsDetailLabel } from '../../policies/appLogin'
@@ -7,10 +8,13 @@ import AppInviteNotificationsPane from './AppInviteNotificationsPane'
 import HostedSmsInbox from './HostedSmsInbox'
 import HostedDialer from './HostedDialer'
 import HostedTrunkReview from './HostedTrunkReview'
+import AppAccountLoginPane from './AppAccountLoginPane'
+import JegotripConfigurationDialog from './JegotripConfigurationDialog'
 
-type Props = { line: JegotripLine; state: ReturnType<typeof useJegotripLines>; onLogin: () => void; onSettings: () => void }
+type Props = { line: JegotripLine; state: ReturnType<typeof useJegotripLines> }
 
-export default function AppAccountsPanel({ line, state, onLogin, onSettings }: Props) {
+export default function AppAccountsPanel({ line, state }: Props) {
+  const [editing, setEditing] = useState<'login' | 'settings' | null>(null)
   const { receiver, attempt, summary } = line
   const { label, stage } = receiverStatus(receiver)
   const busy = state.busy !== null
@@ -28,7 +32,13 @@ export default function AppAccountsPanel({ line, state, onLogin, onSettings }: P
           <Typography variant="h6" fontWeight={800}>无忧行 · {line.number}</Typography>
           <Typography variant="caption" color="text.secondary">{summary?.masked_login_name || '独立接收器'}{receiver && ` · 线路 ${receiver.line_id.slice(-8)}`}</Typography>
         </Box>
-        <Chip label={state.error ? '状态待更新' : label} color={state.error ? 'warning' : stage === 3 ? 'success' : pending ? 'info' : 'default'} />
+        <Stack direction="row" alignItems="center" gap={1} flexWrap="wrap">
+          <Chip size="small" label={state.error ? '状态待更新' : label} color={state.error ? 'warning' : stage === 3 ? 'success' : pending ? 'info' : 'default'} />
+          <Button size="small" variant="outlined" disabled={busy || state.error} aria-expanded={editing === 'login'}
+            onClick={() => setEditing(editing === 'login' ? null : 'login')}>{editing === 'login' ? '收起登录' : '账号登录'}</Button>
+          <Button size="small" variant="outlined" disabled={busy || state.error || editing === 'settings'} aria-expanded={editing === 'settings'}
+            onClick={() => setEditing('settings')}>安装配置</Button>
+        </Stack>
       </Stack>
       <Box display="grid" gridTemplateColumns="repeat(3,minmax(0,1fr))" gap={1} mt={2} role="status" aria-label="无忧行连接进度">
         {['SDK 登录', '托管注册', '短信与来电'].map((name, i) => <Box key={name}>
@@ -36,14 +46,7 @@ export default function AppAccountsPanel({ line, state, onLogin, onSettings }: P
           <Typography variant="caption" color="text.secondary">{name}</Typography>
         </Box>)}
       </Box>
-    </Paper>
-    <Paper variant="outlined" sx={{ p: 2 }}>
-      <Stack spacing={1.5}>
-        <Stack direction="row" gap={1} alignItems="center" flexWrap="wrap">
-          <Typography variant="subtitle1" fontWeight={700} sx={{ flex: 1 }}>托管接收</Typography>
-          <Button size="small" onClick={onSettings} disabled={busy}>安装配置</Button>
-          <Button size="small" onClick={onLogin} disabled={busy}>账号登录</Button>
-        </Stack>
+      <Stack spacing={1.5} mt={2}>
         {receiver ? <Stack direction="row" gap={1} flexWrap="wrap" alignItems="center">
           <Chip size="small" color={current && receiver.incoming_message_ready ? 'success' : 'default'} label={current && receiver.incoming_message_ready ? '短信就绪' : '短信未就绪'} />
           <Chip size="small" color={current && receiver.incoming_call_ready ? 'success' : 'default'} label={current && receiver.incoming_call_ready ? '来电就绪' : '来电未就绪'} />
@@ -65,6 +68,11 @@ export default function AppAccountsPanel({ line, state, onLogin, onSettings }: P
         {attempt && <Typography variant="body2">最近任务 · {appLoginPhase(attempt.phase)} · {appBusinessLabel(attempt.business_state)}{attempt.error && ` · ${appLoginError(attempt.error)}`}</Typography>}
         {summary && <Typography variant="body2">上次账号认证 · {new Date(summary.last_authenticated_at * 1000).toLocaleString()}</Typography>}
         {receiver?.account_alive_state && <Typography variant="body2">保活 · {accountAliveLabel(receiver.account_alive_state)}</Typography>}
+        {!state.error && editing === 'settings' && <JegotripConfigurationDialog inline open onClose={() => setEditing(null)} onSaved={state.refresh} />}
+        {!state.error && editing === 'login' && <Box component="section" aria-label="无忧行线路登录">
+          <Typography variant="subtitle2" mb={1}>当前线路 · {line.number}，请核对登录号码</Typography>
+          <AppAccountLoginPane open onCreated={state.refresh} />
+        </Box>}
         {receiver && <>
           <Typography variant="caption" color="text.secondary">停止接收仅注销本客户端，保留服务端托管和呼转设置。</Typography>
           <AppCallNotificationsPane lineId={receiver.line_id} />

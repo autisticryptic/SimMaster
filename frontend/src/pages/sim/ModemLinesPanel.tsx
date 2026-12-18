@@ -37,7 +37,6 @@ import VowifiLineDialog from './VowifiLineDialog'
 import VirtualSimDialog from './VirtualSimDialog'
 import AppAccountsPanel from './AppAccountsPanel'
 import { useJegotripLines } from '../../hooks/useJegotripLines'
-import JegotripConfigurationDialog from './JegotripConfigurationDialog'
 import { receiverStatus } from '../../policies/jegotripLines'
 import DataProxyDialog from './DataProxyDialog'
 import CellularImsProfileDialog from './CellularImsProfileDialog'
@@ -280,8 +279,6 @@ export default function ModemLinesPanel({ basicInfoForLine, workbench = false, w
   const [trunkLines, setTrunkLines] = useState<TrunkProfileResponse[]>([])
   const [vowifiLines, setVowifiLines] = useState<VowifiLineConfigResponse[]>([])
   const [virtualSimOpen, setVirtualSimOpen] = useState(false)
-  const [virtualSimAccess, setVirtualSimAccess] = useState<'five_codes' | 'app_voice'>('five_codes')
-  const [appSettingsOpen, setAppSettingsOpen] = useState(false)
   const [selectedAppKey, setSelectedAppKey] = useState('')
 
   const [vowifiEvents, setVowifiEvents] = useState<VowifiRuntimeEventEntry[]>([])
@@ -799,7 +796,7 @@ export default function ModemLinesPanel({ basicInfoForLine, workbench = false, w
         action={
           <Stack direction="row" spacing={0.5} alignItems="center">
             <Tooltip title="新建 WLAN 线路">
-              <IconButton onClick={() => { setVirtualSimAccess('five_codes'); setVirtualSimOpen(true) }} disabled={savingKey !== null}>
+              <IconButton onClick={() => setVirtualSimOpen(true)} disabled={savingKey !== null}>
                 <Add />
               </IconButton>
             </Tooltip>
@@ -880,14 +877,13 @@ export default function ModemLinesPanel({ basicInfoForLine, workbench = false, w
               sx={{ width: '100%', textAlign: 'left', cursor: 'pointer', p: 1.25, border: 1, borderRadius: 1.25, color: 'inherit',
                 borderColor: selected ? 'primary.main' : 'divider', bgcolor: selected ? 'action.selected' : 'transparent', '&:hover': { bgcolor: 'action.hover' } }}>
               <Stack direction="row" alignItems="center" justifyContent="space-between" gap={1}>
-                <Typography variant="body2" fontWeight={700}>无忧行</Typography>
+                <Typography variant="body2" fontWeight={700} noWrap>无忧行 · {line.number}</Typography>
                 <Chip size="small" label={app.error ? '状态待更新' : status.label} color={!app.error && status.stage === 3 ? 'success' : 'default'} sx={{ height: 19, fontSize: 10 }} />
               </Stack>
-              <Typography variant="caption" color="text.secondary" display="block" noWrap>{line.number}</Typography>
-              <Typography variant="caption" color="text.disabled" display="block" noWrap>{line.summary?.masked_login_name || '独立接收器'}</Typography>
+              <Typography variant="caption" color="text.secondary" display="block" noWrap>{line.summary?.masked_login_name || '独立接收器'}{line.receiver && ` · 线路 ${line.receiver.line_id.slice(-8)}`}</Typography>
             </Box>
           })}
-          {app.error && !!app.lines.length && <Alert severity="warning">无忧行线路状态暂时无法更新</Alert>}
+          {app.error && !!app.lines.length && <Alert severity="warning" action={<Button onClick={app.refresh}>重试</Button>}>无忧行线路状态暂时无法更新</Alert>}
           {!filteredLines.length && !filteredApps.length && <Typography variant="body2" color="text.secondary" sx={{ p: 1 }}>未找到匹配线路</Typography>}
         </Stack>
       </CardContent>
@@ -1344,14 +1340,10 @@ export default function ModemLinesPanel({ basicInfoForLine, workbench = false, w
         }}>
           <Box minWidth={0} minHeight={0}>{renderLineList()}</Box>
           <Stack spacing={2} minWidth={0}>
-            {activeApp ? <AppAccountsPanel key={activeApp.key} line={activeApp} state={app}
-              onLogin={() => { setVirtualSimAccess('app_voice'); setVirtualSimOpen(true) }}
-              onSettings={() => setAppSettingsOpen(true)} /> : lineContent}
+            {activeApp ? <AppAccountsPanel key={activeApp.key} line={activeApp} state={app} /> : lineContent}
           </Stack>
         </Box>
       ) : lineContent}
-
-      <JegotripConfigurationDialog open={appSettingsOpen} onClose={() => setAppSettingsOpen(false)} onSaved={app.refresh} />
 
       <TrunkProfileDialog
         open={editingTrunkLine !== null}
@@ -1371,7 +1363,6 @@ export default function ModemLinesPanel({ basicInfoForLine, workbench = false, w
       />
       <VirtualSimDialog
         open={virtualSimOpen}
-        initialAccess={virtualSimAccess}
         onAppSaved={app.refresh}
         onClose={() => setVirtualSimOpen(false)}
         onSaved={() => {
