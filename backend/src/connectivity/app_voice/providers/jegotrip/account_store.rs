@@ -210,6 +210,8 @@ fn replace_checked(conn: &Connection, id: &str, expected_revision: u64, config: 
         if super::account_runs::ownership_pending(&tx, id)? { return Err("app_account_stop_before_replace"); }
         tx.execute("UPDATE app_voice_offline_cursors SET revision=?1 WHERE line_id=?2 AND revision=?3",
             params![revision, id, expected]).map_err(|_| STORAGE)?;
+        tx.execute("UPDATE app_voice_reception_policy SET revision=?1 WHERE line_id=?2 AND revision=?3",
+            params![revision, id, expected]).map_err(|_| STORAGE)?;
     }
     let metadata = metadata(&tx, id)?.ok_or(STORAGE)?;
     tx.commit().map_err(|_| STORAGE)?;

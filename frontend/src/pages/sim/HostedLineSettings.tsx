@@ -5,9 +5,10 @@ import TrunkProfileDialog from './TrunkProfileDialog'
 
 type Props = {
   receiver: AppAccountView
-  page: 'ims' | 'automation' | 'notifications'
+  page: 'ims' | 'overview' | 'notifications'
   locked: boolean
   refresh: () => void
+  onIdentity?: (value: Pick<Settings, 'line_id' | 'revision' | 'number' | 'login_label'>) => void
 }
 
 function settingsError(error: unknown) {
@@ -22,7 +23,7 @@ function settingsError(error: unknown) {
   }
 }
 
-export default function HostedLineSettings({ receiver, page, locked, refresh }: Props) {
+export default function HostedLineSettings({ receiver, page, locked, refresh, onIdentity }: Props) {
   const { line_id: id, revision } = receiver
   const [data, setData] = useState<Settings>()
   const [error, setError] = useState('')
@@ -41,10 +42,11 @@ export default function HostedLineSettings({ receiver, page, locked, refresh }: 
     void api.getHostedSettings(id).then(({ data: value }) => {
       if (!active) return
       if (!value || value.line_id !== id || value.revision !== revision || !Array.isArray(value.trunk?.codec_allow)) throw new Error()
+      onIdentity?.({ line_id: id, revision, number: value.number, login_label: value.login_label })
       setData(value)
     }).catch(() => { if (active) setError('无法读取当前线路的设置。') })
     return () => { active = false; current.current = false }
-  }, [id, revision, reload])
+  }, [id, revision, reload, onIdentity])
 
   const save = async (change: HostedChange) => {
     if (!data || locked || writing.current || data.revision !== revision) throw new Error('请先停止接收并刷新线路。')
@@ -81,7 +83,7 @@ export default function HostedLineSettings({ receiver, page, locked, refresh }: 
     || !Number.isInteger(reconnect.initial_delay_ms) || reconnect.initial_delay_ms < 1000 || reconnect.initial_delay_ms > 600000
     || !Number.isInteger(reconnect.max_delay_ms) || reconnect.max_delay_ms < reconnect.initial_delay_ms || reconnect.max_delay_ms > 3600000)
   return <Stack spacing={1.5}>
-    {locked && <Typography variant="caption" color="text.secondary">修改前请先在概览停止接收或取消重连。</Typography>}
+    {locked && <Typography variant="caption" color="text.secondary">修改设置前请先在概览暂停接收。</Typography>}
     {error && <Alert severity="warning">{error}</Alert>}
     {notice && <Alert severity="success">{notice}</Alert>}
     {page === 'ims' && <>
@@ -108,14 +110,9 @@ export default function HostedLineSettings({ receiver, page, locked, refresh }: 
       {editing && <TrunkProfileDialog open line={data} onClose={() => setEditing(false)}
         hosted={{ mediaConfigured: data.media_configured, save: profile => save({ kind: 'trunk', trunk: profile }) }} />}
     </>}
-    {page === 'automation' && <>
-      <Typography variant="subtitle1" fontWeight={700}>接收自动化</Typography>
-      <FormControlLabel label="上线后补收离线短信" control={<Switch checked={data.offline_reception} disabled={disabled}
-        onChange={(_, v) => setData({ ...data, offline_reception: v })} />} />
-      <FormControlLabel label="断线后自动释放连接" control={<Switch checked={data.cleanup_on_disconnect} disabled={disabled || !!reconnect}
-        onChange={(_, v) => setData({ ...data, cleanup_on_disconnect: v })} />} />
+    {page === 'overview' && <>
       <FormControlLabel label="断线后自动重连" control={<Switch checked={!!reconnect} disabled={disabled}
-        onChange={(_, v) => setData({ ...data, cleanup_on_disconnect: v || data.cleanup_on_disconnect,
+        onChange={(_, v) => setData({ ...data,
           reconnect: v ? { max_attempts: 5, initial_delay_ms: 5000, max_delay_ms: 60000 } : null })} />} />
       {reconnect && <Stack direction={{ xs: 'column', sm: 'row' }} gap={1.5}>
         <TextField size="small" type="number" label="最多尝试次数" disabled={disabled} value={reconnect.max_attempts}
@@ -126,9 +123,8 @@ export default function HostedLineSettings({ receiver, page, locked, refresh }: 
           onChange={e => setData({ ...data, reconnect: { ...reconnect, max_delay_ms: Number(e.target.value) * 1000 } })} />
       </Stack>}
       {invalid && <Alert severity="warning">可尝试 1 至 16 次。首次等待 1 至 600 秒，最长等待不得小于首次等待且不超过 3600 秒。</Alert>}
-      <Typography variant="caption" color="text.secondary">仅在服务运行中断线时重连。手动停止、认证失败或服务重启后需手动启动接收。</Typography>
-      <Button sx={{ alignSelf: 'flex-start' }} variant="contained" disabled={disabled || !!invalid} onClick={() => submit({ kind: 'automation', reconnect,
-        cleanup_on_disconnect: data.cleanup_on_disconnect, offline_reception: data.offline_reception })}>保存自动化设置</Button>
+      <Typography variant="caption" color="text.secondary">仅重试临时断线。服务端拒绝、会话撤销或认证过期时暂停接收。</Typography>
+      <Button sx={{ alignSelf: 'flex-start' }} variant="contained" disabled={disabled || !!invalid} onClick={() => submit({ kind: 'reconnect', reconnect })}>保存重连设置</Button>
     </>}
     {page === 'notifications' && data.media_configured && <FormControlLabel label="允许按本线路规则转发来电通知" control={<Switch
       checked={data.call_notifications} disabled={disabled} onChange={(_, enabled) => submit({ kind: 'call_notifications', enabled })} />} />}

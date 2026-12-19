@@ -35,6 +35,9 @@ mod read_status;
 mod im_send;
 #[path="line_settings.rs"]
 pub(crate) mod line_settings;
+#[path="reception_policy.rs"]
+mod reception_policy;
+use reception_policy::StartMode;
 
 pub trait AccountBackendFactory: Send + Sync {
     /// Construction only. Network work remains inside the original-owned
@@ -70,6 +73,8 @@ pub struct TrunkReview {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct AccountView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reception_mode: Option<&'static str>,
     #[serde(flatten)]
     pub account: AccountMetadata,
     pub line_kind: &'static str,
@@ -144,7 +149,7 @@ pub struct AccountView {
     pub last_error: Option<&'static str>,
 }
 fn view(metadata: AccountMetadata, phase: Phase, cleanup: bool, error: Option<&'static str>) -> AccountView {
-    AccountView { account: metadata, line_kind: "app_account", access: "application_data",
+    AccountView { account: metadata, line_kind: "app_account", access: "application_data", reception_mode: None,
         phase: phase_name(phase), io_cleanup_required: cleanup,
         // A hosted SDK acknowledgement is not verified SMS/call/media support.
         incoming_call_ready: false, incoming_message_ready: false, offline_progress: None, outbound_authorized: false, manual_outbound_enabled: None, trunk_outbound_enabled: None,
@@ -700,7 +705,8 @@ impl AccountManager {
         for account in metadata {
             let slot = lock(&self.slots).get(&account.line_id).cloned();
             let run = slot.as_ref().and_then(|slot| lock(&slot.run).clone());
-            views.push(self.snapshot_run(account, run, now).await?);
+            let snapshot = self.snapshot_run(account, run, now).await?;
+            views.push(self.with_reception_mode(snapshot)?);
         }
         Ok(views)
     }
@@ -708,7 +714,7 @@ impl AccountManager {
         let slot = self.slot(line_id)?;
         let _operation = slot.operation.lock().await;
         let metadata = self.metadata(line_id)?; let run = lock(&slot.run).clone();
-        self.snapshot_run(metadata, run, now).await
+        self.with_reception_mode(self.snapshot_run(metadata, run, now).await?)
     }
     pub fn inbox(&self, line_id: &str, limit: usize) -> Result<Vec<InboxMetadata>, &'static str> {
         self.metadata(line_id)?;
@@ -802,12 +808,12 @@ impl AccountManager {
     pub async fn start(&self, line_id: &str, expected_revision: u64, now: u64) -> Result<AccountView, &'static str> {
         // Keep the manager-owned startup state out of caller join/select
         // frames. This does not change original-run admission or IO budgets.
-        Box::pin(self.start_with(line_id, expected_revision, now, None)).await
+        Box::pin(self.start_with(line_id, expected_revision, now, None, StartMode::Manual)).await
     }
     /// `previous` is only the supervisor's own retired run: the fresh start is
     /// abandoned if the user stopped/replaced/deleted it, or another run exists.
     async fn start_with(&self, line_id: &str, expected_revision: u64, now: u64,
-        previous: Option<(&Arc<ManagedRun>, u32)>) -> Result<AccountView, &'static str> {
+        previous: Option<(&Arc<ManagedRun>, u32)>, mode: StartMode<'_>) -> Result<AccountView, &'static str> {
         if self.shutting_down.load(Ordering::SeqCst){return Err("app_account_shutting_down");}
         let slot = self.slot(line_id)?; let _operation = slot.operation.lock().await;
         if self.shutting_down.load(Ordering::SeqCst){return Err("app_account_shutting_down");}
@@ -818,15 +824,21 @@ impl AccountManager {
             }
         }
         let metadata = self.check_revision(line_id, expected_revision)?;
+        if matches!(mode, StartMode::Boot) && (self.login_process_owner().is_none()
+            || lock(&slot.run).is_some() || self.reception_mode(line_id, expected_revision)? != Some("enabled")) {
+            return Err("app_account_reconnect_superseded");
+        }
         if previous.is_none() {
             // An explicit user start owns this account again: cancel any
             // pending start only after validating its configuration revision.
             if let Some(old) = lock(&slot.run).clone() { old.cancel_reconnect(); }
         }
         self.require_released(line_id,&slot).await?;
-        let StoredAccount { metadata: stored, config } = self.database.with_conn(|conn| account_store::load(conn, line_id))?
+        let StoredAccount { metadata: stored, mut config } = self.database.with_conn(|conn| account_store::load(conn, line_id))?
             .ok_or("app_account_not_found")?;
         if stored.revision != metadata.revision { return Err("app_account_revision_conflict"); }
+        let managed = matches!(mode, StartMode::Resume(_)) || self.reception_mode(line_id, expected_revision)? == Some("enabled");
+        if managed { reception_policy::apply_defaults(&mut config); }
         if config.credentials.sdk.expires_at_unix_seconds.is_some_and(|at| at <= now) {
             *lock(&slot.expired_revision) = Some(metadata.revision);
             return Err("app_account_credential_expired");
@@ -847,6 +859,9 @@ impl AccountManager {
         let reconnect_attempt = previous.map_or(1, |(_, attempt)| attempt);
         let call_settings = config.runtime_calls()?;
         let (backend, events) = self.factory.build(&config)?;
+        if let StartMode::Resume(label) = mode {
+            self.enable_reception(line_id, expected_revision, label)?;
+        }
         let mut controller = HostingController::new(line_id.to_owned(), Some(backend.clone()));
         controller.import(config.credentials, now).map_err(controller_error)?;
         let holder = lock(&self.claim).as_ref().map(|claim| claim.instance.clone());
@@ -895,7 +910,7 @@ impl AccountManager {
                 }
                 if self.shutting_down.load(Ordering::SeqCst){return Err("app_account_shutting_down");}
                 retirement.disarm();
-                Ok(view(metadata, controller.phase(), !controller.resources_released(), None))
+                self.with_reception_mode(view(metadata, controller.phase(), !controller.resources_released(), None))
             }
             Err(reason) => {
                 let code = controller_error(reason);
@@ -908,9 +923,13 @@ impl AccountManager {
     pub async fn stop(&self, line_id: &str, expected_revision: u64, now: u64) -> Result<AccountView, &'static str> {
         let slot = self.slot(line_id)?; let _operation = slot.operation.lock().await;
         let metadata = self.check_revision(line_id, expected_revision)?;
-        let Some(run) = lock(&slot.run).clone() else {
-            if self.database.with_conn(|conn|account_runs::ownership_pending(conn,line_id))? {return Err("app_account_cleanup_unconfirmed");}
-            return Ok(view(metadata, Phase::Unconfigured, false, None));
+        let current = lock(&slot.run).clone();
+        if current.is_none() && self.database.with_conn(|c| account_runs::ownership_pending(c, line_id))? {
+            return Err("app_account_cleanup_unconfirmed");
+        }
+        self.pause_reception(line_id, expected_revision)?;
+        let Some(run) = current else {
+            return self.with_reception_mode(view(metadata, Phase::Unconfigured, false, None));
         };
         // Retain only an explicit sign-in requirement on the released revision.
         // A stop clears transient diagnostics and must not turn a hosting or
@@ -925,7 +944,7 @@ impl AccountManager {
         };
         let phase=self.cleanup_run(&run,now).await?;
         *lock(&run.error) = login_error;
-        Ok(view(metadata,phase,!run.finalized.load(Ordering::SeqCst),login_error))
+        self.with_reception_mode(view(metadata,phase,!run.finalized.load(Ordering::SeqCst),login_error))
     }
     async fn cleanup_run(&self,run:&Arc<ManagedRun>,now:u64)->Result<Phase,&'static str>{
         run.manual_cleanup.store(true, Ordering::SeqCst);
@@ -1056,6 +1075,9 @@ async fn automatic_cleanup(weak: std::sync::Weak<ManagedRun>) {
             connect_detail: owner.as_ref().and_then(|o| run.backend.startup_connect_detail_observation(o)),
         };
         drop(controller);
+        if observation.blocks_resume() && reception_policy::block(&run).is_err() {
+            tracing::warn!("Unable to persist receiver suspension");
+        }
         {
             let mut terminal = lock(&run.terminal_observation);
             if !run.manual_cleanup.load(Ordering::SeqCst) { *terminal = Some(observation); }
@@ -1087,8 +1109,7 @@ fn schedule_reconnect(run: &Arc<ManagedRun>) {
     let Some(policy) = run.reconnect else { return; };
     if run.manual_cleanup.load(Ordering::SeqCst) || !run.finalized.load(Ordering::SeqCst) { return; }
     let terminal = *lock(&run.terminal_observation);
-    let retryable = terminal.is_some_and(|t| t.phase == Phase::Disconnected && reconnect_retryable(t.error))
-        && !terminal.and_then(|t| t.startup_failure).is_some_and(|failure| failure.blocks_reconnect())
+    let retryable = terminal.is_some_and(|t| t.phase == Phase::Disconnected && reconnect_retryable(t.error) && !t.blocks_resume())
         && run.credential_expiry.is_none_or(|at| at > unix_now());
     if !retryable { *lock(&run.reconnect_state) = Some("not_retryable"); return; }
     // Do not reset the attempt budget on a partial registration.
@@ -1109,7 +1130,7 @@ async fn reconnect_after(manager: std::sync::Weak<AccountManager>, run: std::syn
     if manager.shutting_down.load(Ordering::SeqCst) || old.manual_cleanup.load(Ordering::SeqCst) { return; }
     // Same stored revision as the retired original run; a replaced config is a
     // different user decision and fails the revision check, never rebinds.
-    match manager.start_with(&old.line_id, old.revision, unix_now(), Some((&old, attempt))).await {
+    match manager.start_with(&old.line_id, old.revision, unix_now(), Some((&old, attempt)), StartMode::Manual).await {
         Ok(_) => { *lock(&old.reconnect_state) = Some("restarted"); }
         Err("app_account_reconnect_superseded") => { *lock(&old.reconnect_state) = None; }
         Err(code) => { *lock(&old.reconnect_error) = Some(code); *lock(&old.reconnect_state) = Some("start_rejected"); }

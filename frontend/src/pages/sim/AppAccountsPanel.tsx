@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import type { HostedLineSettings as Settings } from '../../api/current'
 import type { useJegotripLines } from '../../hooks/useJegotripLines'
 import { Alert, Box, Button, Card, CardContent, CardHeader, Chip, Paper, Stack, Tab, Tabs, Typography } from '@mui/material'
 import { Wifi } from '@mui/icons-material'
@@ -7,6 +8,7 @@ import { incomingAnswerLabel, offlineSmsLabel, receiverNeedsLogin, receiverStatu
 import AppCallNotificationsPane from './AppCallNotificationsPane'
 import AppInviteNotificationsPane from './AppInviteNotificationsPane'
 import SMSPage from '../SMS'
+import AutomationCenter from '../AutomationCenter'
 import NotificationCenterPage from '../NotificationCenter'
 import HostedLineSettings from './HostedLineSettings'
 import HostedDialer from './HostedDialer'
@@ -18,6 +20,9 @@ type Props = { line: JegotripLine; state: ReturnType<typeof useJegotripLines> }
 export default function AppAccountsPanel({ line, state }: Props) {
   const [page, setPage] = useState<'overview' | 'ims' | 'sms' | 'automation' | 'notifications'>('overview')
   const { receiver, attempt, summary } = line
+  const [identity, setIdentity] = useState<Pick<Settings, 'line_id' | 'revision' | 'number' | 'login_label'>>()
+  const info = identity && identity.line_id === receiver?.line_id && identity.revision === receiver.revision ? identity : undefined
+  const number = info?.number || line.number
   const { label, stage } = receiverStatus(receiver)
   const busy = state.busy !== null
   const pending = ['sdk_login_pending', 'sdk_logged_in', 'hosting_pending', 'stopping'].includes(receiver?.phase ?? '')
@@ -28,14 +33,17 @@ export default function AppAccountsPanel({ line, state }: Props) {
   const scheduled = receiver?.reconnect_state === 'scheduled'
   const diagnostic = receiver?.startup_failure
   const needsLogin = receiverNeedsLogin(receiver)
+  const automatic = receiver?.reception_mode === 'enabled'
+  const blocked = receiver?.reception_mode === 'blocked'
+  const mustPause = automatic || current || scheduled || pending || !!receiver?.io_cleanup_required
   const locked = busy || pending || current || scheduled || !!receiver?.io_cleanup_required
   const scope = receiver && `${receiver.line_id}:${receiver.revision}`
   return <Stack spacing={2} data-testid="jegotrip-line">
     <Paper variant="outlined" sx={{ p: { xs: 1.5, sm: 2 }, bgcolor: 'background.default' }}>
       <Stack direction="row" justifyContent="space-between" alignItems="center" gap={1} flexWrap="wrap">
         <Box minWidth={0}>
-          <Typography variant="h6" fontWeight={800}>无忧行 · {line.number}</Typography>
-          <Typography variant="caption" color="text.secondary">{summary?.masked_login_name || '独立接收器'}{receiver && ` · 线路 ${receiver.line_id.slice(-8)}`}</Typography>
+          <Typography variant="h6" fontWeight={800}>无忧行 · {number}</Typography>
+          <Typography variant="caption" color="text.secondary">{info?.login_label || summary?.masked_login_name || '独立接收器'}{receiver && ` · 线路 ${receiver.line_id.slice(-8)}`}</Typography>
         </Box>
         <Stack direction="row" alignItems="center" gap={1} flexWrap="wrap">
           <Chip size="small" label={state.error ? '状态待更新' : label} color={state.error ? 'warning' : stage === 3 ? 'success' : pending ? 'info' : 'default'} />
@@ -51,7 +59,7 @@ export default function AppAccountsPanel({ line, state }: Props) {
     <Card variant="outlined">
       <CardHeader avatar={<Wifi color={current ? 'primary' : 'disabled'} />} title="无忧行 · WLAN 线路"
         titleTypographyProps={{ variant: 'subtitle1', fontWeight: 600 }}
-        subheader={receiver ? `线路 ${receiver.line_id.slice(-8)} · ${line.number}` : line.number} />
+        subheader={receiver ? `线路 ${receiver.line_id.slice(-8)} · ${number}` : number} />
       <Tabs value={page} onChange={(_, value) => setPage(value)} variant="scrollable" scrollButtons="auto"
         sx={{ px: 2, borderTop: 1, borderBottom: 1, borderColor: 'divider', minHeight: 44 }}>
         <Tab value="overview" label="概览" />
@@ -67,8 +75,9 @@ export default function AppAccountsPanel({ line, state }: Props) {
         <Box display="grid" gridTemplateColumns={{ xs: '1fr', sm: '1fr 1fr' }} gap={1.75}>
           <Paper variant="outlined" sx={{ p: 2 }}>
             <Typography variant="subtitle2" mb={1}>基本信息</Typography>
-            <Typography variant="body2">绑定号码 · {line.number}</Typography>
-            {summary && <Typography variant="body2">账号 · {summary.masked_login_name}</Typography>}
+            <Typography variant="body2">绑定号码 · {number}</Typography>
+            {summary && <Typography variant="body2" sx={{ overflowWrap: 'anywhere' }}>登录账号 · {info?.login_label || (info?.number ? '旧记录未保存完整账号名' : summary.masked_login_name)}</Typography>}
+            {receiver && <Typography variant="body2" sx={{ overflowWrap: 'anywhere' }}>线路 ID · {receiver.line_id}</Typography>}
             {summary && <Typography variant="caption" color="text.secondary">上次认证 · {new Date(summary.last_authenticated_at * 1000).toLocaleString()}</Typography>}
           </Paper>
           <Paper variant="outlined" sx={{ p: 2 }}>
@@ -84,12 +93,13 @@ export default function AppAccountsPanel({ line, state }: Props) {
           </Paper>
         </Box>
         {receiver && <Stack direction="row" gap={1} flexWrap="wrap" alignItems="center">
-          <Button size="small" variant="contained" disabled={locked || needsLogin} onClick={() => void state.operate(line, true)}>启动接收</Button>
-          <Button size="small" variant="outlined" disabled={busy || state.error || (!scheduled && !receiver.io_cleanup_required)} onClick={() => void state.operate(line, false)}>{scheduled ? '取消重连' : '停止接收'}</Button>
-          <Typography variant="caption" color="text.secondary">停止接收会保留运营商托管和呼转设置。</Typography>
+          <Chip size="small" label={automatic ? '开机自动接收' : blocked ? '需确认后恢复' : mustPause ? '接收任务未释放' : '自动接收已暂停'} />
+          {mustPause && <Button size="small" variant="outlined" disabled={busy || receiver.phase === 'stopping' || !!receiver.active_call_count} onClick={() => void state.operate(line, false)}>{scheduled ? '取消重连并暂停' : receiver.io_cleanup_required && !current && !pending ? '释放任务并暂停' : '暂停接收'}</Button>}
+          {!locked && !needsLogin && <Button size="small" variant="contained" onClick={() => void state.operate(line, true)}>{automatic ? '重新连接' : '恢复自动接收'}</Button>}
+          <Typography variant="caption" color="text.secondary">插卡回手机前可暂停，重启后保持暂停。恢复前请确认 App 中仍已开通托管，本机不会自动开通或更改呼转。</Typography>
         </Stack>}
         {state.busy === line.key && <Typography role="status">正在等待接收器响应…</Typography>}
-        {state.failure?.key === line.key && <Alert severity="warning">{state.failure.message}</Alert>}
+        {state.failure?.key === line.key && !diagnostic && !receiver?.last_error && <Alert severity="warning">{state.failure.message}</Alert>}
         {diagnostic && <Alert severity="warning">{[startupFailureLabel(diagnostic), startupConnectDetailLabel(diagnostic, receiver?.startup_connect_detail), startupTlsDetailLabel(diagnostic, receiver?.startup_tls_detail)].filter(Boolean).join(' · ')}</Alert>}
         {!diagnostic && receiver?.last_error && <Alert severity="warning">{appLoginError(receiver.last_error)}</Alert>}
         {receiver?.cleanup_error && <Alert severity="warning">清理异常 · {appLoginError(receiver.cleanup_error)}</Alert>}
@@ -97,15 +107,17 @@ export default function AppAccountsPanel({ line, state }: Props) {
         {receiver?.reconnect_state === 'start_rejected' && <Alert severity="warning">{appLoginError(receiver.reconnect_error)}</Alert>}
         {receiver?.reconnect_state === 'unsupervised' && <Alert severity="warning">自动重连未运行，请手动启动接收。</Alert>}
         {receiver?.reconnect_state === 'exhausted' && <Alert severity="warning">自动重连已停止，请检查网络和配置后再启动接收。</Alert>}
-        {attempt && <Typography variant="body2">最近任务 · {appLoginPhase(attempt.phase)} · {appBusinessLabel(attempt.business_state)}{attempt.error && ` · ${appLoginError(attempt.error)}`}</Typography>}
+        {attempt && (!receiver || !attempt.completed) && <Typography variant="body2">最近任务 · {appLoginPhase(attempt.phase)} · {appBusinessLabel(attempt.business_state)}{attempt.error && ` · ${appLoginError(attempt.error)}`}</Typography>}
         {needsLogin && receiver?.io_cleanup_required && <Alert severity="info">请先停止接收，再在此线路重新认证。</Alert>}
         {needsLogin && !locked && <AppAccountLoginPane key={`${line.key}:${scope}`} open lineSetup onCreated={state.refresh}
           target={{ account_id: summary?.account_id, receiver: receiver && { line_id: receiver.line_id, revision: receiver.revision } }} />}
         </>}
         {(page === 'overview' || page === 'ims') && answerLabel && <Typography variant="body2" color="text.secondary">接听 · {answerLabel}</Typography>}
         {(page === 'overview' || page === 'ims') && lastDecline && <Alert severity="warning">{lastDecline}</Alert>}
-        {receiver && (page === 'ims' || page === 'automation' || page === 'notifications') && <HostedLineSettings
-          key={`${scope}:${page}`} receiver={receiver} page={page} locked={locked} refresh={state.refresh} />}
+        {receiver && (page === 'ims' || page === 'overview' || page === 'notifications') && <HostedLineSettings
+          key={`${scope}:${page}`} receiver={receiver} page={page} locked={locked} refresh={state.refresh} onIdentity={setIdentity} />}
+        {receiver && page === 'automation' && <AutomationCenter key={scope} embedded lineId={receiver.line_id}
+          fixedTarget={{ kind: 'hosted_line', line_id: receiver.line_id }} />}
         {receiver && page === 'sms' && <SMSPage key={scope} embeddedLineId={receiver.line_id} receiveOnly />}
         {receiver && page === 'notifications' && <>
           <NotificationCenterPage key={scope} lineId={receiver.line_id} embedded />

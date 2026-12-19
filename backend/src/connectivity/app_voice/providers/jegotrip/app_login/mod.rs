@@ -121,7 +121,10 @@ pub struct ReceiverTarget { line_id: String, revision: u64 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct LineTarget { account_id: Option<String>, receiver: Option<ReceiverTarget> }
+pub struct LineTarget {
+    account_id: Option<String>, receiver: Option<ReceiverTarget>,
+    #[serde(default)] automatic_reception: bool,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -384,7 +387,8 @@ impl AppLoginManager {
     pub(crate) fn submit_jegotrip(self:&Arc<Self>,request:JegotripLoginRequest)->Result<AttemptView,Error> {
         if let Some(target) = &request.line_target {
             if request.intent != LoginIntent::AttachHosting || request.device_id.is_some()
-                || (target.account_id.is_none() && target.receiver.is_none())
+                || (target.automatic_reception && !request.start_receiver)
+                || (target.account_id.is_none() && target.receiver.is_none() && !target.automatic_reception)
                 || target.account_id.as_ref().is_some_and(|id| !valid_attempt_id(id))
                 || target.receiver.as_ref().is_some_and(|r| !super::account_store::valid_line_id(&r.line_id)
                     || r.revision == 0 || r.revision > i64::MAX as u64) {
@@ -655,7 +659,13 @@ impl AppLoginManager {
         self.database.with_conn(|c|store::set_line(c,id,owner,&line_id,now())).map_err(Error::new)?;
         if request.start_receiver {
             self.step(owner,id,"starting_receiver",None)?;
-            accounts.start(&line_id,account.account.revision,now() as u64).await.map_err(|_|Error::new("app_login_receiver_start_failed"))?;
+            if guard.target.as_ref().is_some_and(|t| t.automatic_reception) {
+                accounts.resume_reception(&line_id,account.account.revision,now() as u64,
+                    Some(request.username.expose_to_backend().trim())).await
+                    .map_err(|_|Error::new("app_login_receiver_start_failed"))?;
+            } else {
+                accounts.start(&line_id,account.account.revision,now() as u64).await.map_err(|_|Error::new("app_login_receiver_start_failed"))?;
+            }
         }
         Ok(())
     }

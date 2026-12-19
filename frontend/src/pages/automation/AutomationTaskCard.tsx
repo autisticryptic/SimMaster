@@ -49,6 +49,7 @@ export default function AutomationTaskCard({
   // Next run display helper calculation
   const getNextRunDisplay = () => {
     if (!task.enabled) return '已停用'
+    if (task.trigger.type === 'sms_received') return '等待本线路新短信'
 
     if (task.trigger.type === 'fixed') {
       const weekdays = task.trigger.config.weekdays || []
@@ -139,6 +140,8 @@ export default function AutomationTaskCard({
               {task.name}
             </Typography>
             <Box display="flex" alignItems="center" gap={1} mt={0.5}>
+              {task.action.type === 'run_script' && <Chip size="small" label={`预设脚本 · ${task.action.config.job}`} />}
+              {task.action.type === 'restart_selected_baseband' && <Chip size="small" label={`重启指定基带 · ${task.action.config.modem_line_id.slice(-6)}`} />}
               {task.action.type === 'restart_baseband' && (
                 <Chip
                   size="small"
@@ -198,7 +201,7 @@ export default function AutomationTaskCard({
                 ? `每周[${task.trigger.config.weekdays.join('')}] ${task.trigger.config.times.join(',')}`
                 : task.trigger.type === 'interval'
                   ? `每隔 ${task.trigger.config.interval_value} ${task.trigger.config.interval_unit === 'mins' ? '分钟' : task.trigger.config.interval_unit === 'hours' ? '小时' : '天'}`
-                  : `Cron ${task.trigger.config.expression}`}
+                  : task.trigger.type === 'sms_received' ? '本线路收到短信' : `Cron ${task.trigger.config.expression}`}
             </Typography>
           </Box>
 
@@ -235,7 +238,7 @@ export default function AutomationTaskCard({
             <Box display="flex" justifyContent="space-between" mb={0.75}>
               <Typography variant="body2" color="text.secondary">SIM 目标:</Typography>
               <Typography variant="body2" color={!task.target ? 'error.main' : undefined}>
-                {!task.target ? '未配置' : task.target.kind === 'modem_line' ? `基带线路 ${task.target.line_id.slice(-6)}` : `读卡器槽位 ${task.target.slot_id}`}
+                {!task.target ? '未配置' : task.target.kind === 'hosted_line' ? `无忧行 ${task.target.line_id.slice(-8)}` : task.target.kind === 'modem_line' ? `基带线路 ${task.target.line_id.slice(-6)}` : `读卡器槽位 ${task.target.slot_id}`}
               </Typography>
             </Box>
           )}

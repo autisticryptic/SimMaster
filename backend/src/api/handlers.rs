@@ -13324,6 +13324,10 @@ pub struct AutomationLogClearRequest {
     pub end_date: String,
 }
 
+pub async fn get_automation_scripts_handler() -> Json<ApiResponse<Vec<String>>> {
+    Json(ApiResponse::success_with_message("ok", crate::services::automation::tasks::script::jobs()))
+}
+
 /// GET /api/automation/config
 pub async fn get_automation_config_handler(
     State(config_manager): State<Arc<ConfigManager>>,
@@ -13431,6 +13435,9 @@ pub async fn test_automation_task_handler(
         Arc::new(crate::services::automation::tasks::TaskRegistry::new()),
         task,
     );
+    if start_result == crate::services::automation::AutomationStartResult::Invalid {
+        return (StatusCode::BAD_REQUEST, Json(ApiResponse::error("自动化目标或动作不可用")));
+    }
     if start_result == crate::services::automation::AutomationStartResult::AlreadyRunning {
         return (
             StatusCode::OK,

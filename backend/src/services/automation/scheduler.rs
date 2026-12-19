@@ -58,6 +58,7 @@ fn cron_matches(expression: &str, now: DateTime<FixedOffset>) -> bool {
 pub enum AutomationStartResult {
     Started,
     AlreadyRunning,
+    Invalid,
 }
 
 struct AutomationRunGuard {
@@ -98,12 +99,18 @@ fn automation_run_keys(task: &AutomationTask) -> Vec<String> {
         Some(AutomationTarget::ModemLine { line_id }) => {
             format!("line:{}", line_id.trim())
         }
+        Some(AutomationTarget::HostedLine { line_id }) => format!("hosted:{line_id}"),
         Some(AutomationTarget::StandaloneSimSlot { slot_id }) => {
             format!("reader:{}", slot_id.trim())
         }
         None => "device".to_string(),
     };
     keys.push(target_key);
+    match &task.action {
+        AutomationAction::RestartSelectedBaseband { modem_line_id } => keys.push(format!("line:{modem_line_id}")),
+        AutomationAction::RunScript { job } => keys.push(format!("script:{job}")),
+        _ => {}
+    }
     keys
 }
 
@@ -112,6 +119,11 @@ pub fn spawn_automation_task(
     registry: Arc<TaskRegistry>,
     task: AutomationTask,
 ) -> AutomationStartResult {
+    if task.validate_execution().is_err() || app.shutdown.is_shutting_down() { return AutomationStartResult::Invalid; }
+    if let Some(AutomationTarget::HostedLine { line_id }) = &task.target {
+        if app.database.with_conn(|c| crate::connectivity::app_voice::providers::jegotrip::account_store::metadata(c, line_id))
+            .ok().flatten().is_none() { return AutomationStartResult::Invalid; }
+    }
     let Some(run_guard) =
         AutomationRunGuard::try_acquire(Arc::clone(&app.automation_running_scopes), &task)
     else {
@@ -127,7 +139,51 @@ pub fn spawn_automation_task(
     AutomationStartResult::Started
 }
 
+fn sms_matches(task: &AutomationTask, event: &crate::platform::db::AppEventEntry) -> bool {
+    if event.id <= 0 || event.event_type != "sms.received" || !task.enabled
+        || !matches!(task.trigger, AutomationTrigger::SmsReceived) || task.validate_execution().is_err() { return false; }
+    let Some(line) = target_line_id(task.target.as_ref()) else { return false; };
+    if event.line_id.as_deref() != Some(line) { return false; }
+    let hosted = matches!(task.target, Some(AutomationTarget::HostedLine { .. }));
+    if hosted != (event.transport.as_deref() == Some("app_voice")) { return false; }
+    let Ok(payload) = serde_json::from_str::<serde_json::Value>(&event.payload_json) else { return false; };
+    payload["direction"] == "incoming" && payload["sms_id"].as_i64().is_some_and(|n| n > 0)
+        && (!hosted || payload["classification"] == "smgw_text")
+}
+
+fn listen_for_sms(app: AppState) {
+    let mut events = app.database.subscribe_app_events();
+    let mut shutdown = app.shutdown.clone();
+    tokio::spawn(async move {
+        let registry = Arc::new(TaskRegistry::new());
+        let mut last = HashMap::new();
+        loop {
+            let next = tokio::select! { biased; _ = shutdown.wait() => break, result = events.recv() => result };
+            let event = match next {
+                Ok(e) if e.event_type == "sms.received" => e,
+                Ok(_) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
+                    warn!(count,"Automation receiver lagged; no historical actions replayed"); continue;
+                }
+            };
+            let config = app.config_manager.get_automation_config();
+            if !config.enabled { continue; }
+            let now = std::time::Instant::now();
+            last.retain(|_, at: &mut std::time::Instant| now.duration_since(*at).as_secs() < 60);
+            for task in config.tasks.into_iter().filter(|t| sms_matches(t, &event)) {
+                let AutomationAction::RunScript { job } = &task.action else { continue; };
+                if last.contains_key(job) { continue; }
+                if spawn_automation_task(app.clone(), registry.clone(), task.clone()) == AutomationStartResult::Started {
+                    last.insert(job.clone(), now);
+                }
+            }
+        }
+    });
+}
+
 pub fn spawn_automation_scheduler(app: AppState) {
+    listen_for_sms(app.clone());
     tokio::spawn(async move {
         info!("Starting automation center scheduler...");
         let registry = Arc::new(TaskRegistry::new());
@@ -152,6 +208,7 @@ pub fn spawn_automation_scheduler(app: AppState) {
 
                 // 判断是否应当触发
                 let should_trigger = match &task.trigger {
+                    AutomationTrigger::SmsReceived => false,
                     AutomationTrigger::Fixed { weekdays, times } => {
                         let now = beijing_now();
                         let day_of_week = now.weekday().number_from_monday() as u8; // 1 to 7
@@ -267,7 +324,8 @@ async fn execute_task(
     info!("Triggering automation task: {} ({})", task.name, task.id);
 
     let task_type = match &task.action {
-        AutomationAction::RestartBaseband => "restart_baseband",
+        AutomationAction::RestartBaseband | AutomationAction::RestartSelectedBaseband { .. } => "restart_baseband",
+        AutomationAction::RunScript { .. } => "run_script",
         AutomationAction::RebootDevice { .. } => "reboot_device",
         AutomationAction::SendSms { .. } => "send_sms",
         AutomationAction::ConsumeData { .. } => "consume_data",
@@ -293,6 +351,10 @@ async fn execute_task(
     let mut delay_secs = 0u64;
     // 参数转换
     let params = match &task.action {
+        AutomationAction::RunScript { job } => serde_json::json!({ "job": job }),
+        AutomationAction::RestartSelectedBaseband { modem_line_id } => serde_json::json!({
+            "target": AutomationTarget::ModemLine { line_id: modem_line_id.clone() }
+        }),
         AutomationAction::RestartBaseband => serde_json::Value::Null,
         AutomationAction::RebootDevice { delay_seconds } => {
             serde_json::json!({ "delay_seconds": delay_seconds })
@@ -609,6 +671,48 @@ mod tests {
             }),
             action: AutomationAction::RestartBaseband,
         }
+    }
+
+    #[test]
+    fn sms_jobs_match_only_committed_inbound_events_of_the_configured_line_and_provider() {
+        let line = "app-account-0123456789abcdef0123456789abcdef";
+        let mut task = line_task("script", line);
+        task.target = Some(AutomationTarget::HostedLine { line_id: line.into() });
+        task.trigger = AutomationTrigger::SmsReceived;
+        let mut event = crate::platform::db::AppEventEntry {
+            id: 5, event_type: "sms.received".into(), line_id: Some(line.into()), transport: Some("app_voice".into()),
+            payload_json: r#"{"direction":"incoming","sms_id":1,"classification":"smgw_text"}"#.into(), ..Default::default()
+        };
+        assert!(!sms_matches(&task, &event));
+        for job in ["../foo", "sms-run;id", "sms-run\n", "-bad", "normal", "sms-/bin/foo"] {
+            task.action = AutomationAction::RunScript { job: job.into() };
+            assert!(!sms_matches(&task, &event));
+        }
+        task.action = AutomationAction::RunScript { job: "sms-alert".into() };
+        assert!(sms_matches(&task, &event));
+        event.transport = Some("modem".into());
+        assert!(!sms_matches(&task, &event));
+        task.target = Some(AutomationTarget::ModemLine { line_id: "modem-1".into() });
+        assert!(!sms_matches(&task, &event));
+        event.line_id = Some("modem-1".into());
+        assert!(sms_matches(&task, &event));
+        event.event_type = "sms.sent".into();
+        assert!(!sms_matches(&task, &event));
+    }
+
+    #[test]
+    fn hosted_baseband_maintenance_must_pin_a_separate_physical_target() {
+        let mut task = line_task("maintenance", "fixture");
+        task.target = Some(AutomationTarget::HostedLine { line_id: "app-account-0123456789abcdef0123456789abcdef".into() });
+        assert!(task.validate_execution().is_err());
+        task.action = AutomationAction::RestartSelectedBaseband { modem_line_id: "modem-1".into() };
+        assert!(task.validate_execution().is_ok());
+        let scopes = Arc::new(Mutex::new(HashSet::new()));
+        let _guard = AutomationRunGuard::try_acquire(scopes.clone(), &task).unwrap();
+        assert!(AutomationRunGuard::try_acquire(scopes.clone(), &line_task("task2", "modem-1")).is_none());
+        assert!(AutomationRunGuard::try_acquire(scopes.clone(), &line_task("task3", "modem-2")).is_some());
+        task.trigger = AutomationTrigger::SmsReceived;
+        assert!(task.validate_execution().is_err());
     }
 
     #[test]

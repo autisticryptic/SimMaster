@@ -17,7 +17,7 @@ pub struct ResolvedAutomationLine {
 
 pub fn target_line_id(target: Option<&AutomationTarget>) -> Option<&str> {
     match target {
-        Some(AutomationTarget::ModemLine { line_id }) => {
+        Some(AutomationTarget::ModemLine { line_id } | AutomationTarget::HostedLine { line_id }) => {
             let line_id = line_id.trim();
             (!line_id.is_empty()).then_some(line_id)
         }
@@ -43,6 +43,7 @@ pub async fn resolve_line_target(
         .map(|value| serde_json::from_value::<AutomationTarget>(value.clone()))
         .transpose()?;
     let requested_line_id = match target {
+        Some(AutomationTarget::HostedLine { .. }) => return Err(anyhow!("automation_target_line_has_no_baseband")),
         Some(AutomationTarget::ModemLine { line_id }) => canonical_line_id(&line_id)?,
         Some(AutomationTarget::StandaloneSimSlot { slot_id }) => {
             let slot = app

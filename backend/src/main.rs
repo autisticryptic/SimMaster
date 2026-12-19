@@ -1360,6 +1360,7 @@ async fn main() -> Result<()> {
 
     // 启动自动化中心后台调度引擎
     services::automation::spawn_automation_scheduler(app_state.clone());
+    app_state.app_accounts.start_saved_receivers(app_state.shutdown.clone());
     spawn_line_data_supervisor(app_state.clone());
 
     // Flush each line's proxied-traffic counters to disk periodically. Counting
@@ -2533,6 +2534,7 @@ fn build_router(app_state: AppState, cors: CorsLayer) -> Router {
             post(retry_notification_queue_item_handler).options(options_handler),
         )
         // ========== 自动化中心接口 ==========
+        .route("/api/automation/scripts", get(get_automation_scripts_handler).options(options_handler))
         .route(
             "/api/automation/config",
             get(get_automation_config_handler)

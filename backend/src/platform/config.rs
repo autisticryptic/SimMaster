@@ -1430,12 +1430,14 @@ pub struct AutomationTask {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AutomationTarget {
     ModemLine { line_id: String },
+    HostedLine { line_id: String },
     StandaloneSimSlot { slot_id: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "config", rename_all = "snake_case")]
 pub enum AutomationTrigger {
+    SmsReceived,
     Fixed {
         weekdays: Vec<u8>,
         times: Vec<String>,
@@ -1452,6 +1454,8 @@ pub enum AutomationTrigger {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "config", rename_all = "snake_case")]
 pub enum AutomationAction {
+    RunScript { job: String },
+    RestartSelectedBaseband { modem_line_id: String },
     RestartBaseband,
     RebootDevice {
         delay_seconds: u32,
@@ -1471,6 +1475,34 @@ pub enum AutomationAction {
         phone_number: String,
         duration_seconds: u32,
     },
+}
+
+impl AutomationTask {
+    pub(crate) fn validate_execution(&self) -> Result<(), &'static str> {
+        let hosted = matches!(self.target, Some(AutomationTarget::HostedLine { .. }));
+        match &self.target {
+            Some(AutomationTarget::HostedLine { line_id }) if !crate::connectivity::app_voice::providers::jegotrip::account_store::valid_line_id(line_id)
+                => return Err("automation_hosted_line_invalid"),
+            Some(AutomationTarget::ModemLine { line_id }) if line_id.trim().starts_with("app-account-")
+                => return Err("automation_target_line_invalid"),
+            _ => {}
+        }
+        let sms = matches!(self.trigger, AutomationTrigger::SmsReceived);
+        match &self.action {
+            AutomationAction::RunScript { job } => {
+                if !matches!(self.target, Some(AutomationTarget::HostedLine { .. } | AutomationTarget::ModemLine { .. }))
+                    || !crate::services::automation::tasks::script::valid_job(job) || (sms && !job.starts_with("sms-")) {
+                    return Err("automation_script_invalid");
+                }
+            }
+            AutomationAction::RestartSelectedBaseband { modem_line_id } if hosted && !sms && !modem_line_id.is_empty()
+                && modem_line_id.len() <= 128 && modem_line_id.trim() == modem_line_id && !modem_line_id.starts_with("app-account-") => {}
+            AutomationAction::RestartSelectedBaseband { .. } => return Err("automation_modem_selection_invalid"),
+            _ if hosted || sms => return Err("automation_action_not_supported"),
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -5786,6 +5818,12 @@ impl ConfigManager {
     pub fn set_automation_config(&self, automation: AutomationConfig) -> Result<(), String> {
         let mut ids = std::collections::HashSet::new();
         for task in &automation.tasks {
+            task.validate_execution().map_err(str::to_owned)?;
+            if let AutomationAction::RunScript { job } = &task.action {
+                if task.enabled && !crate::services::automation::tasks::script::installed(job) {
+                    return Err("automation_script_not_installed".into());
+                }
+            }
             if task.id.trim().is_empty() || !ids.insert(task.id.clone()) {
                 return Err("automation_task_id_invalid_or_duplicate".to_string());
             }
