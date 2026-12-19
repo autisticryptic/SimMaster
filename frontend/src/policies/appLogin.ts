@@ -219,6 +219,8 @@ export function startupFailureLabel(failure: unknown): string {
     jegotrip_router_assignment_declined: 'Router 拒绝分配地址',
     jegotrip_router_assignment_reason: 'Router 的地址分配回执包含错误说明',
     jegotrip_router_assignment_invalid: 'Router 返回的路由或节点编号为零',
+    jegotrip_router_assignment_hint_rejected: 'Router 返回的路由提示无效或不在已配置范围内，已停止连接',
+    jegotrip_router_assignment_declined_again: 'Router 指定的备用节点仍拒绝分配地址，已停止连接',
     jegotrip_router_control_timeout: 'Router控制超时', jegotrip_router_io_failed: 'Router收发失败', jegotrip_router_timeout: 'Router超时',
     jegotrip_logical_channel_timeout: '逻辑通道超时', jegotrip_logical_channel_session_failed: '逻辑通道建立失败',
     jegotrip_common_startup_packet_failed: 'Common封装无效', jegotrip_common_startup_control_failed: 'Common控制失败',

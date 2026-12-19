@@ -123,7 +123,7 @@ impl RouterPath {
                 let prefix = seed[..12].try_into().map_err(|_| RouterIoError::Entropy)?;
                 let id = u32::from_be_bytes(seed[12..].try_into().map_err(|_| RouterIoError::Entropy)?);
                 // Positive signed IDs with room for subsequent resolve/peer calls.
-                path.tracker.enable_jegotrip_agent(prefix, (id & 0x3fff_ffff) as i32 + 1)?;
+                path.tracker.enable_jegotrip_agent(prefix, (id & 0x3fff_ffff) as i32 + 1, policy.logical_backends(index))?;
             }
         }
         // Before any peer clock observation, native D639F4 clears delay/loss.
@@ -137,6 +137,14 @@ impl RouterPath {
             let assignment=path.tracker.on_packets(&path.owner,&path.scope,input,Instant::now())?;
             path.flush_feedback(deadline).await?;
             if let Some(assignment)=assignment {path.assignment=Some(assignment);return Ok(path);}
+            if let Some(next) = path.tracker.follow_assignment(&path.owner, &path.scope, timing, Instant::now())? {
+                // One server-directed continuation on the same verified path;
+                // neither the startup deadline nor connection identity changes.
+                let wire = path.engine.encrypt_packets(&path.owner, &path.scope,
+                    next.packets_for(&path.owner, &path.scope).ok_or(RouterIoError::Scope)?, Instant::now())?
+                    .ok_or(RouterIoError::Scope)?;
+                path.write_wire(&wire, deadline).await?;
+            }
         }
     }
     async fn read_hello(&mut self, deadline: Instant) -> Result<RouterHello, RouterIoError> {

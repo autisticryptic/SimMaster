@@ -29,7 +29,8 @@ impl StartupFailure {
     pub(super) fn blocks_reconnect(&self) -> bool {
         matches!(self.code, "jegotrip_router_control_rejected" | "jegotrip_router_assignment_rpc_error"
             | "jegotrip_router_assignment_declined" | "jegotrip_router_assignment_reason"
-            | "jegotrip_router_assignment_invalid")
+            | "jegotrip_router_assignment_invalid" | "jegotrip_router_assignment_hint_rejected"
+            | "jegotrip_router_assignment_declined_again")
     }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize)]
@@ -122,6 +123,8 @@ fn router_failure(error:RouterIoError)->Failure {
             RouterConnectError::AssignmentDeclined=>"jegotrip_router_assignment_declined",
             RouterConnectError::AssignmentReason=>"jegotrip_router_assignment_reason",
             RouterConnectError::AssignmentInvalid=>"jegotrip_router_assignment_invalid",
+            RouterConnectError::AssignmentHintRejected=>"jegotrip_router_assignment_hint_rejected",
+            RouterConnectError::AssignmentDeclinedAgain=>"jegotrip_router_assignment_declined_again",
             RouterConnectError::Protocol=>"jegotrip_router_control_protocol_failed",
         }),
         RouterIoError::Scope=>(StartupStage::RouterIo,"jegotrip_router_scope_closed"),RouterIoError::Io=>(StartupStage::RouterIo,"jegotrip_router_io_failed"),

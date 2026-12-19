@@ -79,6 +79,17 @@ impl RouterPolicy {
                     .any(|host| t.host.eq_ignore_ascii_case(host))
         })
     }
+    /// The peer can name a logical backend already approved for this service.
+    /// This does not change the socket, selected physical target or TLS policy.
+    pub(super) fn logical_backends(&self, index: usize) -> Vec<i32> {
+        if !self.jegotrip_agent(index) { return Vec::new(); }
+        let original = &self.targets[index];
+        self.targets.iter().enumerate().filter_map(|(i, target)| {
+            (self.jegotrip_agent(i) && target.router_id != original.router_id
+                && target.router_id <= i32::from(u16::MAX) && target.root == original.root
+                && target.authority.eq_ignore_ascii_case(&original.authority)).then_some(target.router_id)
+        }).collect()
+    }
     #[cfg(test)]pub(crate) fn connect_detail_test_gate(&mut self,step:super::connect_failure_detail::ConnectFailureStep)->Arc<super::router_connect_detail_test_gate::RouterConnectTestGate>{
         assert!(self.test_connect_gate.is_none());
         let gate=super::router_connect_detail_test_gate::RouterConnectTestGate::arm(step);self.test_connect_gate=Some(gate.clone());gate

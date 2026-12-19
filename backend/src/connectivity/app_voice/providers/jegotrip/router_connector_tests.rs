@@ -26,6 +26,23 @@ fn service_framing_requires_exact_installed_router_and_an_explicit_server_first_
 }
 
 #[test]
+fn logical_backend_must_already_be_in_the_same_service_and_share_the_installed_root() {
+    let root=Certificates::generate("DNS:cloud.juphoon.com").root;
+    let other=Certificates::generate("DNS:other.invalid").root;
+    let a="awstlsa.jegotrip.com.cn";
+    let b="awstlsb.jegotrip.com.cn";
+    for (second, allowed) in [(&root,true),(&other,false)] {
+        let policy=RouterPolicy::supplied(&format!("Router:tls -h {a} -p 10900 -ri 12001;tls -h {b} -p 10900 -ri 12002;"),&[
+            RouterAnchor{router_id:12001,host:a,port:10900,authority:a,root:&root,enable_sni:true,tls_server_name:Some("cloud.juphoon.com")},
+            RouterAnchor{router_id:12002,host:b,port:10900,authority:b,root:second,enable_sni:true,tls_server_name:Some("cloud.juphoon.com")}
+        ]).unwrap().with_server_hello(true).unwrap();
+        assert_eq!(policy.logical_backends(0),if allowed {vec![12002]} else {vec![]});
+        assert_eq!(policy.logical_backends(1),if allowed {vec![12001]} else {vec![]});
+        assert!(policy.logical_backends(2).is_empty());
+    }
+}
+
+#[test]
 fn all_router_endpoints_must_have_one_exact_trust_association_before_dns(){
  let cert=Certificates::generate("IP:127.0.0.1");let reference="Router:tls -h 127.0.0.1 -p 443 -ri 12001;tls -h 127.0.0.2 -p 444 -ri 12002;";
  assert!(RouterPolicy::supplied(reference,&[anchor(&cert.root,443)]).is_err());
