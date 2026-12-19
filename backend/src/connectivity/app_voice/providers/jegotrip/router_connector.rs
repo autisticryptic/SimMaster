@@ -70,6 +70,15 @@ impl RouterPolicy {
         Ok(self)
     }
     pub(super) fn server_hello(&self) -> bool { self.server_hello }
+    /// Select framing only for the original, explicitly configured service.
+    /// Never use the DNS result, a redirect or a certificate to pick a domain.
+    pub(super) fn jegotrip_agent(&self, index: usize) -> bool {
+        self.server_hello && self.targets.get(index).is_some_and(|t| {
+            t.enable_sni && t.port == 10900 && t.authority.eq_ignore_ascii_case("cloud.juphoon.com")
+                && ["awstlsa.jegotrip.com.cn", "awstlsb.jegotrip.com.cn"].iter()
+                    .any(|host| t.host.eq_ignore_ascii_case(host))
+        })
+    }
     #[cfg(test)]pub(crate) fn connect_detail_test_gate(&mut self,step:super::connect_failure_detail::ConnectFailureStep)->Arc<super::router_connect_detail_test_gate::RouterConnectTestGate>{
         assert!(self.test_connect_gate.is_none());
         let gate=super::router_connect_detail_test_gate::RouterConnectTestGate::arm(step);self.test_connect_gate=Some(gate.clone());gate

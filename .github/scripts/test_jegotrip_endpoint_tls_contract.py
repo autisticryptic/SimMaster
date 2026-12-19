@@ -66,7 +66,9 @@ class EndpointTlsContractTests(unittest.TestCase):
         body = source.split('pub fn on_packets(', 1)[1].split('fn consume(', 1)[0]
         self.assertLess(body.index('self.accepts(owner, scope)'), body.index('input.packets_for(owner, scope)'))
         self.assertLess(body.index('input.packets_for(owner, scope)'), body.index('self.check_time(now)'))
-        self.assertIn('reply.call_id != 1', source)
+        self.assertIn('reply.call_id != self.assignment_call', source)
+        self.assertIn('self.control_packets(self.assignment_call, method', source)
+        self.assertIn('assignment_call: 1', source)
         self.assertIn('reply.result_code != 0', source)
         self.assertIn('router == 0 || node == 0', source)
         self.assertIn('reader.finish()', source)

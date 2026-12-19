@@ -175,6 +175,37 @@ fn router_connect_requests_match_native_agent_metadata_versions_words_and_fresh_
 }
 
 #[test]
+fn agent_assignment_ignores_old_call_id_and_keeps_the_original_peer_scope() {
+    use super::super::tls_engine::tests::{Certificates, endpoint_setup};
+    let cert = Certificates::generate("DNS:fixture.invalid");
+    let (protocol, owner, scope, mut engine, mut server, now) = endpoint_setup(&cert, &tokio_rustls::rustls::version::TLS12);
+    let mut tracker = tracker(&owner, &scope, ROUTER_FIXTURE_ID, now);
+    assert!(tracker.enable_jegotrip_agent([3;12], 55).is_err());
+    tracker.finish_hello(123, 7, 41, now).unwrap();
+    tracker.enable_jegotrip_agent([3;12], 55).unwrap();
+    assert!(tracker.enable_jegotrip_agent([4;12], 56).is_err());
+    let first = tracker.prepare(&owner, &scope, timing(), now).unwrap().unwrap();
+    let bytes = first.packets_for(&owner,&scope).unwrap()[0].expose_to_transport();
+    assert_eq!(&bytes[20..23], &[0xff,0xff,0]);
+    let call = super::super::rpc_envelope::decode_request(&bytes[23..]).unwrap();
+    assert_eq!(call.call_id,55);
+    assert_eq!(&call.arguments[9..13],&123u32.to_be_bytes());
+    for (seq, call_id) in [(40u16,1), (41,55)] {
+        let mut frame = control_reply(call_id, 0, true, None, 7, b"");
+        frame[..2].copy_from_slice(&seq.to_be_bytes());
+        frame.splice(20..20,[0xff,0xff]);
+        let input = endpoint_peer_group(&owner, &scope, &mut engine, &mut server, &[&frame], now);
+        let assignment = tracker.on_packets(&owner, &scope, input, now).unwrap();
+        if call_id == 1 { assert!(assignment.is_none()); assert_eq!(tracker.phase(), RouterConnectPhase::Pending); }
+        else { assert_eq!(assignment.unwrap().ids_for(&owner,&scope), Some((ROUTER_FIXTURE_ID as u32,7))); }
+    }
+    let reference = resolution_reference("arc@AccountEntry",98);
+    let next = tracker.prepare_resolve(&owner,&scope,resolution_endpoint(&reference),timing(),now+Duration::from_secs(1),now).unwrap().unwrap();
+    assert_eq!(next.call_id(),56);
+    assert_eq!(protocol.phase(),super::super::arc_session::ArcPhase::Initial);
+}
+
+#[test]
 fn router_connect_configuration_requires_nonzero_original_ri_nonce_and_complete_access_pair() {
     let owner = control_owner(); let scope = super::super::rpc_pending::RpcConnectionScope::fresh(); let now = Instant::now();
     for id in [0, -1000] { assert!(RouterConnectTracker::for_original(owner.clone(), scope.clone(), id, 1, &[], 1460, 1, Duration::from_secs(1), now).is_err()); }

@@ -1,6 +1,29 @@
 use super::*;
 
 #[test]
+fn router_agent_uses_only_ordered_service_metadata_and_fresh_rpc_correlation() {
+    let prefix = [0x71; 12];
+    let methods: [&[u8]; 3] = [b"clientConnect1.RouterClient.Common", b"clientResolveHosts.RouterClient.Common", b"clientConnect2.RouterClient.Common"];
+    for (index, method) in methods.into_iter().enumerate() {
+        let id = 0x1020_3040 + index as i32;
+        let bytes = encode_router_agent(id, prefix, method, b"fixture").unwrap();
+        let decoded = decode_request(bytes.expose_to_transport()).unwrap();
+        assert_eq!((decoded.call_id, decoded.method, decoded.arguments), (id, method, b"fixture".as_slice()));
+        let mut keys = vec![b"domain".as_slice(), b"id"];
+        if index != 1 { keys.push(b"arcVer"); assert_eq!(decoded.metadata[2].value, b"16777216"); }
+        keys.push(b"__magic");
+        assert_eq!(decoded.metadata.iter().map(|f| f.key).collect::<Vec<_>>(), keys);
+        assert_eq!(decoded.metadata[0].value,b"102286");
+        assert_eq!(decoded.metadata[1].value,b"Router");
+        let magic = decoded.metadata.last().unwrap().value;
+        assert_eq!(&magic[..12], &prefix);
+        assert_eq!(&magic[12..], &id.to_be_bytes());
+    }
+    assert!(encode_router_agent(0, prefix, methods[0], b"").is_err());
+    assert!(encode_router_agent(5, prefix, b"unrelated", b"").is_err());
+}
+
+#[test]
 fn reply_encoder_independent_fixture_preserves_code_and_nested_terminal_stream() {
     let bytes = encode_reply(7, 0, &[0, 1, 0, 0, 0, 0]).unwrap();
     assert_eq!(bytes.expose_to_transport(), &[0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 6, 0, 1, 0, 0, 0, 0]);

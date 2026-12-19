@@ -48,6 +48,31 @@ pub fn encode_request(call_id: i32, metadata: &[RpcProperty<'_>], method: &[u8],
     Ok(writer.finish())
 }
 
+/// The server-first Jegotrip agent uses an ordered map, unlike the native
+/// Common codec's length-sorted properties. Do not change normal RPCs or
+/// accept arbitrary metadata here. The domain is a public routing namespace.
+pub(super) fn encode_router_agent(call_id: i32, prefix: [u8; 12], method: &[u8], arguments: &[u8])
+    -> Result<RpcBytes, CodecError> {
+    require_call_id(call_id)?;
+    let connect = match method {
+        b"clientConnect1.RouterClient.Common" | b"clientConnect2.RouterClient.Common" => true,
+        b"clientResolveHosts.RouterClient.Common" => false,
+        _ => return Err(CodecError::InvalidField),
+    };
+    let mut magic = [0u8; 16];
+    magic[..12].copy_from_slice(&prefix);
+    magic[12..].copy_from_slice(&call_id.to_be_bytes());
+    let mut w = Writer::new();
+    w.i32(call_id)?;
+    w.u32(if connect { 4 } else { 3 })?;
+    w.bytes(b"domain")?; w.bytes(b"102286")?;
+    w.bytes(b"id")?; w.bytes(b"Router")?;
+    if connect { w.bytes(b"arcVer")?; w.bytes(b"16777216")?; }
+    w.bytes(b"__magic")?; w.bytes(&magic)?;
+    w.bytes(method)?; w.bytes(arguments)?;
+    Ok(w.finish())
+}
+
 pub fn decode_request(bytes: &[u8]) -> Result<RpcRequest<'_>, CodecError> {
     let mut reader = Reader::new(bytes)?;
     let call_id = reader.i32()?;

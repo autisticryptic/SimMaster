@@ -117,6 +117,14 @@ impl RouterPath {
         }
         if policy.server_hello() {
             Box::pin(path.exchange_hello(early_hello, deadline)).await?;
+            if access.is_empty() && policy.jegotrip_agent(index) {
+                let mut seed = [0u8; 16];
+                SystemRandom::new().fill(&mut seed).map_err(|_| RouterIoError::Entropy)?;
+                let prefix = seed[..12].try_into().map_err(|_| RouterIoError::Entropy)?;
+                let id = u32::from_be_bytes(seed[12..].try_into().map_err(|_| RouterIoError::Entropy)?);
+                // Positive signed IDs with room for subsequent resolve/peer calls.
+                path.tracker.enable_jegotrip_agent(prefix, (id & 0x3fff_ffff) as i32 + 1)?;
+            }
         }
         // Before any peer clock observation, native D639F4 clears delay/loss.
         let timing=RouterTiming{word1:Instant::now().duration_since(start).as_millis() as u16,word2:0,byte6:0};

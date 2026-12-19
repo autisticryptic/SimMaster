@@ -6,6 +6,26 @@ fn owner()->AttemptOwner{let mut s=HostingSession::new("fixture-router".into());
 fn anchor(root:&str,port:u16)->RouterAnchor<'_>{RouterAnchor{router_id:12001,host:"127.0.0.1",port,authority:"127.0.0.1",root,enable_sni:false, tls_server_name: None }}
 fn policy(root:&str,port:u16)->RouterPolicy{RouterPolicy::supplied(&format!("Router:tls -h 127.0.0.1 -p {port} -ri 12001;"),&[anchor(root,port)]).unwrap()}
 #[test]
+fn service_framing_requires_exact_installed_router_and_an_explicit_server_first_policy() {
+    let cert = Certificates::generate("DNS:cloud.juphoon.com");
+    for (host, name, port, expected) in [
+        ("awstlsa.jegotrip.com.cn", "cloud.juphoon.com", 10900, true),
+        ("awstlsb.jegotrip.com.cn", "cloud.juphoon.com", 10900, true),
+        ("awstlsa.jegotrip.com.cn.invalid", "cloud.juphoon.com", 10900, false),
+        ("awstlsa.jegotrip.com.cn", "unrelated.invalid", 10900, false),
+        ("awstlsa.jegotrip.com.cn", "cloud.juphoon.com", 10901, false),
+    ] {
+        let policy = RouterPolicy::supplied(&format!("Router:tls -h {host} -p {port} -ri 12001;"), &[
+            RouterAnchor { host, port, authority:host, router_id:12001, root:&cert.root, enable_sni:true, tls_server_name:Some(name) }
+        ]).unwrap();
+        assert!(!policy.jegotrip_agent(0));
+        let policy = policy.with_server_hello(true).unwrap();
+        assert_eq!(policy.jegotrip_agent(0), expected);
+        assert!(!policy.jegotrip_agent(1));
+    }
+}
+
+#[test]
 fn all_router_endpoints_must_have_one_exact_trust_association_before_dns(){
  let cert=Certificates::generate("IP:127.0.0.1");let reference="Router:tls -h 127.0.0.1 -p 443 -ri 12001;tls -h 127.0.0.2 -p 444 -ri 12002;";
  assert!(RouterPolicy::supplied(reference,&[anchor(&cert.root,443)]).is_err());
