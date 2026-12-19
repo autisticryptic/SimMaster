@@ -46,6 +46,8 @@ fn assignment_failures_are_terminal_without_exposing_reply_material() {
     for (reason, code) in [
         (RouterConnectError::AssignmentRpcError, "jegotrip_router_assignment_rpc_error"),
         (RouterConnectError::AssignmentDeclined, "jegotrip_router_assignment_declined"),
+        (RouterConnectError::AssignmentHintRejected, "jegotrip_router_assignment_hint_rejected"),
+        (RouterConnectError::AssignmentDeclinedAgain, "jegotrip_router_assignment_declined_again"),
         (RouterConnectError::AssignmentReason, "jegotrip_router_assignment_reason"),
         (RouterConnectError::AssignmentInvalid, "jegotrip_router_assignment_invalid"),
         (RouterConnectError::Rejected, "jegotrip_router_control_rejected"),

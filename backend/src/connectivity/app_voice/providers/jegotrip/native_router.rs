@@ -210,6 +210,7 @@ pub enum RouterConnectError {
     // Initial logical address assignment only. Never retain the remote text,
     // result value, address or other response material in a diagnostic.
     AssignmentRpcError, AssignmentDeclined, AssignmentReason, AssignmentInvalid,
+    AssignmentHintRejected, AssignmentDeclinedAgain,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouterConnectPhase { Initial, Pending, Connected, Closed }
@@ -340,6 +341,16 @@ impl fmt::Debug for VerifiedRouterData {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("VerifiedRouterData(<redacted>)") }
 }
 
+/// Do not scan an arbitrary error string for digits. Accept just the protocol
+/// marker and a canonical nonzero u16; never interpret a host, URL or port.
+fn assignment_hint(reason: &[u8]) -> Option<i32> {
+    let digits = reason.strip_prefix(b"Router.")?;
+    if !(1..=5).contains(&digits.len()) || digits[0] == b'0' || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(digits).ok()?.parse::<u16>().ok().map(i32::from)
+}
+
 pub struct RouterConnectTracker {
     owner: super::session::AttemptOwner,
     scope: super::rpc_pending::RpcConnectionScope,
@@ -349,6 +360,9 @@ pub struct RouterConnectTracker {
     // Per-connection RPC correlation, unrelated to credentials or the node ID.
     agent_prefix: Option<[u8; 12]>,
     assignment_call: i32,
+    allowed_backends: Vec<i32>,
+    pending_backend: Option<i32>,
+    backend_changed: bool,
     access: Vec<(&'static [u8], zeroize::Zeroizing<Vec<u8>>)>,
     next_control_id: Option<i32>,
     pending_resolve: Option<PendingResolve>,
@@ -394,7 +408,8 @@ impl RouterConnectTracker {
         }).collect();
         let port_clock = super::router_ports::PortClock::for_original(owner.clone(), scope.clone());
         Ok(Self { owner, scope, router_id, nonce, hello_source: None, access, mtu, sequence, port_clock, assigned_ids: None, node_levels: [0; 4], node_report: None, pending_feedback: 0,
-            agent_prefix: None, assignment_call: 1, next_control_id: Some(2), pending_resolve: None, pending_peer: None, peer_binding: None, resolution: None, data: Vec::new(), data_bytes: 0,
+            agent_prefix: None, assignment_call: 1, allowed_backends: Vec::new(), pending_backend: None,
+            backend_changed: false, next_control_id: Some(2), pending_resolve: None, pending_peer: None, peer_binding: None, resolution: None, data: Vec::new(), data_bytes: 0,
             deadline: now.checked_add(timeout).ok_or(RouterConnectError::Configuration)?, last_now: now,
             phase: RouterConnectPhase::Initial, path_timing: super::router_timing::PathTiming::new(now), receiver: PathReceiver::default(), common: super::transport_packets::CallAssembler::default() })
     }
@@ -408,6 +423,8 @@ impl RouterConnectTracker {
     }
     pub fn phase(&self) -> RouterConnectPhase { if self.scope.is_open() { self.phase } else { RouterConnectPhase::Closed } }
     pub fn close(&mut self) {
+        self.pending_backend = None;
+        self.allowed_backends.clear();
         self.phase = RouterConnectPhase::Closed; self.scope.close(); self.receiver.close(); self.path_timing.close(); self.common.close(); self.access.clear();
         self.pending_resolve = None; self.pending_peer = None; self.peer_binding = None; self.resolution = None; self.data.clear(); self.data_bytes = 0;
         self.assigned_ids = None; self.node_levels.fill(0); self.node_report = None; self.pending_feedback = 0;
@@ -457,15 +474,34 @@ impl RouterConnectTracker {
         self.hello_source = Some(source);
         Ok(())
     }
-    pub(super) fn enable_jegotrip_agent(&mut self, prefix: [u8; 12], first: i32) -> Result<(), RouterConnectError> {
+    pub(super) fn enable_jegotrip_agent(&mut self, prefix: [u8; 12], first: i32, backends: Vec<i32>) -> Result<(), RouterConnectError> {
         if self.phase() != RouterConnectPhase::Initial || self.hello_source.is_none() || self.agent_prefix.is_some()
-            || !self.access.is_empty() || first <= 0 || first == i32::MAX {
+            || !self.access.is_empty() || first <= 0 || first == i32::MAX || backends.len() > 16
+            || backends.iter().any(|&id| id == self.router_id || !(1..=65535).contains(&id)) {
             return Err(RouterConnectError::Configuration);
         }
+        self.allowed_backends = backends;
         self.agent_prefix = Some(prefix);
         self.assignment_call = first;
         self.next_control_id = first.checked_add(1);
         Ok(())
+    }
+    pub(super) fn follow_assignment(&mut self, owner: &super::session::AttemptOwner, scope: &super::rpc_pending::RpcConnectionScope,
+        timing: super::packet_transport::RouterTiming, now: Instant) -> Result<Option<PreparedRouterConnect>, RouterConnectError> {
+        if !self.accepts(owner,scope) { return Ok(None); }
+        let Some(id) = self.pending_backend.take() else { return Ok(None); };
+        self.check_time(now)?;
+        if self.phase != RouterConnectPhase::Pending || self.assigned_ids.is_some() || self.backend_changed
+            || self.agent_prefix.is_none() || !self.allowed_backends.contains(&id) {
+            self.close(); return Err(RouterConnectError::AssignmentHintRejected);
+        }
+        let call = self.next_control_id.ok_or(RouterConnectError::Configuration)?;
+        self.assignment_call = call;
+        self.next_control_id = call.checked_add(1);
+        self.backend_changed = true;
+        self.router_id = id;
+        self.phase = RouterConnectPhase::Initial;
+        self.prepare(owner,scope,timing,now)
     }
     pub fn prepare(&mut self, owner: &super::session::AttemptOwner, scope: &super::rpc_pending::RpcConnectionScope,
         timing: super::packet_transport::RouterTiming, now: Instant) -> Result<Option<PreparedRouterConnect>, RouterConnectError> {
@@ -705,6 +741,7 @@ impl RouterConnectTracker {
     }
     fn consume(&mut self, packets: &[TransportBytes], now: Instant) -> Result<Option<RouterAssignment>, RouterConnectError> {
         let mut assignment: Option<RouterAssignment> = None; let mut resolution: Option<RouterResolution> = None;
+        let mut backend_hint = None;
         let mut node_report: Option<super::router_control::RouterReport> = None;
         let mut peer_reply: Option<super::router_peer::PeerReply> = None;
         for raw in packets {
@@ -766,7 +803,20 @@ impl RouterConnectTracker {
                 let node = reader.u32().map_err(|_| RouterConnectError::Protocol)?;
                 let footer = super::rpc_stream::read_footer(&mut reader).map_err(|_| RouterConnectError::Protocol)?;
                 reader.finish().map_err(|_| RouterConnectError::Protocol)?;
-                if !accepted { return Err(RouterConnectError::AssignmentDeclined); }
+                if !accepted {
+                    if self.backend_changed { return Err(RouterConnectError::AssignmentDeclinedAgain); }
+                    if self.agent_prefix.is_none() || !footer.reason.starts_with(b"Router.") {
+                        return Err(RouterConnectError::AssignmentDeclined);
+                    }
+                    let id = assignment_hint(footer.reason).filter(|id| self.allowed_backends.contains(id))
+                        .ok_or(RouterConnectError::AssignmentHintRejected)?;
+                    if !footer.properties.is_empty() || assignment.is_some() || backend_hint.is_some() || self.pending_backend.is_some() {
+                        return Err(RouterConnectError::AssignmentHintRejected);
+                    }
+                    backend_hint = Some(id);
+                    continue;
+                }
+                if backend_hint.is_some() || self.pending_backend.is_some() { return Err(RouterConnectError::AssignmentHintRejected); }
                 if !footer.reason.is_empty() { return Err(RouterConnectError::AssignmentReason); }
                 if router == 0 || node == 0 { return Err(RouterConnectError::AssignmentInvalid); }
                 if let Some(prior) = &assignment {
@@ -805,6 +855,7 @@ impl RouterConnectTracker {
         }
         // Publish only after the ENTIRE endpoint-TLS group has parsed. Later
         // malformed packets close the scope and invalidate all retained results.
+        if let Some(id) = backend_hint { self.pending_backend = Some(id); }
         if assignment.is_some() { self.phase = RouterConnectPhase::Connected; self.assigned_ids = assignment.as_ref().map(|original| (original.router, original.node)); }
         if let Some(report) = node_report { self.node_levels = report.levels; self.node_report = Some((report, now)); }
         if let Some(resolution) = resolution { self.pending_resolve = None; self.resolution = Some(resolution); }

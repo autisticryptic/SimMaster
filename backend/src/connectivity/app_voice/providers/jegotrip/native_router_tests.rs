@@ -180,10 +180,10 @@ fn agent_assignment_ignores_old_call_id_and_keeps_the_original_peer_scope() {
     let cert = Certificates::generate("DNS:fixture.invalid");
     let (protocol, owner, scope, mut engine, mut server, now) = endpoint_setup(&cert, &tokio_rustls::rustls::version::TLS12);
     let mut tracker = tracker(&owner, &scope, ROUTER_FIXTURE_ID, now);
-    assert!(tracker.enable_jegotrip_agent([3;12], 55).is_err());
+    assert!(tracker.enable_jegotrip_agent([3;12], 55, vec![]).is_err());
     tracker.finish_hello(123, 7, 41, now).unwrap();
-    tracker.enable_jegotrip_agent([3;12], 55).unwrap();
-    assert!(tracker.enable_jegotrip_agent([4;12], 56).is_err());
+    tracker.enable_jegotrip_agent([3;12], 55, vec![]).unwrap();
+    assert!(tracker.enable_jegotrip_agent([4;12], 56, vec![]).is_err());
     let first = tracker.prepare(&owner, &scope, timing(), now).unwrap().unwrap();
     let bytes = first.packets_for(&owner,&scope).unwrap()[0].expose_to_transport();
     assert_eq!(&bytes[20..23], &[0xff,0xff,0]);
@@ -203,6 +203,68 @@ fn agent_assignment_ignores_old_call_id_and_keeps_the_original_peer_scope() {
     let next = tracker.prepare_resolve(&owner,&scope,resolution_endpoint(&reference),timing(),now+Duration::from_secs(1),now).unwrap().unwrap();
     assert_eq!(next.call_id(),56);
     assert_eq!(protocol.phase(),super::super::arc_session::ArcPhase::Initial);
+}
+
+#[test]
+fn assignment_hint_is_one_exact_nonzero_identifier_not_an_address_or_error_substring() {
+    for bad in ["Router.","Router.0","Router.01","Router.65536","Router.1234567","Router.1 ",
+        "Router.1.invalid","Router.42:80","Denied Router.2","Router.1 Router.2","Router.+7","Router.42\0"] {
+        assert_eq!(assignment_hint(bad.as_bytes()),None);
+    }
+    assert_eq!(assignment_hint(b"Router.65535"),Some(65535));
+}
+
+#[test]
+fn approved_backend_hint_requires_another_matched_success_on_the_same_tls_scope_and_budget() {
+    use super::super::tls_engine::tests::{Certificates, endpoint_setup};
+    let cert = Certificates::generate("DNS:fixture.invalid");
+    let frame = |seq:u16, id, accepted, reason:&[u8]| {
+        let mut bytes = control_reply(id,0,accepted,None,if accepted {7} else {0},reason);
+        bytes[..2].copy_from_slice(&seq.to_be_bytes());
+        bytes.splice(20..20,[0xff,0xff]); bytes
+    };
+    for case in ["ok", "denied", "unknown", "mixed", "timeout", "same", "second"] {
+        let (protocol,owner,scope,mut engine,mut server,now) = endpoint_setup(&cert,&tokio_rustls::rustls::version::TLS12);
+        let mut t = tracker(&owner,&scope,ROUTER_FIXTURE_ID,now);
+        t.finish_hello(123,7,41,now).unwrap();
+        t.enable_jegotrip_agent([3;12],55,vec![12002]).unwrap();
+        t.prepare(&owner,&scope,timing(),now).unwrap();
+        let deadline = t.next_deadline().unwrap();
+        let reason = match case { "denied"=>"denied", "same"=>"Router.12001", "unknown"=>"Router.12003", _=>"Router.12002" };
+        let hint = frame(40,55,false,reason.as_bytes());
+        let conflicting = frame(41,55,true,b"");
+        let mut group = vec![hint.as_slice()];
+        if case=="mixed" { group.push(&conflicting); }
+        let input=endpoint_peer_group(&owner,&scope,&mut engine,&mut server,&group,now);
+        let result=t.on_packets(&owner,&scope,input,now);
+        if matches!(case,"denied"|"same"|"unknown"|"mixed") {
+            assert!(result.is_err());assert!(!scope.is_open());continue;
+        }
+        assert!(result.unwrap().is_none());assert!(t.assigned_ids.is_none());
+        assert!(t.follow_assignment(&control_owner(),&scope,timing(),now).unwrap().is_none());
+        if case=="timeout" {
+            assert_eq!(t.follow_assignment(&owner,&scope,timing(),deadline).err(),Some(RouterConnectError::Timeout));
+            assert!(!scope.is_open()); continue;
+        }
+        let request=t.follow_assignment(&owner,&scope,timing(),now).unwrap().unwrap();
+        assert_eq!(t.next_deadline(),Some(deadline));
+        let bytes=request.packets_for(&owner,&scope).unwrap()[0].expose_to_transport();
+        let rpc=super::super::rpc_envelope::decode_request(&bytes[23..]).unwrap();
+        assert_eq!(rpc.call_id,56);assert_eq!(&rpc.arguments[13..],&12002u32.to_be_bytes());
+        assert_eq!(&rpc.arguments[9..13],&123u32.to_be_bytes());
+        assert!(t.follow_assignment(&owner,&scope,timing(),now).unwrap().is_none());
+        let late=frame(41,55,true,b"");
+        let input=endpoint_peer_group(&owner,&scope,&mut engine,&mut server,&[&late],now);
+        assert!(t.on_packets(&owner,&scope,input,now).unwrap().is_none());
+        let reply=if case=="second" {frame(42,56,false,b"Router.12001")} else {frame(42,56,true,b"")};
+        let input=endpoint_peer_group(&owner,&scope,&mut engine,&mut server,&[&reply],now);
+        let result=t.on_packets(&owner,&scope,input,now);
+        if case=="second" {assert_eq!(result.err(),Some(RouterConnectError::AssignmentDeclinedAgain)); assert!(!scope.is_open());}
+        else {
+            assert_eq!(result.unwrap().unwrap().ids_for(&owner,&scope),Some((12002,7)));
+            assert_eq!(protocol.phase(),super::super::arc_session::ArcPhase::Initial);
+        }
+    }
 }
 
 #[test]

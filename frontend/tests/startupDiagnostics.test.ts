@@ -22,7 +22,7 @@ void test('unknown native startup diagnostics never reflect private strings URLs
 })
 void test('router assignment diagnostics identify the rejection without suggesting a new login', () => {
   for (const [suffix, text] of [['rpc_error', '返回服务错误'], ['declined', '拒绝分配地址'],
-    ['reason', '回执包含错误说明'], ['invalid', '编号为零']]) {
+    ['reason', '回执包含错误说明'], ['invalid', '编号为零'], ['hint_rejected', '路由提示无效'], ['declined_again', '备用节点仍拒绝']]) {
     const label = startupFailureLabel({ phase: 'bootstrap', stage: 'router_control',
       code: `jegotrip_router_assignment_${suffix}`, reason: 'private-marker' })
     assert.ok(label.includes(text))
