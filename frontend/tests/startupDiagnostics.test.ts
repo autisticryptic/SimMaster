@@ -4,6 +4,19 @@ import { startupFailureLabel } from '../src/policies/appLogin.ts'
 
 const unknown = '来源未知 / 阶段未知：未识别的原生启动错误（仅失败阶段观察，不恢复连接或就绪）'
 
+void test('a closed startup queue retains its original transport cause without leaking the response', () => {
+  for (const [stage, code, reason] of [
+    ['logical_channel', 'jegotrip_channel_peer_reset', '重置'],
+    ['logical_channel', 'jegotrip_channel_packet_invalid', '确认序号'],
+    ['common_framing', 'jegotrip_common_peer_release', '主动释放'],
+    ['common_framing', 'jegotrip_rpc_truncated', '被截断'],
+  ]) {
+    const text = startupFailureLabel({ phase: 'bootstrap', stage, code, body: 'private-material' })
+    assert.ok(text.includes(reason))
+    assert.doesNotMatch(text, /private-material|密码|登录被拒/)
+  }
+})
+
 void test('bootstrap configuration errors are distinct from a rejected SDK login', () => {
   for (const code of ['jegotrip_config_submit_failed', 'jegotrip_config_response_closed', 'jegotrip_config_response_invalid',
     'jegotrip_config_rpc_error', 'jegotrip_config_declined', 'jegotrip_config_entry_missing', 'jegotrip_config_malformed',

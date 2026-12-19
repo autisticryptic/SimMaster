@@ -19,6 +19,34 @@ fn send(c:&mut ChannelCore,body:&[u8],now:Instant)->TransportBytes{
 }
 
 #[test]
+fn direct_agent_bare_ack_is_scoped_to_established_sent_history_not_a_probe_timer() {
+    let now = Instant::now();
+    assert!(core(now).enable_direct_ack().is_err());
+    let mut c = ready(now, 0x9000);
+    c.enable_direct_ack().unwrap();
+    assert!(c.enable_direct_ack().is_err());
+    let sent = send(&mut c, b"fixture-request", now);
+    let seq = native_channel::decode_packet(HeaderMode::Basic, sent.expose_to_transport()).unwrap().sequence;
+    let ack = wire(0x9001, PacketKind::Probe, 0, seq, seq, &[], false, &[]);
+    assert!(c.on_packet(ack.expose_to_transport(), now).unwrap().is_empty());
+    assert_eq!(c.delivered_rx.unwrap() as u16, 0x9000);
+    assert!(c.roots.is_empty() && c.next_wake().is_none());
+    assert!(c.next_packet(now + Duration::from_secs(4)).unwrap().is_none());
+    c.enable_idle_probes(ProbeMode::Receiver, now + Duration::from_secs(4)).unwrap();
+    for frame in [wire(0x9001, PacketKind::Probe, 0, seq + 1, seq, &[], false, &[]),
+        wire(0x9001, PacketKind::Probe, 1, seq, seq, &[], false, &[]),
+        wire(0x9001, PacketKind::Probe, 0, seq, seq, &[0; 4], false, &[])] {
+        let mut c = ready(now, 0x9000);
+        c.enable_direct_ack().unwrap();
+        let _ = send(&mut c, b"fixture-request", now);
+        assert_eq!(c.on_packet(frame.expose_to_transport(), now).err(), Some(ChannelError::Protocol));
+    }
+    let mut other = ready(now, 0x9000);
+    let _ = send(&mut other, b"fixture-request", now);
+    assert_eq!(other.on_packet(ack.expose_to_transport(), now).err(), Some(ChannelError::Protocol));
+}
+
+#[test]
 fn media_probe_is_opt_in_does_not_ack_itself_or_extend_a_deadline() {
     let now = Instant::now();
     let mut c = ready(now, 0x9000);

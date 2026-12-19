@@ -147,6 +147,9 @@ impl ArcProtocol {
     pub(super) fn observe_startup(&mut self, trace: &std::sync::Arc<super::startup_diagnostics::StartupTrace>) {
         self.rpc.observe_startup(trace);
     }
+    pub(super) fn pending_startup(&self) -> Option<std::sync::Arc<super::startup_diagnostics::StartupTrace>> {
+        self.rpc.pending_startup()
+    }
     pub fn take_hosting_tracker(&mut self) -> Result<HostingRpcTracker, ProtocolError> {
         Ok(self.rpc.take_hosting_tracker()?)
     }

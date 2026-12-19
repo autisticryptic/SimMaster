@@ -57,7 +57,13 @@ impl PreparedCommonRuntime{
             let stream=NetstreamPath::open(router,endpoint,index,self.attempt_end,timeouts.partial).await.map_err(|error|{
                 self.startup_trace.netstream(&self.owner,&self.scope,error);netstream_error(error)
             })?;
-            CommonPath::from_original(stream,timeouts.partial,compress_above).map_err(|error|{
+            CommonPath::from_original(stream,timeouts.partial,compress_above).and_then(|mut path| {
+                if identity == b"AccountEntry" && access.is_empty() && router_policy.len() > 0
+                    && (0..router_policy.len()).all(|i| router_policy.jegotrip_agent(i)) {
+                    path.enable_direct_agent()?;
+                }
+                Ok(path)
+            }).map_err(|error|{
                 self.startup_trace.common(&self.owner,&self.scope,error);common_error(error)
             })
         };
@@ -130,7 +136,12 @@ impl<I:AsyncRead+AsyncWrite+Unpin+Send+'static> Actor<I>{
         if self.tls.is_some()||self.io.is_some(){return RuntimeError::InvalidConfiguration;}
         let mut timer=tokio::time::interval(Duration::from_millis(20));timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop{
-            if let Err(error)=self.common_tick(){return error;}
+            if let Err(error)=self.common_tick(){
+                if error == RuntimeError::Timeout {
+                    if let Some(trace) = self.backend.pending_startup() { trace.runtime(&self.owner, &self.scope, error); }
+                }
+                return error;
+            }
             if self.events.is_closed(){return RuntimeError::Closed;}
             // One queued command gets service even when control IO made every
             //timer pulse overdue. We still service a read/timer step afterward,
@@ -156,15 +167,25 @@ impl<I:AsyncRead+AsyncWrite+Unpin+Send+'static> Actor<I>{
     }
     async fn receive_common_step(&mut self)->Result<(),RuntimeError>{
         let end=self.common_io_end(None)?;let owner=self.owner.clone();let scope=self.scope.clone();
+        // The receive path can close the original scope and drain the RPC
+        // table before the caller observes EOF on its event queue. Retain only
+        // this request's observer, not its payload or a new connection owner.
+        let startup = if self.native_attempt_end.is_some() { self.backend.pending_startup() } else { None };
         let common=self.common.as_mut().ok_or(RuntimeError::Closed)?;
         let input=tokio::select!{biased;
             _=scope.closed()=>return Err(RuntimeError::Closed),_=self.events.closed()=>return Err(RuntimeError::Closed),
-            result=common.try_receive_calls(&owner,&scope,end)=>result.map_err(common_error)?,
+            result=common.try_receive_calls(&owner,&scope,end)=>result.map_err(|error| {
+                if let Some(trace) = &startup { trace.receive(&owner, &scope, error); }
+                common_error(error)
+            })?,
         };
         if let Some(input)=input{
             self.retire_im_reads(Instant::now());
             let elapsed=self.elapsed_ms(Instant::now());
-            let events=self.backend.on_common_calls(&owner,&scope,self.common.as_ref().ok_or(RuntimeError::Closed)?,&input,elapsed).map_err(|_|RuntimeError::Protocol)?;
+            let events=self.backend.on_common_calls(&owner,&scope,self.common.as_ref().ok_or(RuntimeError::Closed)?,&input,elapsed).map_err(|error| {
+                if let Some(trace) = &startup { trace.rpc(&owner, &scope, error); }
+                RuntimeError::Protocol
+            })?;
             if Instant::now()>=end{return Err(RuntimeError::Timeout);}
             // Startup is a one-way phase. A later LogoutPending state must
             //never resurrect an expired login/initial-connection budget.

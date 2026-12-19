@@ -63,6 +63,45 @@ async fn open_client(p:super::super::router_connector::RouterPolicy,partial:Dura
  (CommonPath::from_original(stream,partial,Some(32)).unwrap(),original,scope)
 }
 #[tokio::test]
+async fn direct_agent_first_request_has_one_boundary_and_bare_ack_and_pong_are_not_replies() {
+    let cert = Certificates::generate("IP:127.0.0.1");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p = policy(&cert.root, listener.local_addr().unwrap().port());
+    let config = cert.server_config(&TLS13);
+    let server = async move {
+        let mut peer = CommonPeer::open(listener,config).await;
+        assert_eq!(peer.next_input_only().await.unwrap(), [0, 7]);
+        assert_eq!(peer.next_input_only().await.unwrap(), [2]);
+        let seq = peer.peer.next_channel;
+        peer.peer.next_channel += 1;
+        peer.peer.client_delivered = peer.last_client;
+        let ack = channel(seq, PacketKind::Probe, 0, peer.peer.client_high, peer.last_client, &[]);
+        let wire = peer.peer.routed(&ack);
+        peer.peer.tls.write_all(&wire).await.unwrap();
+        peer.send(&[vec![14],vec![1,9]]).await;
+        assert_eq!(peer.next().await.unwrap(), [0, 8]);
+        peer.send(&[vec![1,10]]).await;
+        peer.no_more_common().await;
+    };
+    let client = async move {
+        let (mut path, original, scope) = open_client(p, Duration::from_secs(2)).await;
+        path.enable_direct_agent().unwrap();
+        for n in [7u8, 8] {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            assert!(path.send_call(&original,&scope,CallKind::Request,&[n],deadline).await.unwrap());
+            let group = path.receive_calls(&original,&scope,deadline).await.unwrap().unwrap();
+            let calls = path.calls_for(&original, &scope, &group).unwrap();
+            assert_eq!(calls.len(),1);
+            assert_eq!(calls[0].kind,CallKind::Reply);
+            assert_eq!(calls[0].payload.expose_to_transport(),[n+2]);
+            assert!(path.controls.deadline().is_none());
+        }
+        path.close();
+    };
+    tokio::time::timeout(Duration::from_secs(12),async { tokio::join!(server,client); }).await.unwrap();
+}
+
+#[tokio::test]
 async fn physical_common_compressed_call_and_ping_reply_keep_original_cipher_and_socket(){
  let cert=Certificates::generate("IP:127.0.0.1");let listener=TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,0)).await.unwrap();let p=policy(&cert.root,listener.local_addr().unwrap().port());let config=cert.server_config(&TLS13);
  let response=reply_packet(b"original compressed response",true);

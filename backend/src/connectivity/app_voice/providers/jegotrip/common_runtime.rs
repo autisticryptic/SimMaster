@@ -21,7 +21,7 @@ pub(super) struct ScopedCommonCalls{owner:AttemptOwner,scope:RpcConnectionScope,
 impl fmt::Debug for ScopedCommonCalls{fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.write_str("ScopedCommonCalls(<redacted>)")}}
 pub(super) struct CommonPath{
     owner:AttemptOwner,scope:RpcConnectionScope,stream:NetstreamPath,assembler:CommonAssembler,
-    controls:CommonControls,live:Arc<AtomicBool>,compress_above:Option<usize>,
+    controls:CommonControls,live:Arc<AtomicBool>,compress_above:Option<usize>,first_boundary:bool,
 }
 impl fmt::Debug for CommonPath{fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.write_str("CommonPath(<redacted>)")}}
 impl Drop for CommonPath{fn drop(&mut self){self.close();}}
@@ -30,7 +30,12 @@ impl CommonPath{
         let owner=stream.owner();let scope=stream.scope();let now=Instant::now();
         if !stream.ready_for(&owner,&scope){return Err(CommonIoError::Scope);}
         if compress_above.is_some_and(|value|value==0||value>super::rpc_stream::MAX_STREAM_BYTES){return Err(CommonIoError::Configuration);}
-        Ok(Self{owner,scope,stream,assembler:CommonAssembler::new(partial_timeout,now)?,controls:CommonControls::new(now),live:Arc::new(AtomicBool::new(true)),compress_above})
+        Ok(Self{owner,scope,stream,assembler:CommonAssembler::new(partial_timeout,now)?,controls:CommonControls::new(now),live:Arc::new(AtomicBool::new(true)),compress_above,first_boundary:false})
+    }
+    pub(super) fn enable_direct_agent(&mut self) -> Result<(), CommonIoError> {
+        self.stream.enable_direct_ack()?;
+        self.first_boundary = true;
+        Ok(())
     }
     pub fn scope(&self)->RpcConnectionScope{self.scope.clone()}
     pub fn owner(&self)->AttemptOwner{self.owner.clone()}
@@ -80,7 +85,16 @@ impl CommonPath{
         let result=async{
             if !matches!(kind,CallKind::Request|CallKind::Reply){return Err(CommonIoError::Configuration);}
             self.tick(deadline)?;
-            let packets=common_packets::encode(kind,payload,NATIVE_FRAGMENT_THRESHOLD,self.compress_above)?;
+            let mut packets=common_packets::encode(kind,payload,NATIVE_FRAGMENT_THRESHOLD,self.compress_above)?;
+            // Rindt VirtualStream.SendBatch: a single Common Ping terminates
+            // the first call group. Queue it with the original request, not as
+            // an extra RPC. Neither ACK nor Pong can satisfy the pending call.
+            // Unlike an explicit RTT probe the boundary requires no separate
+            // Pong: the peer may send only a matched RPC reply.
+            if self.first_boundary && kind == CallKind::Request {
+                packets.push(TransportBytes::from_bytes(vec![2]));
+                self.first_boundary = false;
+            }
             self.tick(deadline)?;let end=self.bound(deadline);
             if !self.stream.send_records(owner,scope,&packets,end).await?{return Err(CommonIoError::Scope);}
             self.tick(deadline)?;Ok(true)
