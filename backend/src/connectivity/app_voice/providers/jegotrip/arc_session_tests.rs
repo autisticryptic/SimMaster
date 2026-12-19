@@ -197,6 +197,40 @@ fn rejected_login_or_terminal_error_cannot_authenticate() {
 }
 
 #[test]
+fn direct_app_config_keeps_route_order_and_records_only_matched_original_failures() {
+    use crate::connectivity::app_voice::providers::jegotrip::startup_diagnostics::{StartupTrace,StartupPhase,StartupStage};
+    for (status,stream,code) in [
+        (1u32, vec![], "jegotrip_config_rpc_error"),
+        (0, vec![0,1], "jegotrip_config_malformed"),
+        (0, vec![0;22], "jegotrip_config_declined"),
+        (0, {let mut empty = vec![0;22]; empty[1]=1; empty}, "jegotrip_config_entry_missing"),
+    ] {
+        let original = owner();
+        let mut rpc = ArcRpcSession::new(original.clone());
+        rpc.claim_common_transport().unwrap();
+        rpc.bind_common_identity(b"AccountEntry").unwrap();
+        let scope = rpc.connection_scope();
+        let trace = Arc::new(StartupTrace::original(original.clone(),scope.clone()));
+        rpc.observe_startup(&trace);
+        let fields = [RpcProperty{key:b"domain",value:b"102286"},RpcProperty{key:b"__magic",value:&[5;16]},
+            RpcProperty{key:b"__locate",value:b"direct"}];
+        let (id,encoded) = rpc.prepare_bootstrap(b"fixture",&fields).unwrap();
+        let req=decode_request(encoded.expose_to_transport()).unwrap();
+        assert_eq!(req.call_id,id);
+        assert_eq!(req.metadata,vec![fields[0],RpcProperty{key:b"id",value:b"AccountEntry"},fields[1],fields[2]]);
+        let mut response = reply(id,&stream);
+        response[5..9].copy_from_slice(&status.to_be_bytes());
+        assert!(rpc.on_reply(&owner(),&scope,&response).unwrap().is_none());
+        assert!(rpc.on_reply(&original,&scope,&reply(id+1,&stream)).unwrap().is_none());
+        assert!(trace.snapshot(&original,&scope,StartupPhase::Bootstrap).is_none());
+        assert!(matches!(rpc.on_reply(&original,&scope,&response).unwrap(),Some(ArcReply::Failure(_))));
+        let error=trace.snapshot(&original,&scope,StartupPhase::Bootstrap).unwrap();
+        assert_eq!(error.code,code);assert_eq!(error.stage,StartupStage::AppConfig);
+        assert!(error.blocks_reconnect());assert_eq!(rpc.phase(),ArcPhase::Closed);
+    }
+}
+
+#[test]
 fn bootstrap_is_owned_sequential_and_does_not_authenticate_or_mark_hosted() {
     let mut hosting = HostingSession::new("line-a".into());
     hosting.import(imported(), 100).unwrap();

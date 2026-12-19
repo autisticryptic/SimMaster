@@ -27,7 +27,7 @@ use super::{
     session::{AttemptOwner, BackendFailure, BackendFuture, GatewayRegistration, HostingBackend,
         SdkLoginRequest, STATUS_REGISTER, STATUS_UNREGISTER},
     tls_engine::{valid_authority, TlsError, TlsParameters},
-    startup_diagnostics::{StartupFailure,StartupPhase,StartupTrace},
+    startup_diagnostics::{ConfigFailure,StartupFailure,StartupPhase,StartupTrace},
     transport_actor::{self, RuntimeCommands, RuntimeError, RuntimeEvent, RuntimeHandle, RuntimePolicy, RuntimeReceipt},
 };
 use ring::rand::{SecureRandom, SystemRandom};
@@ -106,6 +106,20 @@ fn properties(input: &[RpcProperty<'_>], total: &mut usize) -> Result<Vec<Proper
 }
 fn borrowed(input: &[Property]) -> Vec<RpcProperty<'_>> {
     input.iter().map(|p| RpcProperty { key: &p.key, value: &p.value }).collect()
+}
+
+// The service's direct bootstrap envelope has its own per-request correlation
+// data. Never copy it from a phone, replace a configured route or supply id:
+// the original Common actor binds that from its own validated entry.
+fn config_routing<'a>(router: &super::router_connector::RouterPolicy, identity: &[u8], access: &[RpcProperty<'_>],
+    configured: &'a [Property], magic: &'a mut [u8;16]) -> Result<Vec<RpcProperty<'a>>, BackendFailure> {
+    if identity != b"AccountEntry" || !configured.is_empty() || !access.is_empty()
+        || router.len() == 0 || !(0..router.len()).all(|i| router.jegotrip_agent(i)) {
+        return Ok(borrowed(configured));
+    }
+    SystemRandom::new().fill(magic).map_err(|_| BackendFailure::Unavailable)?;
+    Ok(vec![RpcProperty {key:b"domain",value:b"102286"}, RpcProperty {key:b"__magic",value:magic},
+        RpcProperty {key:b"__locate",value:b"direct"}])
 }
 fn add_bytes(total: &mut usize, bytes: usize) -> Result<(), ProfileError> {
     *total = total.checked_add(bytes).ok_or(ProfileError::ResourceLimit)?;
@@ -915,6 +929,18 @@ impl NativeHostingBackend {
         // a TCP/TLS cause or replacing a more precise first observation.
         let result = tokio::time::timeout_at(deadline.into(),operation).await;
         match result {
+            Ok(Err(BackendFailure::Unavailable)) if self.profile.common_bootstrap.is_some() => {
+                if let Some((destination, bootstrap)) = &attempt.startup_traces {
+                    if in_bootstrap {
+                        if let (Some(trace), Some(scope)) = (bootstrap, &attempt.bootstrap_scope) {
+                            trace.app_config(&attempt.owner, scope, ConfigFailure::Reference);
+                        }
+                    } else {
+                        destination.app_config(&attempt.owner, &attempt.scope, ConfigFailure::Handoff);
+                    }
+                }
+                return Err(BackendFailure::Unavailable);
+            }
             Ok(result) => result?,
             Err(_) => {
                 if let Some((destination, bootstrap)) = &attempt.startup_traces {
@@ -940,6 +966,11 @@ impl NativeHostingBackend {
         let common=profile.common.as_ref().ok_or(BackendFailure::Unavailable)?;
         let scope=attempt.bootstrap_scope.as_ref().ok_or(BackendFailure::Unavailable)?;
         if prepared.connection_scope().matches(&attempt.scope)||!prepared.connection_scope().matches(scope){return Err(BackendFailure::Unavailable);}
+        let trace = prepared.startup_trace();
+        let failed = |reason| {
+            trace.app_config(&attempt.owner, scope, reason);
+            BackendFailure::Unavailable
+        };
         // The SDK reference only names the ORIGINAL bootstrap entry. Its TLS
         //authority/root never replaces the explicit physical Router trust.
         let decoded=super::legacy_config::decode_configuration(captured.reference.as_bytes(),profile.reference_decode_key.as_ref()).map_err(|_|BackendFailure::Unavailable)?;
@@ -957,33 +988,35 @@ impl NativeHostingBackend {
         if !scope.is_open()||lock(&attempt.state).retired{return Err(BackendFailure::Disconnected);}
         let(handle,mut events)=connected.attach().map_err(|_|BackendFailure::Disconnected)?;
         let commands=handle.command_handle();*owning=Some(handle);drop(owning);
-        let routing=borrowed(&bootstrap.routing);
+        let mut magic = [0u8;16];
+        let routing=config_routing(&common.router, entry.identity(), &access, &bootstrap.routing, &mut magic)
+            .map_err(|_| failed(ConfigFailure::Submit))?;
         let submitted=loop{
             match commands.bootstrap(&attempt.owner,scope,captured.appkey.as_bytes(),&routing).await{
                 Err(RuntimeError::Tls(TlsError::NotReady))=>tokio::time::sleep(TLS_RETRY_CADENCE).await,
                 Ok(receipt) if receipt.submitted_on(&attempt.owner,scope)=>break receipt,
-                _=>return Err(BackendFailure::Unavailable),
+                _=>return Err(failed(ConfigFailure::Submit)),
             }
         };
-        let call_id=submitted.call_id.ok_or(BackendFailure::Unavailable)?;
+        let call_id=submitted.call_id.ok_or_else(|| failed(ConfigFailure::Submit))?;
         let plan=loop{
             let event=tokio::select!{biased;
                 _=self.events.closed()=>return Err(BackendFailure::Disconnected),
-                event=events.recv()=>event.ok_or(BackendFailure::Unavailable)?,
+                event=events.recv()=>event.ok_or_else(|| failed(ConfigFailure::ResponseClosed))?,
             };
-            if event.terminal_failure(&attempt.owner,scope).is_some(){return Err(BackendFailure::Unavailable);}
+            if event.terminal_failure(&attempt.owner,scope).is_some(){return Err(failed(ConfigFailure::ResponseInvalid));}
             let visible=event.into_events(&attempt.owner,scope).ok_or(BackendFailure::Disconnected)?;
             let mut reply=None;
             for event in visible{match event{
                 OfflineEvent::Bootstrap(value) if value.call_id()==call_id&&reply.is_none()=>reply=Some(value),
-                OfflineEvent::Control(_)=>{},_=>return Err(BackendFailure::Unavailable),
+                OfflineEvent::Control(_)=>{},_=>return Err(failed(ConfigFailure::UnexpectedEvent)),
             }}
             if let Some(reply)=reply{
                 break ProvisionedCommonLogin::from_reply(&reply,&attempt.owner,scope,&attempt.scope,&common.router,
-                    profile.reference_decode_key.as_ref(),bootstrap.client_key.as_ref()).map_err(|_|BackendFailure::Unavailable)?;
+                    profile.reference_decode_key.as_ref(),bootstrap.client_key.as_ref()).map_err(|e| failed(ConfigFailure::Provision(e)))?;
             }
         };
-        if !plan.original_source_scope().matches(scope){return Err(BackendFailure::Unavailable);}
+        if !plan.original_source_scope().matches(scope){return Err(failed(ConfigFailure::Handoff));}
         // Immutable data is captured while the source is still open. Release
         //that owning actor before ANY destination connect; a cancelled Join
         //stays in this exact slot for logout cleanup instead of being replaced.

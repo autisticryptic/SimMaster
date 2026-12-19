@@ -15,7 +15,13 @@ use std::{fmt,sync::Mutex};
 pub enum StartupPhase { Bootstrap, Account }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize)]
 #[serde(rename_all="snake_case")]
-pub enum StartupStage { Preparation, Attempt, RouterConnect, RouterTls, RouterControl, RouterIo, LogicalChannel, CommonFraming }
+pub enum StartupStage { Preparation, Attempt, RouterConnect, RouterTls, RouterControl, RouterIo, LogicalChannel, CommonFraming, AppConfig }
+
+#[derive(Clone, Copy)]
+pub(super) enum ConfigFailure {
+    Reference, Submit, ResponseClosed, ResponseInvalid, UnexpectedEvent, Provision(super::runtime_provision::ProvisionError), Handoff,
+    RpcError, Declined, MissingEntry, Malformed,
+}
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize)]
 pub struct StartupFailure {
@@ -27,7 +33,8 @@ impl StartupFailure {
     /// A definitive reply cannot be treated as a transport outage just
     /// because the outer login API reports a closed connection.
     pub(super) fn blocks_reconnect(&self) -> bool {
-        matches!(self.code, "jegotrip_router_control_rejected" | "jegotrip_router_assignment_rpc_error"
+        (self.stage == StartupStage::AppConfig && self.code != "jegotrip_config_response_closed")
+        || matches!(self.code, "jegotrip_router_control_rejected" | "jegotrip_router_assignment_rpc_error"
             | "jegotrip_router_assignment_declined" | "jegotrip_router_assignment_reason"
             | "jegotrip_router_assignment_invalid" | "jegotrip_router_assignment_hint_rejected"
             | "jegotrip_router_assignment_declined_again")
@@ -72,6 +79,22 @@ impl StartupTrace {
         self.first.lock().unwrap_or_else(|p|p.into_inner()).and_then(|failure|{
             (failure.stage==StartupStage::RouterConnect&&failure.code=="jegotrip_connector_timeout").then_some(failure.connect_step).flatten().map(|step|StartupConnectDetail{phase,step})
         })
+    }
+    pub(super) fn app_config(&self, owner: &AttemptOwner, scope: &RpcConnectionScope, failure: ConfigFailure) {
+        let code = match failure {
+            ConfigFailure::Reference => "jegotrip_config_entry_invalid",
+            ConfigFailure::Submit => "jegotrip_config_submit_failed",
+            ConfigFailure::ResponseClosed => "jegotrip_config_response_closed",
+            ConfigFailure::ResponseInvalid => "jegotrip_config_response_invalid",
+            ConfigFailure::RpcError => "jegotrip_config_rpc_error",
+            ConfigFailure::Declined => "jegotrip_config_declined",
+            ConfigFailure::MissingEntry => "jegotrip_config_entry_missing",
+            ConfigFailure::Malformed => "jegotrip_config_malformed",
+            ConfigFailure::UnexpectedEvent => "jegotrip_config_event_invalid",
+            ConfigFailure::Provision(reason) => reason.code(),
+            ConfigFailure::Handoff => "jegotrip_config_handoff_failed",
+        };
+        self.record(owner, scope, Failure { stage: StartupStage::AppConfig, code, tls_reason: None, connect_step: None });
     }
     pub(super) fn runtime(&self,owner:&AttemptOwner,scope:&RpcConnectionScope,error:RuntimeError) {
         let code=match error {

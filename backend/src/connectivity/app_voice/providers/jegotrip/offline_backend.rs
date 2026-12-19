@@ -133,6 +133,9 @@ impl OfflineBackend {
     pub(super) fn alive_link(&self)->std::sync::Arc<super::alive_session::AliveLink>{self.protocol.alive_link()}
     pub(super) fn claim_common_transport(&mut self)->Result<(),ProtocolError>{self.protocol.claim_common_transport()}
     pub(super) fn bind_common_identity(&mut self,identity:&[u8])->Result<(),ProtocolError>{self.protocol.bind_common_identity(identity)}
+    pub(super) fn observe_startup(&mut self, trace: &std::sync::Arc<super::startup_diagnostics::StartupTrace>) {
+        self.protocol.observe_startup(trace);
+    }
     /// Only original CommonPath-produced groups enter this bridge. Normalising
     ///a completed logical message to the existing protocol parser does not
     ///forge VerifiedPlaintextPackets, an innerTLS handshake, or a new scope.

@@ -74,6 +74,7 @@ impl Drop for PendingRpc {
 /// Missing/retired ids are ignored, allocation never reuses a call id.
 pub struct ArcRpcSession {
     owner: AttemptOwner,
+    startup_trace: Option<std::sync::Weak<super::startup_diagnostics::StartupTrace>>,
     connection: RpcConnectionScope,
     phase: ArcPhase,
     next_id: Option<i32>,
@@ -195,12 +196,15 @@ impl ArcRpcSession {
     pub fn new(owner: AttemptOwner) -> Self {
         let connection=RpcConnectionScope::fresh();let call_book=CallBook::new(owner.clone(),connection.clone());
         let alive=super::alive_session::AliveLink::original(owner.clone(),connection.clone());
-        Self { owner, connection, phase: ArcPhase::Initial,
+        Self { owner, connection, phase: ArcPhase::Initial, startup_trace: None,
             next_id: Some(1), pending: BTreeMap::new(), authentication: None, hosting_tracker_taken: false,
             batch_scheduler_taken: false, packet_transport_taken: false,common_transport_claimed:false,common_identity:None,main_account:None,login_uri:None,login_application:None,login_domain:None,call_book,alive,im_replies:Vec::new(),received_replies:Vec::new(),user_read_replies:Vec::new(),send_replies:Vec::new() }
     }
 
     pub fn connection_scope(&self) -> RpcConnectionScope { self.connection.clone() }
+    pub(super) fn observe_startup(&mut self, trace: &Arc<super::startup_diagnostics::StartupTrace>) {
+        self.startup_trace = Some(Arc::downgrade(trace));
+    }
     pub(super) fn alive_link(&self)->Arc<super::alive_session::AliveLink>{self.alive.clone()}
     pub fn phase(&self) -> ArcPhase {
         if self.connection.is_open() { self.phase } else { ArcPhase::Closed }
@@ -389,7 +393,9 @@ impl ArcRpcSession {
         if self.pending.len() >= MAX_MAP_ENTRIES { return Err(CodecError::TooLarge); }
         let id = self.next_id.ok_or(CodecError::InvalidCallId)?;
         let metadata=self.account_metadata(metadata,self.common_identity.as_deref())?;
-        let bytes = encode_request(id, &metadata, method, arguments)?;
+        let bytes = if matches!(pending.kind, PendingKind::Bootstrap) && self.common_transport_claimed {
+            super::rpc_envelope::encode_bootstrap_request(id, &metadata, arguments)?
+        } else { encode_request(id, &metadata, method, arguments)? };
         self.next_id = id.checked_add(1);
         self.pending.insert(id, pending);
         Ok((id, bytes))
@@ -616,7 +622,19 @@ impl ArcRpcSession {
                     call_id: reply.call_id, properties: result.properties.iter().map(|p| (p.key.to_vec(), p.value.to_vec())).collect(),
                     account_entry: result.account_entry.to_vec(), account_alive: result.account_alive.to_vec(), user_entry: result.user_entry.to_vec(),
                     footer_properties: result.footer.properties.iter().map(|p| (p.key.to_vec(), p.value.to_vec())).collect() }),
-                Err(_) => self.failure(),
+                Err(error) => {
+                    use super::startup_diagnostics::ConfigFailure;
+                    if let Some(trace) = self.startup_trace.as_ref().and_then(std::sync::Weak::upgrade) {
+                        let reason = match error {
+                            _ if reply.result_code != 0 => ConfigFailure::RpcError,
+                            CodecError::RemoteFailure => ConfigFailure::Declined,
+                            CodecError::InvalidField => ConfigFailure::MissingEntry,
+                            _ => ConfigFailure::Malformed,
+                        };
+                        trace.app_config(owner, connection, reason);
+                    }
+                    self.failure()
+                }
             },
             PendingKind::Login => match decode_login_session_result(reply.result_code, reply.result_stream) {
                 Ok(result) if self.phase == ArcPhase::LoginPending => {

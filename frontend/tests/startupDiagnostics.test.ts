@@ -4,6 +4,16 @@ import { startupFailureLabel } from '../src/policies/appLogin.ts'
 
 const unknown = '来源未知 / 阶段未知：未识别的原生启动错误（仅失败阶段观察，不恢复连接或就绪）'
 
+void test('bootstrap configuration errors are distinct from a rejected SDK login', () => {
+  for (const code of ['jegotrip_config_submit_failed', 'jegotrip_config_response_closed', 'jegotrip_config_response_invalid',
+    'jegotrip_config_rpc_error', 'jegotrip_config_declined', 'jegotrip_config_entry_missing', 'jegotrip_config_malformed',
+    'jegotrip_provision_configuration_invalid', 'jegotrip_provision_reference_unsupported', 'jegotrip_provision_property_missing']) {
+    const text = startupFailureLabel({ phase: 'bootstrap', stage: 'app_config', code })
+    assert.match(text, /Bootstrap \/ 获取初始配置：/)
+    assert.doesNotMatch(text, /未识别|密码|登录被拒/)
+  }
+})
+
 void test('native startup TLS failure identifies the original bootstrap phase without claiming an exact certificate cause', () => {
   const label = startupFailureLabel({ phase: 'bootstrap', stage: 'router_tls', code: 'jegotrip_tls_handshake_failed' })
   assert.equal(label, 'Bootstrap / Router TLS：TLS握手或证书验证失败（仅失败阶段观察，不恢复连接或就绪）')

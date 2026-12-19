@@ -73,6 +73,26 @@ pub(super) fn encode_router_agent(call_id: i32, prefix: [u8; 12], method: &[u8],
     Ok(w.finish())
 }
 
+/// The direct AppConfig agent puts the service domain before the object id.
+/// The Common actor has already bound that id. Other profiles keep their
+/// original canonical encoding, including duplicate-key validation.
+pub(super) fn encode_bootstrap_request(id: i32, metadata: &[RpcProperty<'_>], arguments: &[u8])
+    -> Result<RpcBytes, CodecError> {
+    let method = super::rpc_bootstrap::GET_APP_CONFIGS_METHOD.as_bytes();
+    if let [domain, magic, locate, object] = metadata {
+        if domain.key == b"domain" && domain.value == b"102286" && object.key == b"id" && object.value == b"AccountEntry"
+            && magic.key == b"__magic" && magic.value.len() == 16 && locate.key == b"__locate" && locate.value == b"direct" {
+            require_call_id(id)?;
+            let mut w = Writer::new();
+            w.i32(id)?; w.u32(4)?;
+            for field in [domain, object, magic, locate] { w.bytes(field.key)?; w.bytes(field.value)?; }
+            w.bytes(method)?; w.bytes(arguments)?;
+            return Ok(w.finish());
+        }
+    }
+    encode_request(id, metadata, method, arguments)
+}
+
 pub fn decode_request(bytes: &[u8]) -> Result<RpcRequest<'_>, CodecError> {
     let mut reader = Reader::new(bytes)?;
     let call_id = reader.i32()?;

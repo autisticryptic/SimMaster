@@ -210,8 +210,16 @@ export function startupFailureLabel(failure: unknown): string {
   const own = (values: Record<string, string>, key: unknown) => typeof key === 'string' && Object.prototype.hasOwnProperty.call(values, key) ? values[key] : undefined
   const phase = own({ bootstrap: 'Bootstrap', account: '账号连接' }, fields.phase) ?? '来源未知'
   const stage = own({ preparation: '准备参数', attempt: '启动流程（具体阶段未确认）', router_connect: 'Router TCP/DNS', router_tls: 'Router TLS', router_control: 'Router控制',
-    router_io: 'Router收发', logical_channel: '逻辑通道', common_framing: 'Common封装' }, fields.stage) ?? '阶段未知'
+    router_io: 'Router收发', logical_channel: '逻辑通道', common_framing: 'Common封装', app_config: '获取初始配置' }, fields.stage) ?? '阶段未知'
   const reasons: Record<string, string> = {
+    jegotrip_config_entry_invalid: '初始配置入口无效', jegotrip_config_submit_failed: '初始配置请求未能提交',
+    jegotrip_config_response_closed: '收到配置回执前通道已关闭', jegotrip_config_response_invalid: '服务端未接受请求或配置回执无效',
+    jegotrip_config_rpc_error: '初始配置服务返回错误', jegotrip_config_declined: '服务端拒绝下发初始配置',
+    jegotrip_config_entry_missing: '配置回执缺少账号入口', jegotrip_config_malformed: '配置回执格式不兼容',
+    jegotrip_config_event_invalid: '配置回执与当前请求不匹配', jegotrip_config_handoff_failed: '无法将初始配置交给账号连接',
+    jegotrip_provision_scope_invalid: '初始配置已不属于当前连接', jegotrip_provision_configuration_invalid: '无法读取服务端返回的配置',
+    jegotrip_provision_reference_unsupported: '暂不支持返回的账号入口格式', jegotrip_provision_property_missing: '服务端配置缺少必需字段',
+    jegotrip_provision_property_invalid: '服务端配置字段无效', jegotrip_provision_resource_limit: '服务端配置超过大小上限',
     jegotrip_tls_handshake_failed: 'TLS握手或证书验证失败', jegotrip_tls_deadline_expired: 'TLS截止时间已到',
     jegotrip_tls_closed: 'TLS连接已关闭', jegotrip_connector_io_failed: '连接I/O失败', jegotrip_connector_timeout: '连接超时',
     jegotrip_router_control_rejected: 'Router拒绝连接', jegotrip_router_control_protocol_failed: 'Router控制响应无效',

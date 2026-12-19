@@ -375,7 +375,7 @@ export interface AppLoginAttempt {
 
 export interface JegotripStartupFailure {
   phase: 'bootstrap' | 'account'
-  stage: 'preparation' | 'attempt' | 'router_connect' | 'router_tls' | 'router_control' | 'router_io' | 'logical_channel' | 'common_framing'
+  stage: 'preparation' | 'attempt' | 'router_connect' | 'router_tls' | 'router_control' | 'router_io' | 'logical_channel' | 'common_framing' | 'app_config'
   code: string
 }
 export interface JegotripStartupTlsDetail {

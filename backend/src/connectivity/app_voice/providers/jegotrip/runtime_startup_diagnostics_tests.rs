@@ -3,6 +3,52 @@ use super::*;
 use crate::connectivity::app_voice::providers::jegotrip::{startup_diagnostics::{StartupPhase,StartupStage},
     account_runtime::AccountManager,account_test_support::TempDatabase};
 
+#[test]
+fn bootstrap_direct_metadata_is_isolated_to_the_installed_service_and_never_overrides_an_explicit_route() {
+    use crate::connectivity::app_voice::providers::jegotrip::router_connector::{RouterAnchor, RouterPolicy};
+    let cert=Certificates::generate("DNS:cloud.juphoon.com");
+    let host="awstlsa.jegotrip.com.cn";
+    let router=RouterPolicy::supplied(&format!("Router:tls -h {host} -p 10900 -ri 12001;"),&[
+        RouterAnchor{host,authority:host,router_id:12001,port:10900,root:&cert.root,enable_sni:true,tls_server_name:Some("cloud.juphoon.com")}]).unwrap().with_server_hello(true).unwrap();
+    let mut buf=[0u8;16];
+    assert!(config_routing(&router,b"Other",&[],&[],&mut buf).unwrap().is_empty());
+    let supplied=[Property{key:b"domain".to_vec(),value:b"fixture".to_vec()}];
+    assert_eq!(config_routing(&router,b"AccountEntry",&[],&supplied,&mut buf).unwrap(),borrowed(&supplied));
+    let fields=config_routing(&router,b"AccountEntry",&[],&[],&mut buf).unwrap();
+    assert_eq!(fields.len(),3);
+    assert_eq!(fields[0], RpcProperty{key:b"domain",value:b"102286"});
+    assert_eq!(fields[1].key,b"__magic");assert_eq!(fields[1].value.len(),16);
+    assert_eq!(fields[2],RpcProperty{key:b"__locate",value:b"direct"});
+}
+
+#[tokio::test]
+async fn matched_bootstrap_missing_properties_has_a_finite_cause_and_never_dials_the_account() {
+    let cert=Certificates::generate("IP:127.0.0.1");
+    let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port=listener.local_addr().unwrap().port();
+    let server=cert.server_config(&TLS13);
+    let worker=tokio::spawn(async move {
+        let mut peer=CommonPeer::open(listener,server).await;
+        let packet=peer.next().await.unwrap();
+        let call=decode_request(&packet[1..]).unwrap();
+        let mut w=Writer::new();w.boolean(true).unwrap();w.properties(&[]).unwrap();
+        w.bytes(DESTINATION.as_bytes()).unwrap();w.bytes(b"").unwrap();w.bytes(b"").unwrap();w.bytes(b"").unwrap();
+        peer.send(&[reply(call.call_id,w.finish().expose_to_transport())]).await;
+        peer.no_more_common().await;
+    });
+    let profile=RuntimeProfile::supplied_common_bootstrap(bootstrap_inputs(),bootstrap_common(&cert.root,port),bootstrap_route()).unwrap();
+    let connector=Arc::new(LegacyDenied{calls:AtomicUsize::new(0)});
+    let (backend,_events)=NativeHostingBackend::new(profile,connector.clone());
+    let original=owner();
+    assert_eq!(backend.login(original.clone(),SdkLoginRequest{server_address:BOOTSTRAP_SDK,..request(&cert.root)}).await,Err(BackendFailure::Unavailable));
+    let failure=backend.startup_failure_observation(&original).unwrap();
+    assert_eq!(failure.phase, StartupPhase::Bootstrap);assert_eq!(failure.stage,StartupStage::AppConfig);
+    assert_eq!(failure.code,"jegotrip_provision_property_missing");assert!(failure.blocks_reconnect());
+    assert_eq!(connector.calls.load(Ordering::Acquire),0);
+    backend.logout(original).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5),worker).await.unwrap().unwrap();
+}
+
 async fn no_payload_on_bad_name(listener:TcpListener,server:Arc<tokio_rustls::rustls::ServerConfig>) {
     tokio::time::timeout(Duration::from_secs(8),async move {
         let (tcp,_)=listener.accept().await.unwrap();
