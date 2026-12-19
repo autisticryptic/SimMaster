@@ -27,13 +27,14 @@ fn service_framing_requires_exact_installed_router_and_an_explicit_server_first_
 
 #[test]
 fn logical_backend_must_already_be_in_the_same_service_and_share_the_installed_root() {
-    let root=Certificates::generate("DNS:cloud.juphoon.com").root;
-    let other=Certificates::generate("DNS:other.invalid").root;
+    let original=Certificates::generate("DNS:cloud.juphoon.com");
+    let different=Certificates::generate("DNS:other.invalid");
+    let root=original.root.as_str();
     let a="awstlsa.jegotrip.com.cn";
     let b="awstlsb.jegotrip.com.cn";
-    for (second, allowed) in [(&root,true),(&other,false)] {
+    for (second, allowed) in [(root,true),(different.root.as_str(),false)] {
         let policy=RouterPolicy::supplied(&format!("Router:tls -h {a} -p 10900 -ri 12001;tls -h {b} -p 10900 -ri 12002;"),&[
-            RouterAnchor{router_id:12001,host:a,port:10900,authority:a,root:&root,enable_sni:true,tls_server_name:Some("cloud.juphoon.com")},
+            RouterAnchor{router_id:12001,host:a,port:10900,authority:a,root,enable_sni:true,tls_server_name:Some("cloud.juphoon.com")},
             RouterAnchor{router_id:12002,host:b,port:10900,authority:b,root:second,enable_sni:true,tls_server_name:Some("cloud.juphoon.com")}
         ]).unwrap().with_server_hello(true).unwrap();
         assert_eq!(policy.logical_backends(0),if allowed {vec![12002]} else {vec![]});
