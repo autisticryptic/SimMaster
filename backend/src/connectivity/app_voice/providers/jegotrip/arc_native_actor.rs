@@ -28,6 +28,7 @@ pub(crate) fn prepare_common(owner:AttemptOwner,policy:RuntimePolicy,attempt_end
     let mut backend=Box::new(OfflineBackend::new(owner.clone()));backend.claim_common_transport().map_err(|_|RuntimeError::InvalidConfiguration)?;
     let scope=backend.connection_scope();
     let startup_trace=Arc::new(StartupTrace::original(owner.clone(),scope.clone()));
+    backend.observe_startup(&startup_trace);
     Ok(PreparedCommonRuntime{owner,scope,backend:Some(backend),policy:Some(policy),startup_trace,start,attempt_end,transferred:false})
 }
 impl PreparedCommonRuntime{

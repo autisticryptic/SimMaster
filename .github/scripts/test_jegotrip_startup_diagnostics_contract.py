@@ -16,7 +16,7 @@ class StartupDiagnosticContracts(unittest.TestCase):
     def test_diagnostic_shape_is_finite_and_not_deserializable_authority(self):
         text = native('startup_diagnostics.rs')
         self.assertIn('pub enum StartupPhase { Bootstrap, Account }', text)
-        self.assertIn('pub enum StartupStage { Preparation, Attempt, RouterConnect, RouterTls, RouterControl, RouterIo, LogicalChannel, CommonFraming }', text)
+        self.assertIn('pub enum StartupStage { Preparation, Attempt, RouterConnect, RouterTls, RouterControl, RouterIo, LogicalChannel, CommonFraming, AppConfig }', text)
         fields = text.split('pub struct StartupFailure {', 1)[1].split('}', 1)[0]
         self.assertEqual(re.findall(r'pub (\w+):', fields), ['phase', 'stage', 'code'])
         self.assertIn("pub code:&'static str", fields)

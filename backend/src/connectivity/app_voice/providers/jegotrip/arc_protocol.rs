@@ -144,6 +144,9 @@ impl ArcProtocol {
         -> Result<TlsEngine, TlsError> { self.rpc.take_tls_engine(route, parameters, now) }
     pub(super) fn claim_common_transport(&mut self)->Result<(),ProtocolError>{Ok(self.rpc.claim_common_transport()?)}
     pub(super) fn bind_common_identity(&mut self,identity:&[u8])->Result<(),ProtocolError>{Ok(self.rpc.bind_common_identity(identity)?)}
+    pub(super) fn observe_startup(&mut self, trace: &std::sync::Arc<super::startup_diagnostics::StartupTrace>) {
+        self.rpc.observe_startup(trace);
+    }
     pub fn take_hosting_tracker(&mut self) -> Result<HostingRpcTracker, ProtocolError> {
         Ok(self.rpc.take_hosting_tracker()?)
     }
