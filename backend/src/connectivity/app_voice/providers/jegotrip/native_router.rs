@@ -205,7 +205,12 @@ impl PathReceiver {
 /// Original Router-agent connection control over the separately verified
 /// endpoint packet boundary. This is NOT an SDK login or incoming grant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RouterConnectError { Configuration, Pending, Timeout, ClockRollback, Rejected, Protocol }
+pub enum RouterConnectError {
+    Configuration, Pending, Timeout, ClockRollback, Rejected, Protocol,
+    // Initial logical address assignment only. Never retain the remote text,
+    // result value, address or other response material in a diagnostic.
+    AssignmentRpcError, AssignmentDeclined, AssignmentReason, AssignmentInvalid,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouterConnectPhase { Initial, Pending, Connected, Closed }
 fn timing_error(error: super::router_timing::TimingError) -> RouterConnectError {
@@ -737,14 +742,16 @@ impl RouterConnectTracker {
             let reply = super::rpc_envelope::decode_reply(common.payload.expose_to_transport()).map_err(|_| RouterConnectError::Protocol)?;
             if self.phase == RouterConnectPhase::Pending && reply.call_id != 1 { continue; }
             if self.phase == RouterConnectPhase::Pending {
-                if reply.result_code != 0 { return Err(RouterConnectError::Rejected); }
+                if reply.result_code != 0 { return Err(RouterConnectError::AssignmentRpcError); }
                 let mut reader = super::rpc_stream::Reader::new(reply.result_stream).map_err(|_| RouterConnectError::Protocol)?;
                 let accepted = reader.boolean().map_err(|_| RouterConnectError::Protocol)?;
                 let router = if self.router_id > 0 { self.router_id as u32 } else { reader.u32().map_err(|_| RouterConnectError::Protocol)? };
                 let node = reader.u32().map_err(|_| RouterConnectError::Protocol)?;
                 let footer = super::rpc_stream::read_footer(&mut reader).map_err(|_| RouterConnectError::Protocol)?;
                 reader.finish().map_err(|_| RouterConnectError::Protocol)?;
-                if !accepted || !footer.reason.is_empty() || router == 0 || node == 0 { return Err(RouterConnectError::Rejected); }
+                if !accepted { return Err(RouterConnectError::AssignmentDeclined); }
+                if !footer.reason.is_empty() { return Err(RouterConnectError::AssignmentReason); }
+                if router == 0 || node == 0 { return Err(RouterConnectError::AssignmentInvalid); }
                 if let Some(prior) = &assignment {
                     if prior.router != router || prior.node != node { return Err(RouterConnectError::Protocol); }
                 } else {

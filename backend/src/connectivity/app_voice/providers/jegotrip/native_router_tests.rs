@@ -213,13 +213,18 @@ fn actual_endpoint_tls_router_connect_assigns_only_logical_ids_after_matched_rep
 fn router_connect_rejected_zero_or_nonzero_outer_results_never_assign_or_grant_sdk() {
     use super::super::tls_engine::tests::{Certificates, endpoint_setup, server_output}; use std::io::Write;
     let cert = Certificates::generate("DNS:fixture.invalid");
-    for reply in [control_reply(1, 0, false, None, 7, b""), control_reply(1, 0, true, None, 0, b""),
-        control_reply(1, 0, true, None, 7, b"fixture rejection"), control_reply(1, 1, true, None, 7, b"")] {
+    for (reply, expected) in [
+        (control_reply(1, 0, false, None, 7, b""), RouterConnectError::AssignmentDeclined),
+        (control_reply(1, 0, false, None, 0, b"fixture rejection"), RouterConnectError::AssignmentDeclined),
+        (control_reply(1, 0, true, None, 0, b""), RouterConnectError::AssignmentInvalid),
+        (control_reply(1, 0, true, None, 7, b"fixture rejection"), RouterConnectError::AssignmentReason),
+        (control_reply(1, 1, true, None, 7, b""), RouterConnectError::AssignmentRpcError),
+    ] {
         let (protocol, owner, scope, mut engine, mut server, now) = endpoint_setup(&cert, &tokio_rustls::rustls::version::TLS13);
         let mut tracker = tracker(&owner, &scope, ROUTER_FIXTURE_ID, now); tracker.prepare(&owner, &scope, timing(), now).unwrap();
         server.writer().write_all(super::super::packet_stream::encode_packet_stream_frame(&reply).unwrap().expose_to_transport()).unwrap();
         let cipher = server_output(&mut server); let input = engine.on_wire_bytes(&owner, &scope, &cipher, now).unwrap().unwrap().plaintext;
-        assert_eq!(tracker.on_packets(&owner, &scope, input, now).err(), Some(RouterConnectError::Rejected));
+        assert_eq!(tracker.on_packets(&owner, &scope, input, now).err(), Some(expected));
         assert_eq!(tracker.phase(), RouterConnectPhase::Closed); assert_eq!(protocol.phase(), super::super::arc_session::ArcPhase::Closed);
     }
 }

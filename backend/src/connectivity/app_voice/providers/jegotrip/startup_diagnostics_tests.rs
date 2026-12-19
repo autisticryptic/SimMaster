@@ -42,6 +42,27 @@ fn startup_router_failure_categories_do_not_conflate_tcp_tls_and_router_rejectio
     }
 }
 #[test]
+fn assignment_failures_are_terminal_without_exposing_reply_material() {
+    for (reason, code) in [
+        (RouterConnectError::AssignmentRpcError, "jegotrip_router_assignment_rpc_error"),
+        (RouterConnectError::AssignmentDeclined, "jegotrip_router_assignment_declined"),
+        (RouterConnectError::AssignmentReason, "jegotrip_router_assignment_reason"),
+        (RouterConnectError::AssignmentInvalid, "jegotrip_router_assignment_invalid"),
+        (RouterConnectError::Rejected, "jegotrip_router_control_rejected"),
+    ] {
+        let original = owner();
+        let scope = RpcConnectionScope::fresh();
+        let trace = StartupTrace::original(original.clone(), scope.clone());
+        trace.router(&original, &scope, RouterIoError::Control(reason));
+        trace.runtime(&original, &scope, RuntimeError::Closed);
+        let failure = trace.snapshot(&original, &scope, StartupPhase::Bootstrap).unwrap();
+        assert_eq!(failure.stage, StartupStage::RouterControl);
+        assert_eq!(failure.code, code);
+        assert!(failure.blocks_reconnect());
+        assert!(!StartupFailure { code: "jegotrip_router_control_timeout", ..failure }.blocks_reconnect());
+    }
+}
+#[test]
 fn startup_logical_channel_and_common_errors_are_distinct_data_only() {
     let original=owner();let scope=RpcConnectionScope::fresh();let trace=StartupTrace::original(original.clone(),scope.clone());
     trace.netstream(&original,&scope,NetstreamError::Timeout);

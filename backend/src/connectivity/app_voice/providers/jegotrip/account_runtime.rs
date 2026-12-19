@@ -1088,6 +1088,7 @@ fn schedule_reconnect(run: &Arc<ManagedRun>) {
     if run.manual_cleanup.load(Ordering::SeqCst) || !run.finalized.load(Ordering::SeqCst) { return; }
     let terminal = *lock(&run.terminal_observation);
     let retryable = terminal.is_some_and(|t| t.phase == Phase::Disconnected && reconnect_retryable(t.error))
+        && !terminal.and_then(|t| t.startup_failure).is_some_and(|failure| failure.blocks_reconnect())
         && run.credential_expiry.is_none_or(|at| at > unix_now());
     if !retryable { *lock(&run.reconnect_state) = Some("not_retryable"); return; }
     // Do not reset the attempt budget on a partial registration.
