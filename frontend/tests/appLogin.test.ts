@@ -94,6 +94,7 @@ void test('only authentication rejection and expiry prompt a configured receiver
   }
   for (const [last_error, label, stage] of [
     ['app_account_session_revoked', '接收会话已撤销', 0], ['app_account_hosting_rejected', '托管注册被拒', 1],
+    ['app_account_sdk_response_invalid', 'SDK 登录响应异常', 0],
     ['app_account_sdk_reply_timeout', 'SDK 登录超时', 0], ['app_account_hosting_reply_timeout', '托管注册超时', 1],
   ] as const) {
     assert.equal(receiverNeedsLogin({ ...receiver, last_error }), false)

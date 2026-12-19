@@ -15,7 +15,10 @@ use std::{fmt,sync::Mutex};
 pub enum StartupPhase { Bootstrap, Account }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize)]
 #[serde(rename_all="snake_case")]
-pub enum StartupStage { Preparation, Attempt, RouterConnect, RouterTls, RouterControl, RouterIo, LogicalChannel, CommonFraming, AppConfig }
+pub enum StartupStage { Preparation, Attempt, RouterConnect, RouterTls, RouterControl, RouterIo, LogicalChannel, CommonFraming, AppConfig, SdkLogin }
+
+#[derive(Clone, Copy)]
+pub(super) enum LoginFailure { RpcError, Declined, InvalidFields, Malformed, ServerChanged, StateMismatch }
 
 #[derive(Clone, Copy)]
 pub(super) enum ConfigFailure {
@@ -33,7 +36,8 @@ impl StartupFailure {
     /// A definitive reply cannot be treated as a transport outage just
     /// because the outer login API reports a closed connection.
     pub(super) fn blocks_reconnect(&self) -> bool {
-        (self.stage == StartupStage::AppConfig && self.code != "jegotrip_config_response_closed")
+        self.stage == StartupStage::SdkLogin
+        || (self.stage == StartupStage::AppConfig && self.code != "jegotrip_config_response_closed")
         || matches!(self.code, "jegotrip_router_control_rejected" | "jegotrip_router_assignment_rpc_error"
             | "jegotrip_router_assignment_declined" | "jegotrip_router_assignment_reason"
             | "jegotrip_router_assignment_invalid" | "jegotrip_router_assignment_hint_rejected"
@@ -95,6 +99,17 @@ impl StartupTrace {
             ConfigFailure::Handoff => "jegotrip_config_handoff_failed",
         };
         self.record(owner, scope, Failure { stage: StartupStage::AppConfig, code, tls_reason: None, connect_step: None });
+    }
+    pub(super) fn login(&self, owner: &AttemptOwner, scope: &RpcConnectionScope, failure: LoginFailure) {
+        let code = match failure {
+            LoginFailure::RpcError => "jegotrip_login_rpc_error",
+            LoginFailure::Declined => "jegotrip_login_declined",
+            LoginFailure::InvalidFields => "jegotrip_login_fields_invalid",
+            LoginFailure::Malformed => "jegotrip_login_malformed",
+            LoginFailure::ServerChanged => "jegotrip_login_server_changed",
+            LoginFailure::StateMismatch => "jegotrip_login_state_mismatch",
+        };
+        self.record(owner, scope, Failure {stage: StartupStage::SdkLogin, code, tls_reason: None, connect_step: None});
     }
     pub(super) fn runtime(&self,owner:&AttemptOwner,scope:&RpcConnectionScope,error:RuntimeError) {
         let code=match error {

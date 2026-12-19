@@ -116,6 +116,7 @@ export function receiverStatus(receiver?: AppAccountView) {
   if (['authentication_failed', 'disconnected'].includes(receiver.phase)) {
     switch (receiver.last_error) {
       case 'app_account_authentication_rejected': return { label: 'SDK 登录被拒', stage: 0 }
+      case 'app_account_sdk_response_invalid': return { label: 'SDK 登录响应异常', stage: 0 }
       case 'app_account_session_revoked': return { label: '接收会话已撤销', stage: 0 }
       case 'app_account_hosting_rejected': return { label: '托管注册被拒', stage: 1 }
       case 'app_account_sdk_reply_timeout': return { label: 'SDK 登录超时', stage: 0 }
