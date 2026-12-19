@@ -20,6 +20,15 @@ void test('unknown native startup diagnostics never reflect private strings URLs
   assert.equal(label, unknown)
   for (const value of ['private-password', 'private.invalid', 'secret', 'token=']) assert.equal(label.includes(value), false)
 })
+void test('router assignment diagnostics identify the rejection without suggesting a new login', () => {
+  for (const [suffix, text] of [['rpc_error', '返回服务错误'], ['declined', '拒绝分配地址'],
+    ['reason', '回执包含错误说明'], ['invalid', '编号为零']]) {
+    const label = startupFailureLabel({ phase: 'bootstrap', stage: 'router_control',
+      code: `jegotrip_router_assignment_${suffix}`, reason: 'private-marker' })
+    assert.ok(label.includes(text))
+    assert.doesNotMatch(label, /private-marker|重新登录|密码/)
+  }
+})
 void test('native startup diagnostic labels reject malformed and prototype property inputs', () => {
   for (const key of ['constructor', '__proto__', 'toString', 'hasOwnProperty']) {
     assert.equal(startupFailureLabel({ phase: key, stage: key, code: key }), unknown)

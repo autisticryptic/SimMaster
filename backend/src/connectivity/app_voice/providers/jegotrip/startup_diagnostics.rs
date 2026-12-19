@@ -23,6 +23,15 @@ pub struct StartupFailure {
     pub stage:StartupStage,
     pub code:&'static str,
 }
+impl StartupFailure {
+    /// A definitive reply cannot be treated as a transport outage just
+    /// because the outer login API reports a closed connection.
+    pub(super) fn blocks_reconnect(&self) -> bool {
+        matches!(self.code, "jegotrip_router_control_rejected" | "jegotrip_router_assignment_rpc_error"
+            | "jegotrip_router_assignment_declined" | "jegotrip_router_assignment_reason"
+            | "jegotrip_router_assignment_invalid")
+    }
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize)]
 pub struct StartupTlsDetail {pub phase:StartupPhase,pub reason:TlsFailureReason}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize)]
@@ -109,6 +118,10 @@ fn router_failure(error:RouterIoError)->Failure {
             RouterConnectError::Configuration=>"jegotrip_router_control_configuration_invalid",
             RouterConnectError::Pending=>"jegotrip_router_control_pending",RouterConnectError::Timeout=>"jegotrip_router_control_timeout",
             RouterConnectError::ClockRollback=>"jegotrip_router_control_clock_rollback",RouterConnectError::Rejected=>"jegotrip_router_control_rejected",
+            RouterConnectError::AssignmentRpcError=>"jegotrip_router_assignment_rpc_error",
+            RouterConnectError::AssignmentDeclined=>"jegotrip_router_assignment_declined",
+            RouterConnectError::AssignmentReason=>"jegotrip_router_assignment_reason",
+            RouterConnectError::AssignmentInvalid=>"jegotrip_router_assignment_invalid",
             RouterConnectError::Protocol=>"jegotrip_router_control_protocol_failed",
         }),
         RouterIoError::Scope=>(StartupStage::RouterIo,"jegotrip_router_scope_closed"),RouterIoError::Io=>(StartupStage::RouterIo,"jegotrip_router_io_failed"),
