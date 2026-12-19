@@ -131,6 +131,7 @@ const errors: Record<string, string> = {
   app_account_alive_outage: '独立保活通道持续离线，接收器已停止。',
   app_account_alive_unavailable: '独立保活通道不可用，请检查服务返回的地址和安装配置。',
   app_account_authentication_rejected: '无忧行拒绝了接收器登录，请核对账号认证状态。',
+  app_account_sdk_response_invalid: 'SDK 登录响应未通过检查，已暂停接收。这不代表账号密码错误。',
   app_account_hosting_rejected: '无忧行拒绝了托管注册，请核对托管业务状态。',
   app_account_credential_expired: '认证已过期，请重新登录账号。',
   app_account_disconnected: '接收器与无忧行的连接已断开。',
@@ -210,8 +211,11 @@ export function startupFailureLabel(failure: unknown): string {
   const own = (values: Record<string, string>, key: unknown) => typeof key === 'string' && Object.prototype.hasOwnProperty.call(values, key) ? values[key] : undefined
   const phase = own({ bootstrap: 'Bootstrap', account: '账号连接' }, fields.phase) ?? '来源未知'
   const stage = own({ preparation: '准备参数', attempt: '启动流程（具体阶段未确认）', router_connect: 'Router TCP/DNS', router_tls: 'Router TLS', router_control: 'Router控制',
-    router_io: 'Router收发', logical_channel: '逻辑通道', common_framing: 'Common封装', app_config: '获取初始配置' }, fields.stage) ?? '阶段未知'
+    router_io: 'Router收发', logical_channel: '逻辑通道', common_framing: 'Common封装', app_config: '获取初始配置', sdk_login: 'SDK 登录' }, fields.stage) ?? '阶段未知'
   const reasons: Record<string, string> = {
+    jegotrip_login_rpc_error: '登录服务返回错误，已暂停接收', jegotrip_login_declined: '服务端未接受本次登录，请在官方 App 核对账号与托管状态',
+    jegotrip_login_fields_invalid: '响应缺少有效的账号或会话信息', jegotrip_login_malformed: '登录响应格式不兼容',
+    jegotrip_login_server_changed: '返回的账号服务与当前连接不一致，未切换服务', jegotrip_login_state_mismatch: '响应与当前登录状态不匹配',
     jegotrip_config_entry_invalid: '初始配置入口无效', jegotrip_config_submit_failed: '初始配置请求未能提交',
     jegotrip_config_response_closed: '收到配置回执前通道已关闭', jegotrip_config_response_invalid: '服务端未接受请求或配置回执无效',
     jegotrip_config_rpc_error: '初始配置服务返回错误', jegotrip_config_declined: '服务端拒绝下发初始配置',

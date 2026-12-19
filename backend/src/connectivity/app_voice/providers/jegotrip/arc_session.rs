@@ -20,6 +20,7 @@ use super::{
     rpc_pending::{HostingRpcTracker, OwnedRpcCallback, RpcConnectionScope},
     rpc_stream::{CodecError, RpcBytes, RpcFooter, RpcProperty, MAX_FIELD_BYTES, MAX_MAP_ENTRIES},
     session::{AttemptOwner, BackendFailure},
+    startup_diagnostics::LoginFailure,
     transport_packets::TransportError,
 };
 use std::{collections::BTreeMap, fmt, sync::Arc};
@@ -399,8 +400,8 @@ impl ArcRpcSession {
         if self.pending.len() >= MAX_MAP_ENTRIES { return Err(CodecError::TooLarge); }
         let id = self.next_id.ok_or(CodecError::InvalidCallId)?;
         let metadata=self.account_metadata(metadata,self.common_identity.as_deref())?;
-        let bytes = if matches!(pending.kind, PendingKind::Bootstrap) && self.common_transport_claimed {
-            super::rpc_envelope::encode_bootstrap_request(id, &metadata, arguments)?
+        let bytes = if matches!(pending.kind, PendingKind::Bootstrap | PendingKind::Login) && self.common_transport_claimed {
+            super::rpc_envelope::encode_entry_request(id, &metadata, method, arguments)?
         } else { encode_request(id, &metadata, method, arguments)? };
         self.next_id = id.checked_add(1);
         self.pending.insert(id, pending);
@@ -571,6 +572,15 @@ impl ArcRpcSession {
             callback: Callback::Failure(BackendFailure::AuthenticationRejected) })
     }
 
+    // Keep the original terminal callback and authentication barriers. A
+    // malformed reply is not evidence that entering the password again helps.
+    fn login_failure(&mut self, reason: LoginFailure) -> ArcReply<'static> {
+        if let Some(trace) = self.startup_trace.as_ref().and_then(std::sync::Weak::upgrade) {
+            trace.login(&self.owner, &self.connection, reason);
+        }
+        self.failure()
+    }
+
     /// Caller delivers already-authenticated, demultiplexed reply bytes. Only a
     /// successful matched login emits SdkLogin, never hosting/channels readiness.
     /// A failed/false batch emits no nested results and closes this auth scope.
@@ -651,17 +661,23 @@ impl ArcRpcSession {
                     // transport existed, so anything else is refused here rather
                     // than silently ignored or rewritten.
                     if let Some(server) = result.main_account_server {
-                        if self.common_identity.as_deref() != Some(server) { return Ok(Some(self.failure())); }
+                        if self.common_identity.as_deref() != Some(server) { return Ok(Some(self.login_failure(LoginFailure::ServerChanged))); }
                     }
                     if let Some(account) = result.main_account { self.main_account = Some(Zeroizing::new(account.to_vec())); }
-                    let Some(selected_session_id) = pending.selected_session_id.take() else { return Ok(Some(self.failure())); };
+                    let Some(selected_session_id) = pending.selected_session_id.take() else { return Ok(Some(self.login_failure(LoginFailure::StateMismatch))); };
                     self.alive.bind_authenticated(&self.owner,&self.connection,result.user_id,&selected_session_id,result.session_token,self.main_account.as_deref().map(|v|v.as_slice()))?;
                     self.authentication = Some(ArcAuthentication { user_id: result.user_id.to_vec(),
                         selected_session_id, token: result.session_token.to_vec() });
                     self.phase = ArcPhase::Authenticated;
                     ArcReply::Login(OwnedRpcCallback { owner: self.owner.clone(), callback: Callback::SdkLogin { success: true } })
                 }
-                _ => self.failure(),
+                Ok(_) => self.login_failure(LoginFailure::StateMismatch),
+                Err(error) => self.login_failure(match error {
+                    _ if reply.result_code != 0 => LoginFailure::RpcError,
+                    CodecError::RemoteFailure => LoginFailure::Declined,
+                    CodecError::InvalidField => LoginFailure::InvalidFields,
+                    _ => LoginFailure::Malformed,
+                }),
             },
             PendingKind::Logout => match decode_logout_result(reply.result_code, reply.result_stream) {
                 Ok(result) if self.phase == ArcPhase::LogoutPending => {

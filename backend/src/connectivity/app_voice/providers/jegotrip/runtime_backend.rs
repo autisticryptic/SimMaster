@@ -108,7 +108,7 @@ fn borrowed(input: &[Property]) -> Vec<RpcProperty<'_>> {
     input.iter().map(|p| RpcProperty { key: &p.key, value: &p.value }).collect()
 }
 
-// The service's direct bootstrap envelope has its own per-request correlation
+// Each direct AccountEntry envelope has its own per-request correlation
 // data. Never copy it from a phone, replace a configured route or supply id:
 // the original Common actor binds that from its own validated entry.
 fn config_routing<'a>(router: &super::router_connector::RouterPolicy, identity: &[u8], access: &[RpcProperty<'_>],
@@ -908,8 +908,15 @@ impl NativeHostingBackend {
             tokio::spawn(Box::pin(event_pump(attempt.clone(),self.profile.clone(),self.events.clone(),runtime_events)));
             let mut client=borrowed(&self.profile.client_properties);
             if self.profile.include_device_id{if let Some(device)=&captured.device{client.push(RpcProperty{key:b"DeviceId",value:device.as_bytes()});}}
-            let routing=borrowed(&self.profile.login_routing);
             let derived=plan.as_ref().map(|plan|plan.fields_for(&attempt.owner,&attempt.scope,&common.router)).transpose().map_err(|_|BackendFailure::Unavailable)?;
+            // The account RPC is on a separate original connection. Only
+            // inherit the public direct namespace for the matching service
+            // domain returned by this bootstrap; never reuse its request id.
+            let mut magic = [0u8;16];
+            let routing = if derived.as_ref().is_some_and(|f| f.domain_id == b"102286")
+                && self.profile.common_bootstrap.as_ref().is_some_and(|b| b.routing.is_empty()) {
+                config_routing(&common.router, entry.identity(), &access, &self.profile.login_routing, &mut magic)?
+            } else { borrowed(&self.profile.login_routing) };
             if self.profile.gateway_uri.is_none(){
                 let domain=match &derived{Some(fields)=>fields.domain_name,None=>self.profile.domain_name.as_bytes()};
                 *lock(&attempt.session_uri)=Some(session_uri(&captured,domain)?);

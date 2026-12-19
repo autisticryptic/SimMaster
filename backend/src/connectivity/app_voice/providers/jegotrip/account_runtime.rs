@@ -1312,12 +1312,21 @@ async fn consume_events(run: std::sync::Weak<ManagedRun>, mut events: mpsc::Rece
                         if run.backend.complete_call(&owner,&scope,call.ticket(),false,&[]).await.is_err(){run.retire();}
                     }
                     BackendEventPayload::Terminal(reason) => {
+                        // The transport intentionally retires every unusable
+                        // login reply. Do not translate a protocol mismatch
+                        // into a request to replace the user's credentials.
+                        let code = if reason == BackendFailure::AuthenticationRejected
+                            && run.backend.startup_failure_observation(&owner).is_some_and(|failure|
+                                failure.stage == super::startup_diagnostics::StartupStage::SdkLogin
+                                && failure.code != "jegotrip_login_declined") {
+                            "app_account_sdk_response_invalid"
+                        } else { failure_code(reason) };
                         if run.accepting.load(Ordering::SeqCst) && !run.stopping.load(Ordering::SeqCst) {
-                            run.report_failure(&controller, controller.phase(), failure_code(reason));
+                            run.report_failure(&controller, controller.phase(), code);
                         }
                         let _ = controller.on_callback(&owner, Callback::Failure(reason), unix_now()).await;
                         let mut error = lock(&run.error);
-                        if reason != BackendFailure::Disconnected || error.is_none() { *error = Some(failure_code(reason)); }
+                        if reason != BackendFailure::Disconnected || error.is_none() { *error = Some(code); }
                         drop(error); run.retire();
                     }
                     BackendEventPayload::OfflineHint(hint) => {

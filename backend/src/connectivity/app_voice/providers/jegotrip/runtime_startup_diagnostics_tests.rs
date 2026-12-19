@@ -22,6 +22,53 @@ fn bootstrap_direct_metadata_is_isolated_to_the_installed_service_and_never_over
 }
 
 #[tokio::test]
+async fn invalid_native_login_reply_does_not_request_reauthentication_after_cleanup_or_stop() {
+    let cert = Certificates::generate("IP:127.0.0.1");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = cert.server_config(&TLS13);
+    let worker = tokio::spawn(async move {
+        for (method, body) in [("getAppConfigs.AccountEntry.Account",bootstrap_result()),
+            ("loginSession.AccountEntry.Account",vec![0,1])] {
+            let (socket,_) = listener.accept().await.unwrap();
+            let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target = relay.local_addr().unwrap();
+            let forward = tokio::spawn(async move {
+                let mut socket = socket;
+                let mut peer = tokio::net::TcpStream::connect(target).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut socket, &mut peer).await;
+            });
+            let mut peer = CommonPeer::open(relay,server.clone()).await;
+            let packet = peer.next().await.unwrap();
+            let req = decode_request(&packet[1..]).unwrap();
+            assert_eq!(req.method,method.as_bytes());
+            peer.send(&[reply(req.call_id,&body)]).await;
+            peer.no_more_common().await;
+            forward.await.unwrap();
+        }
+    });
+    let temp = TempDatabase::new();
+    let manager = AccountManager::new(temp.database.clone());
+    let mut config = bootstrap_account_config(&cert.root,port);
+    config.cleanup_on_disconnect = true;
+    let line = manager.create(config,100).await.unwrap().account.line_id;
+    let _ = manager.start(&line,1,100).await;
+    let failed = tokio::time::timeout(Duration::from_secs(8),async {
+        loop {
+            let view = manager.get(&line,100).await.unwrap();
+            if !view.io_cleanup_required && view.last_error.is_some() {break view;}
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(failed.last_error,Some("app_account_sdk_response_invalid"));
+    assert_eq!(failed.startup_failure.unwrap().code,"jegotrip_login_malformed");
+    assert!(!failed.incoming_message_ready && !failed.incoming_call_ready);
+    let stopped = manager.stop(&line,1,100).await.unwrap();
+    assert!(stopped.last_error.is_none());
+    tokio::time::timeout(Duration::from_secs(5),worker).await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn bootstrap_actor_preserves_remote_release_before_the_event_queue_closes() {
     let cert = Certificates::generate("IP:127.0.0.1");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

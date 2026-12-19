@@ -4,6 +4,16 @@ import { startupFailureLabel } from '../src/policies/appLogin.ts'
 
 const unknown = '来源未知 / 阶段未知：未识别的原生启动错误（仅失败阶段观察，不恢复连接或就绪）'
 
+void test('SDK login rejection is not confused with an invalid response or an account service change', () => {
+  for (const [suffix, reason] of [['rpc_error', '服务返回错误'], ['declined', '未接受本次登录'], ['fields_invalid', '缺少有效'],
+    ['malformed', '格式不兼容'], ['server_changed', '未切换服务'], ['state_mismatch', '状态不匹配']]) {
+    const text = startupFailureLabel({ phase: 'account', stage: 'sdk_login', code: `jegotrip_login_${suffix}`, detail: 'private-marker' })
+    assert.match(text, /^账号连接 \/ SDK 登录：/)
+    assert.ok(text.includes(reason))
+    assert.doesNotMatch(text, /private-marker|密码|重试/)
+  }
+})
+
 void test('a closed startup queue retains its original transport cause without leaking the response', () => {
   for (const [stage, code, reason] of [
     ['logical_channel', 'jegotrip_channel_peer_reset', '重置'],
