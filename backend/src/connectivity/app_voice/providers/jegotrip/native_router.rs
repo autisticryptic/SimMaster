@@ -346,6 +346,9 @@ pub struct RouterConnectTracker {
     router_id: i32,
     nonce: u32,
     hello_source: Option<u16>,
+    // Per-connection RPC correlation, unrelated to credentials or the node ID.
+    agent_prefix: Option<[u8; 12]>,
+    assignment_call: i32,
     access: Vec<(&'static [u8], zeroize::Zeroizing<Vec<u8>>)>,
     next_control_id: Option<i32>,
     pending_resolve: Option<PendingResolve>,
@@ -391,7 +394,7 @@ impl RouterConnectTracker {
         }).collect();
         let port_clock = super::router_ports::PortClock::for_original(owner.clone(), scope.clone());
         Ok(Self { owner, scope, router_id, nonce, hello_source: None, access, mtu, sequence, port_clock, assigned_ids: None, node_levels: [0; 4], node_report: None, pending_feedback: 0,
-            next_control_id: Some(2), pending_resolve: None, pending_peer: None, peer_binding: None, resolution: None, data: Vec::new(), data_bytes: 0,
+            agent_prefix: None, assignment_call: 1, next_control_id: Some(2), pending_resolve: None, pending_peer: None, peer_binding: None, resolution: None, data: Vec::new(), data_bytes: 0,
             deadline: now.checked_add(timeout).ok_or(RouterConnectError::Configuration)?, last_now: now,
             phase: RouterConnectPhase::Initial, path_timing: super::router_timing::PathTiming::new(now), receiver: PathReceiver::default(), common: super::transport_packets::CallAssembler::default() })
     }
@@ -454,6 +457,16 @@ impl RouterConnectTracker {
         self.hello_source = Some(source);
         Ok(())
     }
+    pub(super) fn enable_jegotrip_agent(&mut self, prefix: [u8; 12], first: i32) -> Result<(), RouterConnectError> {
+        if self.phase() != RouterConnectPhase::Initial || self.hello_source.is_none() || self.agent_prefix.is_some()
+            || !self.access.is_empty() || first <= 0 || first == i32::MAX {
+            return Err(RouterConnectError::Configuration);
+        }
+        self.agent_prefix = Some(prefix);
+        self.assignment_call = first;
+        self.next_control_id = first.checked_add(1);
+        Ok(())
+    }
     pub fn prepare(&mut self, owner: &super::session::AttemptOwner, scope: &super::rpc_pending::RpcConnectionScope,
         timing: super::packet_transport::RouterTiming, now: Instant) -> Result<Option<PreparedRouterConnect>, RouterConnectError> {
         if !self.accepts(owner, scope) { return Ok(None); }
@@ -468,16 +481,20 @@ impl RouterConnectTracker {
             b"clientConnect1.RouterClient.Common".as_slice()
         } else { b"clientConnect3.RouterClient.Common".as_slice() };
         let args = args.finish();
-        let packets = self.control_packets(1, method, args.expose_to_transport(), timing)?;
+        let packets = self.control_packets(self.assignment_call, method, args.expose_to_transport(), timing)?;
         self.phase = RouterConnectPhase::Pending;
         Ok(Some(PreparedRouterConnect { owner: self.owner.clone(), scope: self.scope.clone(), packets }))
     }
     fn control_packets(&mut self, call_id: i32, method: &[u8], arguments: &[u8],
         timing: super::packet_transport::RouterTiming) -> Result<Vec<TransportBytes>, RouterConnectError> {
         use super::rpc_stream::RpcProperty;
-        let mut metadata = vec![RpcProperty { key: b"id", value: b"Router" }, RpcProperty { key: b"arcVer", value: b"16777216" }];
-        metadata.extend(self.access.iter().map(|(key, value)| RpcProperty { key, value }));
-        let request = super::rpc_envelope::encode_request(call_id, &metadata, method, arguments).map_err(|_| RouterConnectError::Configuration)?;
+        let request = if let Some(prefix) = self.agent_prefix {
+            super::rpc_envelope::encode_router_agent(call_id, prefix, method, arguments)
+        } else {
+            let mut metadata = vec![RpcProperty { key: b"id", value: b"Router" }, RpcProperty { key: b"arcVer", value: b"16777216" }];
+            metadata.extend(self.access.iter().map(|(key, value)| RpcProperty { key, value }));
+            super::rpc_envelope::encode_request(call_id, &metadata, method, arguments)
+        }.map_err(|_| RouterConnectError::Configuration)?;
         let common = super::transport_packets::encode_call_packets(super::transport_packets::CallKind::Request,
             request.expose_to_transport(), super::transport_packets::TLS_FRAGMENT_THRESHOLD).map_err(|_| RouterConnectError::Configuration)?;
         let mut packets = Vec::new(); let mut sequence = self.sequence;
@@ -740,7 +757,7 @@ impl RouterConnectTracker {
             if matches!(common.kind, super::transport_packets::CallKind::Ping | super::transport_packets::CallKind::Pong) { continue; }
             if common.kind != super::transport_packets::CallKind::Reply { return Err(RouterConnectError::Protocol); }
             let reply = super::rpc_envelope::decode_reply(common.payload.expose_to_transport()).map_err(|_| RouterConnectError::Protocol)?;
-            if self.phase == RouterConnectPhase::Pending && reply.call_id != 1 { continue; }
+            if self.phase == RouterConnectPhase::Pending && reply.call_id != self.assignment_call { continue; }
             if self.phase == RouterConnectPhase::Pending {
                 if reply.result_code != 0 { return Err(RouterConnectError::AssignmentRpcError); }
                 let mut reader = super::rpc_stream::Reader::new(reply.result_stream).map_err(|_| RouterConnectError::Protocol)?;
