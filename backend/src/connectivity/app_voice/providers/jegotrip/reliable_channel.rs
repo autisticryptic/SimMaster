@@ -65,6 +65,7 @@ pub(super) struct ChannelCore {
     received: BTreeMap<u64, ReceivedRoot>, records: Records, partial_end: Option<Instant>, gap_end: Option<Instant>,
     ack_pending: bool, reset_reply: Option<u16>, rto: Duration, closed: bool,
     idle_probe: Option<(ProbeMode, Instant)>,
+    direct_ack: bool,
 }
 impl fmt::Debug for ChannelCore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("ChannelCore")
@@ -88,9 +89,18 @@ impl ChannelCore {
             sent: BTreeMap::new(), roots, queued: VecDeque::new(), start_rx: None, highest_rx: None, delivered_rx: None,
             seen: BTreeSet::new(), wire_hashes: BTreeMap::new(), root_hashes: BTreeMap::new(), received: BTreeMap::new(),
             records: Records::default(), partial_end: None, gap_end: None, ack_pending: false, reset_reply: None,
-            rto: Duration::from_millis(200), closed: false, idle_probe: None })
+            rto: Duration::from_millis(200), closed: false, idle_probe: None, direct_ack: false })
     }
     pub fn ready(&self) -> bool { !self.closed && self.start_acked && self.start_rx.is_some() }
+    /// The direct agent acknowledges DATA before SDK authentication. This is
+    /// receive-only: no probe timer, no relaxation of the Start/reset rules.
+    pub(super) fn enable_direct_ack(&mut self) -> Result<(), ChannelError> {
+        if !self.ready() || self.direct_ack || self.last_data_tx != self.start_tx {
+            return Err(ChannelError::Configuration);
+        }
+        self.direct_ack = true;
+        Ok(())
+    }
     /// Only established paths opt in. An idle ACK is never a record, an RPC
     /// or a delivery confirmation, and cannot renew any hard deadline.
     pub(super) fn enable_idle_probes(&mut self, mode: ProbeMode, now: Instant) -> Result<(), ChannelError> {
@@ -351,7 +361,9 @@ impl ChannelCore {
         if original.kind == PacketKind::Probe {
             // Bare ACKs are used on established opt-in streams. The reserved
             // reset marker above and all other probe formats remain strict.
-            let idle_ack = self.idle_probe.is_some() && self.ready() && original.data_gap == 0 && original.body.is_empty();
+            let direct = self.direct_ack && packet.kind == PacketKind::Probe
+                && extend(packet.ack_sequence, self.next_tx - 1).is_ok_and(|high| self.sent.contains_key(&high));
+            let idle_ack = (self.idle_probe.is_some() || direct) && self.ready() && original.data_gap == 0 && original.body.is_empty();
             if !idle_ack { Self::validate_probe(&original)?; }
         }
         if original.kind == PacketKind::Start && original.data_gap != 0 { return Err(ChannelError::Protocol); }

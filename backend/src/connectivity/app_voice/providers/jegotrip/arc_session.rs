@@ -205,6 +205,12 @@ impl ArcRpcSession {
     pub(super) fn observe_startup(&mut self, trace: &Arc<super::startup_diagnostics::StartupTrace>) {
         self.startup_trace = Some(Arc::downgrade(trace));
     }
+    pub(super) fn pending_startup(&self) -> Option<Arc<super::startup_diagnostics::StartupTrace>> {
+        if !self.common_transport_claimed || !self.pending.values().any(|p| matches!(p.kind, PendingKind::Bootstrap | PendingKind::Login)) {
+            return None;
+        }
+        self.startup_trace.as_ref()?.upgrade()
+    }
     pub(super) fn alive_link(&self)->Arc<super::alive_session::AliveLink>{self.alive.clone()}
     pub fn phase(&self) -> ArcPhase {
         if self.connection.is_open() { self.phase } else { ArcPhase::Closed }

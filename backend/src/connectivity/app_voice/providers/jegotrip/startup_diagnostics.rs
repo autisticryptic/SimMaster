@@ -133,6 +133,39 @@ impl StartupTrace {
         };
         self.record(owner,scope,Failure {stage:StartupStage::CommonFraming,code,tls_reason:None,connect_step:None});
     }
+    pub(super) fn receive(&self, owner: &AttemptOwner, scope: &RpcConnectionScope, error: CommonIoError) {
+        use super::{channel_session::SessionError, common_control::ControlError, common_packets::CommonError,
+            reliable_channel::ChannelError};
+        let (stage, code) = match error {
+            CommonIoError::Netstream(NetstreamError::Router(error)) => return self.router(owner, scope, error),
+            CommonIoError::Netstream(NetstreamError::Session(error)) => (StartupStage::LogicalChannel, match error {
+                SessionError::Channel(ChannelError::Timeout) => "jegotrip_logical_channel_timeout",
+                SessionError::Channel(ChannelError::PeerReset) => "jegotrip_channel_peer_reset",
+                SessionError::Channel(ChannelError::Protocol) => "jegotrip_channel_packet_invalid",
+                SessionError::Channel(ChannelError::Unsupported) => "jegotrip_channel_packet_unsupported",
+                SessionError::Channel(ChannelError::Window) => "jegotrip_channel_window_invalid",
+                SessionError::Record(error) => error.code(),
+                _ => "jegotrip_logical_channel_session_failed",
+            }),
+            CommonIoError::Netstream(error) => return self.netstream(owner, scope, error),
+            CommonIoError::Control(ControlError::RemoteReleased) => (StartupStage::CommonFraming, "jegotrip_common_peer_release"),
+            CommonIoError::Packet(CommonError::Compression(_)) => (StartupStage::CommonFraming, "jegotrip_common_compression_invalid"),
+            CommonIoError::Packet(CommonError::Fragment) => (StartupStage::CommonFraming, "jegotrip_common_fragment_invalid"),
+            CommonIoError::Control(ControlError::Timeout) | CommonIoError::Packet(CommonError::Timeout) =>
+                (StartupStage::CommonFraming, "jegotrip_common_startup_timeout"),
+            _ => return self.common(owner, scope, error),
+        };
+        self.record(owner, scope, Failure {stage, code, tls_reason: None, connect_step: None});
+    }
+    pub(super) fn rpc(&self, owner: &AttemptOwner, scope: &RpcConnectionScope, error: super::arc_protocol::ProtocolError) {
+        use super::arc_protocol::ProtocolError;
+        let code = match error {
+            ProtocolError::Rpc(error) => error.code(),
+            ProtocolError::Transport(error) => error.code(),
+            ProtocolError::Batch(_) => "jegotrip_common_batch_invalid",
+        };
+        self.record(owner, scope, Failure {stage: StartupStage::CommonFraming, code, tls_reason: None, connect_step: None});
+    }
 }
 fn router_failure(error:RouterIoError)->Failure {
     let (stage,code)=match error {

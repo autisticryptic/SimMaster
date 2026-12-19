@@ -136,6 +136,9 @@ impl OfflineBackend {
     pub(super) fn observe_startup(&mut self, trace: &std::sync::Arc<super::startup_diagnostics::StartupTrace>) {
         self.protocol.observe_startup(trace);
     }
+    pub(super) fn pending_startup(&self) -> Option<std::sync::Arc<super::startup_diagnostics::StartupTrace>> {
+        self.protocol.pending_startup()
+    }
     /// Only original CommonPath-produced groups enter this bridge. Normalising
     ///a completed logical message to the existing protocol parser does not
     ///forge VerifiedPlaintextPackets, an innerTLS handshake, or a new scope.

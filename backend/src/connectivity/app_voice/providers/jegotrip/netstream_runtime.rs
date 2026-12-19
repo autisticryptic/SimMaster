@@ -80,6 +80,9 @@ impl NetstreamPath{
     pub(super) fn logical_port(&self) -> Option<u16> {
         self.session.lease().address_for(&self.owner, &self.scope).map(|address| address.port)
     }
+    pub(super) fn enable_direct_ack(&mut self) -> Result<(), NetstreamError> {
+        Ok(self.session.enable_direct_ack(&self.owner, &self.scope)?)
+    }
     pub(super) fn enable_idle_probes(&mut self, mode: super::reliable_channel::ProbeMode) -> Result<(), NetstreamError> {
         Ok(self.session.enable_idle_probes(&self.owner, &self.scope, mode)?)
     }
