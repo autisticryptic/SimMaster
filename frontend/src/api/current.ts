@@ -325,7 +325,7 @@ export interface JegotripCommunicationObservation {
   server_code: number | null
 }
 export interface JegotripLoginInput {
-  line_target?: { account_id?: string; receiver?: { line_id: string; revision: number } }
+  line_target?: { account_id?: string; receiver?: { line_id: string; revision: number }; automatic_reception?: boolean }
   attempt_id: string
   username: string
   password: string
@@ -395,6 +395,8 @@ export interface AppCallNotificationStatus {
 }
 export interface HostedReconnect { max_attempts: number; initial_delay_ms: number; max_delay_ms: number }
 export interface HostedLineSettings {
+  number?: string | null
+  login_label?: string | null
   line_id: string
   revision: number
   offline_reception: boolean
@@ -406,11 +408,12 @@ export interface HostedLineSettings {
   secret_set: boolean
 }
 export type HostedChange =
-  | { kind: 'automation'; offline_reception: boolean; cleanup_on_disconnect: boolean; reconnect: HostedReconnect | null }
+  | { kind: 'reconnect'; reconnect: HostedReconnect | null }
   | { kind: 'call_notifications'; enabled: boolean }
   | { kind: 'trunk'; trunk: TrunkProfileConfig; media?: unknown }
 
 export interface AppAccountView {
+  reception_mode?: 'enabled' | 'paused' | 'blocked'
   line_id: string
   provider_id: string
   revision: number
@@ -1298,8 +1301,8 @@ class SimAdminCurrentAPI {
   }
 
   async setAppAccountRunning(lineId: string, revision: number, running: boolean) {
-    return request<ApiResponse<AppAccountView>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/${running ? 'start' : 'stop'}`, {
-      method: 'POST', body: JSON.stringify({ expected_revision: revision }), timeoutMs: 30000,
+    return request<ApiResponse<AppAccountView>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/${running ? 'resume' : 'stop'}`, {
+      method: 'POST', body: JSON.stringify({ expected_revision: revision }), timeoutMs: 45000,
     })
   }
 
@@ -1853,6 +1856,10 @@ class SimAdminCurrentAPI {
     return request<ApiResponse<Record<string, unknown>>>('/ota/cancel', {
       method: 'POST',
     })
+  }
+
+  async getAutomationScripts() {
+    return request<ApiResponse<string[]>>('/automation/scripts', { cache: 'no-store', timeoutMs: 10000 })
   }
 
   async getAutomationConfig() {

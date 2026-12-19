@@ -51,6 +51,7 @@ export function useJegotripLines(enabled: boolean, selectedKey: string) {
         setLines(previous => previous.map(entry => entry.key === line.key && entry.receiver?.line_id === line_id && entry.receiver.revision === revision
           ? { ...entry, receiver } : entry))
       }
+      else throw new Error('app_account_revision_conflict')
     } catch (e) { setFailure({ key: line.key, message: appLoginError(e) }) }
     finally { submitting.current = false; setBusy(null); refresh() }
   }

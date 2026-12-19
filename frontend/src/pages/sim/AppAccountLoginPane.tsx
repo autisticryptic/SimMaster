@@ -95,7 +95,7 @@ export default function AppAccountLoginPane({ open, onCreated, lineSetup = true,
     setSubmitting(true); setError(null); setAttempt(null)
     try {
       const input = jegotripLoginInput(id, draft)
-      if (target) input.line_target = target
+      if (lineSetup) input.line_target = { ...target, automatic_reception: true }
       const response = await api.submitJegotripLogin(input)
       if (scope.active) {
         if (!response.data || response.data.attempt_id !== id) throw new Error('missing attempt')
@@ -127,7 +127,8 @@ export default function AppAccountLoginPane({ open, onCreated, lineSetup = true,
     </Alert>}
     {provisioning && <JegotripConfigurationDialog open onClose={() => setProvisioning(false)} onSaved={() => { setProvisioning(false); setRefreshSetup(v => v + 1) }} />}
     {accepting && !(attempt?.completed && attempt.line_id) && <>
-      <Typography variant="subtitle2">{target?.receiver ? '重新认证此线路，保留短信和 Trunk 设置' : '认证已开通托管的号码'}</Typography>
+      <Typography variant="subtitle2">{target?.receiver ? '重新认证此线路，保留短信和 Trunk 设置' : '登录无忧行并关联号码'}</Typography>
+      <Typography variant="body2" color="text.secondary">请先在无忧行 App 开通托管。关联后本机自动接收，重启后继续。可在概览暂停，不会修改运营商托管开关。</Typography>
       <Stack direction="row" spacing={1}>
         {draft.mode === 'phone' && <TextField size="small" label="区号" sx={{ width: 96 }} disabled={pending} value={draft.country}
           onChange={e => setDraft({ ...draft, country: e.target.value, consent: false })} />}
@@ -141,7 +142,7 @@ export default function AppAccountLoginPane({ open, onCreated, lineSetup = true,
         {draft.mode === 'phone' ? '改用账号认证' : '改用手机号认证'}
       </Button>
       <FormControlLabel control={<Checkbox checked={draft.consent} disabled={pending} onChange={(_, consent) => setDraft({ ...draft, consent })} />}
-        label="授权认证本人号码、按服务要求登记设备并启动接收，保留现有托管和呼转设置" />
+        label="授权登录本人账号、按服务要求登记设备，保存账号名并启用自动接收" />
       <Button variant="contained" disabled={pending || !canSubmitJegotripLogin(draft)} onClick={() => void submit()}>
         {pending ? '正在认证…' : '认证并接收'}
       </Button>

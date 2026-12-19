@@ -51,6 +51,7 @@ import type {
   NotificationConfig,
 } from '../api/contracts'
 import ErrorSnackbar from '../components/ErrorSnackbar'
+import NotificationCenterPage from './NotificationCenter'
 import { shortLineId } from '../components/modemLineFormat'
 
 // 导入拆分后的子组件
@@ -93,6 +94,8 @@ type AutomationCenterProps = {
 
 export default function AutomationCenter({ lineId, embedded = false, fixedTarget, targetIsReader = false }: AutomationCenterProps) {
   const [tab, setTab] = useState(0)
+  const [forwarding, setForwarding] = useState(false)
+  const hosted = fixedTarget?.kind === 'hosted_line'
   const [loading, setLoading] = useState(true)
   const [testingTaskId, setTestingTaskId] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -159,15 +162,15 @@ export default function AutomationCenter({ lineId, embedded = false, fixedTarget
   const [notificationConfig, setNotificationConfig] = useState<NotificationConfig | null>(null)
   const automationLineIds = useMemo(
     () => Array.from(new Set(config.tasks.flatMap((task) => (
-      task.target?.kind === 'modem_line' ? [task.target.line_id] : []
+      task.target && 'line_id' in task.target ? [task.target.line_id] : []
     )))).sort(),
     [config.tasks],
   )
   const visibleTasks = useMemo(
     () => lineId
-        ? config.tasks.filter((task) => task.target?.kind === 'modem_line' && task.target.line_id === lineId)
+        ? config.tasks.filter(({ target }) => target && 'line_id' in target && target.kind === (hosted ? 'hosted_line' : 'modem_line') && target.line_id === lineId)
         : config.tasks,
-    [config.tasks, lineId],
+    [config.tasks, lineId, hosted],
   )
 
   // Load configuration and latest logs
@@ -176,9 +179,8 @@ export default function AutomationCenter({ lineId, embedded = false, fixedTarget
     setError(null)
     try {
       const configRes = await api.getAutomationConfig()
-      if (configRes.data) {
-        setConfig(configRes.data)
-      }
+      if (!Array.isArray(configRes.data?.tasks)) throw new Error('无法读取自动化配置')
+      setConfig(configRes.data)
 
       // Load latest logs to map status
       const logsRes = await api.getAutomationLogs({ line_id: lineId, limit: 100 })
@@ -343,9 +345,9 @@ export default function AutomationCenter({ lineId, embedded = false, fixedTarget
   }
 
   const handleSaveTask = async (task: AutomationTask) => {
-    const scopedTask = fixedTarget ?? (lineId ? { kind: 'modem_line' as const, line_id: lineId } : undefined)
-      ? { ...task, target: fixedTarget ?? { kind: 'modem_line' as const, line_id: lineId as string } }
-      : task
+    const target = fixedTarget ?? (lineId ? { kind: 'modem_line' as const, line_id: lineId } : task.target)
+    const scopedTask = { ...task, target }
+    if (lineId && config.tasks.some(t => t.id === task.id && !visibleTasks.includes(t))) throw new Error('任务不属于当前线路')
     const exists = config.tasks.some((t) => t.id === scopedTask.id)
     const nextTasks = exists
       ? config.tasks.map((t) => (t.id === scopedTask.id ? scopedTask : t))
@@ -449,6 +451,7 @@ export default function AutomationCenter({ lineId, embedded = false, fixedTarget
         </Box>
 
         <Box display="flex" gap={1}>
+          {embedded && lineId && <Button variant="outlined" onClick={() => setForwarding(true)}>收到短信后转发</Button>}
           <Button
             variant="contained"
             startIcon={<Add />}
@@ -530,6 +533,7 @@ export default function AutomationCenter({ lineId, embedded = false, fixedTarget
               >
                 <MenuItem value="">所有任务类型</MenuItem>
                 <MenuItem value="restart_baseband">基带维护</MenuItem>
+                <MenuItem value="run_script">预设脚本</MenuItem>
                 <MenuItem value="reboot_device">系统操作</MenuItem>
                 <MenuItem value="send_sms">短信发送</MenuItem>
                 <MenuItem value="consume_data">移动流量</MenuItem>
@@ -646,6 +650,7 @@ export default function AutomationCenter({ lineId, embedded = false, fixedTarget
                         )}
                         <TableCell sx={{ width: 120, fontWeight: 400 }}>
                           {log.task_type === 'restart_baseband' && '基带维护'}
+                          {log.task_type === 'run_script' && '预设脚本'}
                           {log.task_type === 'reboot_device' && '系统操作'}
                           {log.task_type === 'send_sms' && '短信发送'}
                           {log.task_type === 'consume_data' && '移动流量'}
@@ -749,13 +754,18 @@ export default function AutomationCenter({ lineId, embedded = false, fixedTarget
       )}
 
       {/* 弹窗 1：添加/修改自动化任务 */}
+      {forwarding && lineId && <Dialog open onClose={() => setForwarding(false)} maxWidth="lg" fullWidth>
+        <DialogTitle>收到短信后转发</DialogTitle>
+        <DialogContent><NotificationCenterPage lineId={lineId} embedded initialRules /></DialogContent>
+        <DialogActions><Button onClick={() => setForwarding(false)}>关闭</Button></DialogActions>
+      </Dialog>}
       <AutomationTaskDialog
         open={taskDialogOpen}
         onClose={() => setTaskDialogOpen(false)}
         editingTask={editingTask}
         onSave={handleSaveTask}
         fixedLineId={lineId}
-        fixedTarget={fixedTarget}
+        fixedTarget={fixedTarget ?? editingTask?.target ?? undefined}
         targetIsReader={targetIsReader}
       />
 

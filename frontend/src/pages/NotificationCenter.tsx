@@ -52,11 +52,12 @@ type NotificationLogClearFilters = {
 type NotificationCenterProps = {
   lineId?: string
   embedded?: boolean
+  initialRules?: boolean
 }
 
-export default function NotificationCenterPage({ lineId, embedded = false }: NotificationCenterProps) {
+export default function NotificationCenterPage({ lineId, embedded = false, initialRules = false }: NotificationCenterProps) {
   const { refreshInterval, refreshKey } = useRefreshInterval()
-  const [tab, setTab] = useState(0)
+  const [tab, setTab] = useState(initialRules ? 1 : 0)
   const [config, setConfig] = useState<NotificationConfig>(() => createDefaultConfig())
   const [selectedChannelId, setSelectedChannelId] = useState<string>('')
   const [selectedEventType, setSelectedEventType] = useState<NotificationEventType>('sms')

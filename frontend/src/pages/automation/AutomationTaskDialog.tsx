@@ -14,6 +14,7 @@ import {
   Typography,
 } from '@mui/material'
 import type { AutomationTask, AutomationAction, AutomationTrigger, AutomationTarget } from '../../api/contracts'
+import { api } from '../../api/current'
 
 const UDP_BYTE_BUDGETS = [32, 64, 128, 256] as const
 
@@ -39,7 +40,12 @@ export default function AutomationTaskDialog({
 }: AutomationTaskDialogProps) {
   const [formName, setFormName] = useState('')
   const [formEnabled, setFormEnabled] = useState(true)
-  const [formActionType, setFormActionType] = useState<'restart_baseband' | 'reboot_device' | 'send_sms' | 'consume_data' | 'dial_call'>('restart_baseband')
+  const hosted = fixedTarget?.kind === 'hosted_line'
+  const [formActionType, setFormActionType] = useState<AutomationAction['type']>(hosted ? 'run_script' : 'restart_baseband')
+  const [jobs, setJobs] = useState<string[]>([])
+  const [job, setJob] = useState('')
+  const [modems, setModems] = useState<{ id: string; name: string }[]>([])
+  const [modem, setModem] = useState('')
   const [formRebootDelay, setFormRebootDelay] = useState(5)
   const [formSmsPhone, setFormSmsPhone] = useState('')
   const [formSmsContent, setFormSmsContent] = useState('')
@@ -51,7 +57,7 @@ export default function AutomationTaskDialog({
   const [manualCountryCode, setManualCountryCode] = useState(false)
   const [formCallPhone, setFormCallPhone] = useState('')
   const [formCallDuration, setFormCallDuration] = useState(30)
-  const [formTriggerType, setFormTriggerType] = useState<'fixed' | 'interval' | 'cron'>('fixed')
+  const [formTriggerType, setFormTriggerType] = useState<AutomationTrigger['type']>('fixed')
   const [formWeekdays, setFormWeekdays] = useState<number[]>([1, 2, 3, 4, 5, 6, 7])
   const [formTriggerTime, setFormTriggerTime] = useState('04:00')
   const [formIntervalVal, setFormIntervalVal] = useState(180)
@@ -66,6 +72,8 @@ export default function AutomationTaskDialog({
   useEffect(() => {
     if (open) {
       setDialogError(null)
+      setJob(editingTask?.action.type === 'run_script' ? editingTask.action.config.job : '')
+      setModem(editingTask?.action.type === 'restart_selected_baseband' ? editingTask.action.config.modem_line_id : '')
       if (editingTask) {
         setFormName(editingTask.name)
         setFormEnabled(editingTask.enabled)
@@ -96,13 +104,13 @@ export default function AutomationTaskDialog({
         } else if (editingTask.trigger.type === 'interval') {
           setFormIntervalVal(editingTask.trigger.config.interval_value)
           setFormIntervalUnit(editingTask.trigger.config.interval_unit)
-        } else {
+        } else if (editingTask.trigger.type === 'cron') {
           setFormCronExpression(editingTask.trigger.config.expression)
         }
       } else {
         setFormName('')
         setFormEnabled(true)
-        setFormActionType('restart_baseband')
+        setFormActionType(hosted ? 'run_script' : 'restart_baseband')
         setFormRebootDelay(5)
         setFormSmsPhone('')
         setFormSmsContent('')
@@ -122,7 +130,25 @@ export default function AutomationTaskDialog({
         setFormCronExpression('*/15 * * * *')
       }
     }
-  }, [open, editingTask])
+  }, [open, editingTask, hosted])
+
+  useEffect(() => {
+    if (!open) return
+    let active = true
+    if (formActionType === 'run_script') {
+      setJobs([])
+      void api.getAutomationScripts().then(({ data }) => {
+        if (active && Array.isArray(data)) setJobs(data.filter(v => typeof v === 'string' && /^[a-z][a-z0-9_-]{0,47}$/.test(v)))
+      }).catch(() => { if (active) setDialogError('无法读取已安装的预设脚本') })
+    } else if (hosted && formActionType === 'restart_selected_baseband') {
+      setModems([])
+      void api.getModemLines().then(({ data }) => {
+        if (active && Array.isArray(data)) setModems(data.flatMap(({ modem: m }) => m?.present && m.line_kind === 'baseband'
+          ? [{ id: m.line_id, name: `基带 ${m.display_order} · ${m.slot_label} · ${m.model} · ${m.line_id.slice(-6)}` }] : []))
+      }).catch(() => { if (active) setDialogError('无法读取可用基带') })
+    }
+    return () => { active = false }
+  }, [open, formActionType, hosted])
 
   useEffect(() => {
     if (targetIsReader && (formActionType === 'restart_baseband' || formActionType === 'consume_data')) {
@@ -172,7 +198,15 @@ export default function AutomationTaskDialog({
     }
 
     let action: AutomationAction
-    if (formActionType === 'restart_baseband') {
+    if (formActionType === 'run_script') {
+      if (!jobs.includes(job) || (formTriggerType === 'sms_received' && !job.startsWith('sms-'))) {
+        setDialogError('请选择已安装且支持此触发方式的预设脚本'); return
+      }
+      action = { type: 'run_script', config: { job } }
+    } else if (formActionType === 'restart_selected_baseband') {
+      if (!hosted || !modems.some(m => m.id === modem)) { setDialogError('请明确选择要重启的物理基带'); return }
+      action = { type: 'restart_selected_baseband', config: { modem_line_id: modem } }
+    } else if (formActionType === 'restart_baseband') {
       action = { type: 'restart_baseband', config: null }
     } else if (formActionType === 'reboot_device') {
       action = { type: 'reboot_device', config: { delay_seconds: Number(formRebootDelay) || 5 } }
@@ -216,7 +250,10 @@ export default function AutomationTaskDialog({
     }
 
     let trigger: AutomationTrigger
-    if (formTriggerType === 'fixed') {
+    if (formTriggerType === 'sms_received') {
+      if (action.type !== 'run_script') { setDialogError('短信触发仅用于预设脚本'); return }
+      trigger = { type: 'sms_received' }
+    } else if (formTriggerType === 'fixed') {
       const rawTimes = formTriggerTime
         .replace(/：/g, ':')
         .replace(/，/g, ',')
@@ -335,15 +372,29 @@ export default function AutomationTaskDialog({
             value={formActionType}
             onChange={(e) => {
               const actionType = e.target.value as typeof formActionType
+              if (actionType !== 'run_script' && formTriggerType === 'sms_received') setFormTriggerType('fixed')
               setFormActionType(actionType)
             }}
           >
-            {!targetIsReader && <MenuItem value="restart_baseband">重启基带</MenuItem>}
-            {!fixedLineId && <MenuItem value="reboot_device">重启设备</MenuItem>}
-            <MenuItem value="send_sms">发送短信</MenuItem>
-            {!targetIsReader && <MenuItem value="consume_data">消耗移动流量</MenuItem>}
-            <MenuItem value="dial_call">定时拨号</MenuItem>
+            {hosted && <MenuItem value="restart_selected_baseband">重启指定基带</MenuItem>}
+            {!hosted && !targetIsReader && <MenuItem value="restart_baseband">重启基带</MenuItem>}
+            {!fixedLineId && !fixedTarget && <MenuItem value="reboot_device">重启设备</MenuItem>}
+            {!hosted && <MenuItem value="send_sms">发送短信</MenuItem>}
+            {!hosted && !targetIsReader && <MenuItem value="consume_data">消耗移动流量</MenuItem>}
+            {!hosted && <MenuItem value="dial_call">定时拨号</MenuItem>}
+            {(fixedLineId || fixedTarget) && <MenuItem value="run_script">执行预设脚本</MenuItem>}
           </TextField>
+
+          {formActionType === 'run_script' && <TextField select label="预设脚本" value={job} onChange={e => setJob(e.target.value)}
+            helperText="仅运行管理员安装的任务。短信触发仅支持 sms- 开头的任务，每个脚本每分钟最多触发一次，不传递短信正文。">
+            {jobs.filter(j => formTriggerType !== 'sms_received' || j.startsWith('sms-')).map(j => <MenuItem key={j} value={j}>{j}</MenuItem>)}
+            {!jobs.length && <MenuItem value="" disabled>暂无已安装的预设脚本</MenuItem>}
+          </TextField>}
+          {formActionType === 'restart_selected_baseband' && <TextField select label="目标基带" value={modem}
+            onChange={e => setModem(e.target.value)} helperText="重启会中断所选基带的网络和通话。无忧行没有自带基带，请确认设备。">
+            {modems.map(m => <MenuItem key={m.id} value={m.id}>{m.name}</MenuItem>)}
+            {!modems.length && <MenuItem value="" disabled>暂无可用物理基带</MenuItem>}
+          </TextField>}
 
           {/* 重启设备特有字段 */}
           {formActionType === 'reboot_device' && (
@@ -462,11 +513,16 @@ export default function AutomationTaskDialog({
             label="触发机制"
             fullWidth
             value={formTriggerType}
-            onChange={(e) => setFormTriggerType(e.target.value as 'fixed' | 'interval' | 'cron')}
+            onChange={(e) => {
+              const type = e.target.value as AutomationTrigger['type']
+              if (type === 'sms_received' && !job.startsWith('sms-')) setJob('')
+              setFormTriggerType(type)
+            }}
           >
             <MenuItem value="fixed">定点定时</MenuItem>
             <MenuItem value="interval">时间间隔</MenuItem>
             <MenuItem value="cron">Cron 表达式</MenuItem>
+            {formActionType === 'run_script' && <MenuItem value="sms_received">本线路收到短信</MenuItem>}
           </TextField>
 
           {/* 定点定时配置 */}

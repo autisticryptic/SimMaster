@@ -104,6 +104,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/non-3gpp/accounts", get(list_accounts).post(create_account))
         .route("/api/non-3gpp/accounts/{line_id}", get(get_account).put(replace_account).delete(delete_account))
         .route("/api/non-3gpp/accounts/{line_id}/start", post(start_account))
+        .route("/api/non-3gpp/accounts/{line_id}/resume", post(resume_account))
         .route("/api/non-3gpp/accounts/{line_id}/stop", post(stop_account))
         .route("/api/non-3gpp/accounts/{line_id}/settings", get(get_line_settings).put(change_line_settings))
         .route("/api/non-3gpp/accounts/{line_id}/inbox", get(get_inbox))
@@ -501,6 +502,11 @@ pub async fn start_account(State(manager): State<Arc<AccountManager>>, Path(line
     let Ok(Json(request)) = request else { return failure("app_account_request_invalid"); };
     // Accepted is an actual original RPC submission, not SDK/hosting completion.
     success(StatusCode::ACCEPTED, manager.start(&line_id, request.expected_revision, now()).await)
+}
+async fn resume_account(State(manager): State<Arc<AccountManager>>, Path(line_id): Path<String>,
+    request: Result<Json<RevisionRequest>, JsonRejection>) -> Response {
+    let Ok(Json(request)) = request else { return failure("app_account_request_invalid"); };
+    success(StatusCode::ACCEPTED, manager.resume_reception(&line_id, request.expected_revision, now(), None).await)
 }
 pub async fn stop_account(State(manager): State<Arc<AccountManager>>, Path(line_id): Path<String>,
     request: Result<Json<RevisionRequest>, JsonRejection>) -> Response {

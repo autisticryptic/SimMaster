@@ -137,7 +137,7 @@ test('hosted settings bind to the selected line and keep PBX drafts separate fro
   const trunk = { enabled: false, registration_mode: 'static_peer', asterisk_host: '', asterisk_port: 5060, local_port: 0,
     username: '', secret: '', context: '', incoming_mode: 'bound_pending', incoming_binding: '', outgoing_binding: '',
     ip_connect_mode: 'gsm_answer', codec_allow: [], register_expiry_secs: 600, vowifi_only: false }
-  const settings = { line_id: id, revision: 1, offline_reception: true, reconnect: null, cleanup_on_disconnect: false,
+  const settings = { line_id: id, revision: 1, number: '+12025550123', login_label: 'account@example.invalid', offline_reception: true, reconnect: null, cleanup_on_disconnect: true,
     media_configured: false, trunk, secret_set: false, call_notifications: false }
   await page.route('**/*', async route => {
     const req = route.request(), url = new URL(req.url())
@@ -155,7 +155,8 @@ test('hosted settings bind to the selected line and keep PBX drafts separate fro
         expect(change.trunk.enabled).toBe(false)
         Object.assign(trunk, change.trunk)
       } else {
-        expect(change.cleanup_on_disconnect).toBe(true)
+        expect(change).not.toHaveProperty('cleanup_on_disconnect')
+        expect(change).not.toHaveProperty('offline_reception')
         expect(change.reconnect.max_attempts).toBe(5)
         Object.assign(settings, change)
       }
@@ -163,6 +164,7 @@ test('hosted settings bind to the selected line and keep PBX drafts separate fro
     }
     if (path === '/api/notifications/logs' || path === '/api/notifications/queue') expect(url.searchParams.get('line_id')).toBe(id)
     const data = path === '/api/non-3gpp/accounts' ? [receiver]
+      : path === '/api/automation/config' ? { enabled: true, tasks: [] }
       : path.endsWith('/settings') ? settings : path === '/api/notifications/config' ? { channels: [], rules: [] } : []
     return route.fulfill({ json: { status: 'ok', data } })
   })
@@ -177,10 +179,18 @@ test('hosted settings bind to the selected line and keep PBX drafts separate fro
   await dialog.getByLabel('呼入绑定', { exact: true }).fill('6108')
   await dialog.getByRole('button', { name: '保存配置' }).click()
   await expect(panel.getByText(/分机 6108/)).toBeVisible()
-  await panel.getByRole('tab', { name: '自动化' }).click()
+  await panel.getByRole('tab', { name: '概览' }).click()
+  await expect(panel.getByText('绑定号码 · +12025550123')).toBeVisible()
+  await expect(panel.getByLabel('上线后补收离线短信')).toHaveCount(0)
+  await expect(panel.getByLabel('断线后自动释放连接')).toHaveCount(0)
   await panel.getByLabel('断线后自动重连').check()
-  await panel.getByRole('button', { name: '保存自动化设置' }).click()
-  await expect.poll(() => writes).toEqual(['trunk', 'automation'])
+  await panel.getByRole('button', { name: '保存重连设置' }).click()
+  await expect.poll(() => writes).toEqual(['trunk', 'reconnect'])
+  await expect(panel.getByLabel('断线后自动重连')).toBeChecked()
+  await panel.getByRole('tab', { name: '自动化' }).click()
+  await expect(panel.getByRole('button', { name: '新建任务' })).toBeVisible()
+  await expect(panel.getByRole('button', { name: '收到短信后转发' })).toBeVisible()
+  await expect(panel.getByLabel('断线后自动重连')).toHaveCount(0)
   await panel.getByRole('tab', { name: '通知', exact: true }).click()
   await expect(panel.getByRole('tab', { name: '转发规则' })).toBeVisible()
   await panel.getByRole('tab', { name: '概览' }).click()
@@ -197,6 +207,7 @@ test('WLAN setup reads only the local phone report and submits one explicit auth
       requests.push(url.pathname)
       const input = req.postDataJSON()
       expect(input.intent).toBe('attach_hosting')
+      expect(input.line_target).toEqual({ automatic_reception: true })
       expect(input.start_receiver).toBe(true)
       expect(input).not.toHaveProperty('device_id')
       expect(JSON.stringify(input)).not.toContain('private-marker')
@@ -265,7 +276,7 @@ test('only the rejected login offers renewal and submits its original receiver r
   await panel.getByLabel('无忧行密码').fill('fixture-input')
   await panel.getByRole('checkbox').check()
   await panel.getByRole('button', { name: '认证并接收' }).click()
-  await expect.poll(() => targets).toEqual([{ account_id: summaries[1].account_id,
+  await expect.poll(() => targets).toEqual([{ account_id: summaries[1].account_id, automatic_reception: true,
     receiver: { line_id: receivers[1].line_id, revision: 3 } }])
 })
 
@@ -296,10 +307,10 @@ test('scheduled reconnect can be cancelled after the old receiver has released a
   await page.getByRole('button', { name: /无忧行.*5678/ }).click()
   const panel = page.getByTestId('jegotrip-line')
   await expect(panel.getByText('等待自动重连')).toBeVisible()
-  await expect(panel.getByRole('button', { name: '启动接收' })).toBeDisabled()
-  await panel.getByRole('button', { name: '取消重连' }).click()
+  await expect(panel.getByRole('button', { name: '恢复自动接收' })).toHaveCount(0)
+  await panel.getByRole('button', { name: '取消重连并暂停' }).click()
   await expect(panel.getByText('已停止')).toBeVisible()
-  await expect(panel.getByRole('button', { name: '启动接收' })).toBeEnabled()
+  await expect(panel.getByRole('button', { name: '恢复自动接收' })).toBeEnabled()
   expect(writes).toEqual([`/api/non-3gpp/accounts/${lineId}/stop`])
 })
 

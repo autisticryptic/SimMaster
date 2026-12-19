@@ -13,6 +13,10 @@ async fn line_changes_keep_offline_position_and_do_not_export_credentials_or_sta
         [&line]).map_err(|_| "cursor")).unwrap();
     let automate = || SettingsChange::Automation { offline_reception: true, cleanup_on_disconnect: true,
         reconnect: Some(ReconnectPolicy { max_attempts: 3, initial_delay_ms: 2000, max_delay_ms: 60000 }) };
+    for (offline_reception, cleanup_on_disconnect) in [(true, false), (false, true)] {
+        let change = SettingsChange::Automation { offline_reception, cleanup_on_disconnect, reconnect: None };
+        assert_eq!(manager.change_line_settings(&line, 1, change, 101).await.err(), Some("app_account_configuration_invalid"));
+    }
     let updated = manager.change_line_settings(&line, 1, automate(), 101).await.unwrap();
     let value = serde_json::to_value(updated).unwrap();
     assert_eq!(value["revision"], 2);

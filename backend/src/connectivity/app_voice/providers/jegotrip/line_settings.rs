@@ -3,6 +3,7 @@ use super::{account_store, lock, AccountManager};
 use super::super::account_config::{AccountConfig, CallMediaConfig, ReconnectPolicy};
 use crate::platform::config::{TrunkIncomingMode, TrunkProfileConfig};
 use serde::{Deserialize, Serialize};
+use rusqlite::OptionalExtension;
 
 const INVALID: &str = "app_account_call_configuration_invalid";
 
@@ -10,6 +11,8 @@ const INVALID: &str = "app_account_call_configuration_invalid";
 pub(crate) struct LineSettings {
     line_id: String,
     revision: u64,
+    number: Option<String>,
+    login_label: Option<String>,
     offline_reception: bool,
     cleanup_on_disconnect: bool,
     reconnect: Option<ReconnectPolicy>,
@@ -22,6 +25,7 @@ pub(crate) struct LineSettings {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum SettingsChange {
+    Reconnect { reconnect: Option<ReconnectPolicy> },
     Automation { offline_reception: bool, cleanup_on_disconnect: bool, reconnect: Option<ReconnectPolicy> },
     Trunk { trunk: TrunkProfileConfig, #[serde(default)] media: Option<Box<CallMediaConfig>> },
     CallNotifications { enabled: bool },
@@ -74,10 +78,20 @@ impl AccountManager {
     pub(crate) fn line_settings(&self, line: &str) -> Result<LineSettings, &'static str> {
         let stored = self.database.with_conn(|c| account_store::load(c, line))?.ok_or("app_account_not_found")?;
         let cfg = &stored.config;
+        // Only expose a dialable number to the authenticated line editor.
+        // Never substitute arbitrary SDK identities, SIP URIs or tokens.
+        let raw = cfg.credentials.hosting.sip_number.expose_to_backend();
+        let digits = raw.strip_prefix('+').unwrap_or(raw);
+        let number = ((3..=20).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| raw.to_owned());
+        let login_label = self.database.with_conn(|c| c.query_row(
+            "SELECT login_label FROM app_voice_reception_policy WHERE line_id=?1 AND revision=?2 AND length(login_label) BETWEEN 1 AND 254",
+            rusqlite::params![line,stored.metadata.revision], |r| r.get::<_,String>(0)).optional().map_err(|_| "app_account_storage_failed"))?;
         let trunk = stored_trunk(cfg);
         Ok(LineSettings {
             line_id: stored.metadata.line_id, revision: stored.metadata.revision,
-            offline_reception: cfg.profile.offline_reception, cleanup_on_disconnect: cfg.cleanup_on_disconnect,
+            number, login_label,
+            offline_reception: cfg.profile.native_receivers.is_some() || cfg.profile.incoming.is_some(), cleanup_on_disconnect: true,
             reconnect: cfg.reconnect, media_configured: cfg.call_media.is_some(),
             call_notifications: cfg.call_media.as_ref().is_some_and(|m| m.call_notifications),
             trunk: trunk.map(TrunkProfileConfig::redacted).unwrap_or_default(),
@@ -98,16 +112,15 @@ impl AccountManager {
         if stored.metadata.revision != revision { return Err("app_account_revision_conflict"); }
         let mut config = stored.config;
         match change {
-            SettingsChange::Automation { offline_reception, cleanup_on_disconnect, reconnect } => {
-                config.profile.offline_reception = offline_reception;
-                config.cleanup_on_disconnect = cleanup_on_disconnect;
-                config.reconnect = reconnect;
-            }
+            SettingsChange::Automation { offline_reception: true, cleanup_on_disconnect: true, reconnect }
+                | SettingsChange::Reconnect { reconnect } => config.reconnect = reconnect,
+            SettingsChange::Automation { .. } => return Err("app_account_configuration_invalid"),
             SettingsChange::Trunk { trunk, media } => change_trunk(&mut config, trunk, media)?,
             SettingsChange::CallNotifications { enabled } => {
                 config.call_media.as_mut().ok_or("app_account_media_required")?.call_notifications = enabled;
             }
         }
+        super::reception_policy::apply_defaults(&mut config);
         config.validate(now)?;
         self.database.with_conn(|c| account_store::replace_settings(c, line, revision, &config, now))?;
         if let Some(old) = lock(&slot.run).take() { old.retire(); }

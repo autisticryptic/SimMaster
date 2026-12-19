@@ -23,6 +23,16 @@ impl RunToken {
     pub(super) fn nonce(&self)->&str {&self.nonce}
 }
 pub fn initialize_schema(conn:&Connection)->Result<(), &'static str> {
+    // A preference, not a runtime lease or a cached authentication result.
+    // Old imports without explicit start-on-boot consent have no row.
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS app_voice_reception_policy(
+        line_id TEXT PRIMARY KEY NOT NULL, revision INTEGER NOT NULL CHECK(revision>0),
+        mode TEXT NOT NULL CHECK(mode IN ('enabled','paused','blocked')),
+        login_label TEXT);").map_err(|_|STORAGE)?;
+    if conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='app_voice_accounts')",[],|r|r.get::<_,bool>(0)).map_err(|_|STORAGE)? {
+        conn.execute_batch("CREATE TRIGGER IF NOT EXISTS app_voice_remove_reception_policy AFTER DELETE ON app_voice_accounts
+            BEGIN DELETE FROM app_voice_reception_policy WHERE line_id=OLD.line_id; END;").map_err(|_|STORAGE)?;
+    }
     conn.execute_batch("CREATE TABLE IF NOT EXISTS app_voice_inbox_runs(
         line_id TEXT NOT NULL,revision INTEGER NOT NULL,run_nonce TEXT NOT NULL,
         state TEXT NOT NULL CHECK(state IN ('live','released')),

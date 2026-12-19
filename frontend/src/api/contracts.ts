@@ -2946,15 +2946,19 @@ export interface AutomationConfig {
 }
 
 export type AutomationTrigger =
+  | { type: 'sms_received' }
   | { type: 'fixed'; config: { weekdays: number[]; times: string[] } }
   | { type: 'interval'; config: { interval_value: number; interval_unit: string } }
   | { type: 'cron'; config: { expression: string } }
 
 export type AutomationTarget =
+  | { kind: 'hosted_line'; line_id: string }
   | { kind: 'modem_line'; line_id: string }
   | { kind: 'standalone_sim_slot'; slot_id: string }
 
 export type AutomationAction =
+  | { type: 'run_script'; config: { job: string } }
+  | { type: 'restart_selected_baseband'; config: { modem_line_id: string } }
   | { type: 'restart_baseband'; config: null | Record<string, never> }
   | { type: 'reboot_device'; config: { delay_seconds: number } }
   | {

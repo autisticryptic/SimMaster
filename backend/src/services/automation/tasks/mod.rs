@@ -4,6 +4,7 @@ pub mod device_reboot;
 pub mod dial_call;
 pub mod dial_outcome;
 pub mod send_sms;
+pub mod script;
 
 use crate::services::automation::traits::AutomationTaskHandler;
 use std::collections::HashMap;
@@ -31,6 +32,9 @@ impl TaskRegistry {
 
         let h5 = Arc::new(dial_call::DialCallHandler) as Arc<dyn AutomationTaskHandler>;
         handlers.insert(h5.task_type(), h5);
+
+        let script = Arc::new(script::ScriptHandler) as Arc<dyn AutomationTaskHandler>;
+        handlers.insert(script.task_type(), script);
 
         Self { handlers }
     }

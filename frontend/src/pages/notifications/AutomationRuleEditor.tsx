@@ -9,6 +9,10 @@ import {
 import { defaultAutomationEventCodes } from './notificationModel'
 
 const AUTOMATION_EVENT_GROUPS = [
+  { key: 'run_script', label: '预设脚本', events: [
+    { code: 'run_script:success', label: '执行成功' },
+    { code: 'run_script:failed', label: '执行失败' },
+  ] },
   {
     key: 'restart_baseband',
     label: '重启基带',

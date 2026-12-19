@@ -2806,6 +2806,7 @@ fn render_automation_template(
     let line_id = maybe_escape(event.line_id.as_deref().unwrap_or_default());
 
     let task_type_label = match event.task_type.as_str() {
+        "run_script" => "预设脚本",
         "restart_baseband" => "重启基带",
         "reboot_device" => "重启设备",
         "send_sms" => "发送短信",

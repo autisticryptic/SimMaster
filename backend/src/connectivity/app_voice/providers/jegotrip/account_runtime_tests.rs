@@ -51,6 +51,36 @@ async fn normal_peer(mut peer: super::super::runtime_backend::tests::Peer) {
 }
 
 #[tokio::test]
+async fn local_preference_survives_reopen_but_not_replacement_or_a_pause_racing_boot() {
+    let cert = Certificates::generate("DNS:fixture.invalid");
+    let temp = TempDatabase::new();
+    let factory = Arc::new(QueuedFactory::default());
+    let manager = AccountManager::with_factory(temp.database.clone(), factory.clone());
+    let line = manager.create(config(&cert.root), 100).await.unwrap().account.line_id;
+    let other = manager.create(config(&cert.root), 100).await.unwrap().account.line_id;
+    assert_eq!(manager.reception_mode(&line, 1).unwrap(), None);
+    manager.enable_reception(&line, 1, Some("account@example.invalid")).unwrap();
+    assert_eq!(manager.reception_mode(&other, 1).unwrap(), None);
+    assert_eq!(manager.enable_reception(&line, 2, None), Err("app_account_revision_conflict"));
+    let reopened = AccountManager::with_factory(Arc::new(Database::new(temp.path.clone()).unwrap()), factory.clone());
+    let view = reopened.get(&line, 100).await.unwrap();
+    assert_eq!(view.reception_mode, Some("enabled"));
+    assert!(!view.incoming_message_ready && !view.incoming_call_ready);
+    assert!(!serde_json::to_string(&view).unwrap().contains("account@example.invalid"));
+    assert_eq!(serde_json::to_value(reopened.line_settings(&line).unwrap()).unwrap()["login_label"], "account@example.invalid");
+    let path = temp.path.with_extension("reception.lock");
+    reopened.claim_process_ownership(&path).unwrap();
+    assert_eq!(reopened.stop(&line, 1, 100).await.unwrap().reception_mode, Some("paused"));
+    assert_eq!(Box::pin(reopened.start_with(&line, 1, 100, None, StartMode::Boot)).await.unwrap_err(), "app_account_reconnect_superseded");
+    assert_eq!(factory.build_count(), 0);
+    reopened.replace(&line, 1, config(&cert.root), 101).await.unwrap();
+    assert_eq!(reopened.reception_mode(&line, 2).unwrap(), None);
+    assert!(serde_json::to_value(reopened.line_settings(&line).unwrap()).unwrap()["login_label"].is_null());
+    drop(reopened);
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
 async fn expired_on_first_start_surfaces_on_original_revision_without_io_or_new_lease() {
     let cert = Certificates::generate("DNS:fixture.invalid");
     let temp = TempDatabase::new();
