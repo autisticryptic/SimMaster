@@ -13,6 +13,8 @@ pub(crate) struct LineSettings {
     revision: u64,
     number: Option<String>,
     login_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_check: Option<LineCheck>,
     offline_reception: bool,
     cleanup_on_disconnect: bool,
     reconnect: Option<ReconnectPolicy>,
@@ -20,6 +22,67 @@ pub(crate) struct LineSettings {
     call_notifications: bool,
     trunk: TrunkProfileConfig,
     secret_set: bool,
+}
+
+/// This is a snapshot of a completed check, not the status of a live session.
+/// Never expose the internal device id, device value or returned server text.
+#[derive(Serialize)]
+struct LineCheck {
+    observed_at: i64,
+    device: &'static str,
+    previously_passed: bool,
+    hosting_enabled: Option<bool>,
+    maintenance: bool,
+}
+
+fn last_check(conn: &rusqlite::Connection, line: &str, revision: u64) -> Option<LineCheck> {
+    use super::super::app_login::DeviceTrustObservation;
+    // Search this account independently of the global 32-attempt UI feed.
+    // A replaced/retired device invalidates prior readings even if its number
+    // and receiver survived the change. A malformed latest record fails closed.
+    let mut query = conn.prepare("SELECT d.id, d.revision, CASE WHEN typeof(t.device_trust)='text'
+            AND length(CAST(t.device_trust AS BLOB)) BETWEEN 1 AND 2048 THEN t.device_trust END,
+            t.business_state, t.error='app_login_service_maintenance'
+        FROM app_voice_accounts a JOIN jegotrip_accounts j ON j.voice_line_id=a.line_id
+        JOIN jegotrip_device_identities d ON d.account_key=j.identity_key AND d.retired=0
+        JOIN jegotrip_login_attempts t ON t.account_id=j.account_id
+        WHERE a.line_id=?1 AND a.revision=?2 AND t.completed=1 AND t.device_trust IS NOT NULL
+          AND t.intent IN ('check_device_trust','attach_hosting','enable_hosting','prepare_local_receiver')
+          AND (t.line_id=a.line_id OR t.line_id IS NULL)
+          AND (SELECT COUNT(*) FROM jegotrip_accounts WHERE voice_line_id=a.line_id)=1
+        ORDER BY t.updated_at DESC,t.rowid DESC LIMIT 32").ok()?;
+    let mut rows = query.query(rusqlite::params![line, revision]).ok()?;
+    let mut last: Option<LineCheck> = None;
+    while let Some(row) = rows.next().ok()? {
+        let Some(record) = row.get_ref(2).ok().and_then(|value| value.as_str().ok())
+            .and_then(|text| DeviceTrustObservation::decode(text).ok()) else { break; };
+        if record.device_identity_id != row.get_ref(0).ok()?.as_str().ok()?
+            || record.device_identity_revision != row.get::<_,u64>(1).ok()? { continue; }
+        if let Some(recent) = last.as_mut() {
+            if record.observed_at < recent.observed_at && record.check_label() == "passed" {
+                recent.previously_passed = true;
+                break;
+            }
+            continue;
+        }
+        let device = record.check_label();
+        // The observation can precede a request to switch on hosting. Only a
+        // confirmed final readback supersedes it; a pending write is unknown.
+        let hosting_enabled = match row.get_ref(3).ok()?.as_str().ok()? {
+            "enabled" => Some(true),
+            "request_uncertain" | "accepted_unconfirmed" => None,
+            _ => record.hosting_enabled,
+        };
+        last = Some(LineCheck {
+            observed_at: record.observed_at, device, previously_passed: false,
+            hosting_enabled,
+            maintenance: row.get::<_, Option<bool>>(4).ok()? == Some(true)
+                || [record.security_verify.error.as_deref(), record.existing_device.error.as_deref(),
+                record.business_query_error.as_deref()].contains(&Some("app_login_service_maintenance")),
+        });
+        if device != "rejected" { break; }
+    }
+    last
 }
 
 #[derive(Deserialize)]
@@ -84,13 +147,16 @@ impl AccountManager {
         let digits = raw.strip_prefix('+').unwrap_or(raw);
         let number = ((3..=20).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()))
             .then(|| raw.to_owned());
-        let login_label = self.database.with_conn(|c| c.query_row(
-            "SELECT login_label FROM app_voice_reception_policy WHERE line_id=?1 AND revision=?2 AND length(login_label) BETWEEN 1 AND 254",
-            rusqlite::params![line,stored.metadata.revision], |r| r.get::<_,String>(0)).optional().map_err(|_| "app_account_storage_failed"))?;
+        let (login_label, last_check) = self.database.with_conn(|c| {
+            let label = c.query_row(
+                "SELECT login_label FROM app_voice_reception_policy WHERE line_id=?1 AND revision=?2 AND length(login_label) BETWEEN 1 AND 254",
+                rusqlite::params![line,stored.metadata.revision], |r| r.get::<_,String>(0)).optional().map_err(|_| "app_account_storage_failed")?;
+            Ok((label, last_check(c, line, stored.metadata.revision)))
+        })?;
         let trunk = stored_trunk(cfg);
         Ok(LineSettings {
             line_id: stored.metadata.line_id, revision: stored.metadata.revision,
-            number, login_label,
+            number, login_label, last_check,
             offline_reception: cfg.profile.native_receivers.is_some() || cfg.profile.incoming.is_some(), cleanup_on_disconnect: true,
             reconnect: cfg.reconnect, media_configured: cfg.call_media.is_some(),
             call_notifications: cfg.call_media.as_ref().is_some_and(|m| m.call_notifications),

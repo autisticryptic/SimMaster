@@ -12,9 +12,10 @@ import JegotripConfigurationDialog from './JegotripConfigurationDialog'
 
 const emptyDraft = emptyAppLoginDraft
 
-export default function AppAccountLoginPane({ open, onCreated, lineSetup = true, target, onViewLine }: {
+export default function AppAccountLoginPane({ open, onCreated, lineSetup = true, target, onViewLine, onCloseEditor }: {
   open: boolean; onCreated?: () => void; lineSetup?: boolean; target?: JegotripLoginInput['line_target']
   onViewLine?: (lineId: string, accountId: string | null) => boolean
+  onCloseEditor?: () => void
 }) {
   const [draft, setDraft] = useState<AppLoginDraft>(emptyDraft)
   const [setup, setSetup] = useState<AppLoginSetup | null>(null)
@@ -130,18 +131,22 @@ export default function AppAccountLoginPane({ open, onCreated, lineSetup = true,
     {accepting && !(attempt?.completed && attempt.line_id) && <>
       <Typography variant="subtitle2">{target?.receiver ? '重新认证此线路，保留短信和 Trunk 设置' : '登录无忧行并关联号码'}</Typography>
       <Typography variant="body2" color="text.secondary">请确认此号码已在无忧行 App 开通托管，且手机端不再同时接收。关联后本机自动接收，重启后继续。可在概览暂停，不会修改运营商托管开关。</Typography>
+      <TextField select size="small" label="登录方式" value={draft.mode} disabled={pending}
+        onChange={({ target: { value } }) => setDraft({ ...draft, mode: value === 'email' || value === 'account' ? value : 'phone',
+          username: '', password: '', consent: false })}>
+        <MenuItem value="phone">手机号登录</MenuItem>
+        <MenuItem value="email">邮箱登录</MenuItem>
+        <MenuItem value="account">无忧行账号登录</MenuItem>
+      </TextField>
       <Stack direction="row" spacing={1}>
         {draft.mode === 'phone' && <TextField size="small" label="区号" sx={{ width: 96 }} disabled={pending} value={draft.country}
           onChange={e => setDraft({ ...draft, country: e.target.value, consent: false })} />}
-        <TextField fullWidth size="small" label={draft.mode === 'phone' ? '已绑定手机号' : '无忧行账号'} disabled={pending} autoComplete="username"
+        <TextField fullWidth size="small" label={draft.mode === 'phone' ? '已绑定手机号' : draft.mode === 'email' ? '登录邮箱' : '无忧行账号'}
+          type={draft.mode === 'email' ? 'email' : 'text'} disabled={pending} autoComplete="username"
           value={draft.username} onChange={e => setDraft({ ...draft, username: e.target.value, consent: false })} />
       </Stack>
       <TextField size="small" type="password" label="无忧行密码" autoComplete="current-password" disabled={pending}
-        value={draft.password} onChange={e => setDraft({ ...draft, password: e.target.value })} />
-      <Button size="small" sx={{ alignSelf: 'flex-start' }} disabled={pending} onClick={() => setDraft({ ...draft,
-        mode: draft.mode === 'phone' ? 'account' : 'phone', username: '', password: '', consent: false })}>
-        {draft.mode === 'phone' ? '改用账号认证' : '改用手机号认证'}
-      </Button>
+        value={draft.password} onChange={e => setDraft({ ...draft, password: e.target.value, consent: false })} />
       <FormControlLabel control={<Checkbox checked={draft.consent} disabled={pending} onChange={(_, consent) => setDraft({ ...draft, consent })} />}
         label="授权登录本人账号、按服务要求登记设备，保存账号名并启用自动接收" />
       <Button variant="contained" disabled={pending || !canSubmitJegotripLogin(draft)} onClick={() => void submit()}>
@@ -156,6 +161,7 @@ export default function AppAccountLoginPane({ open, onCreated, lineSetup = true,
         setError('正在刷新新线路，请稍后再点查看。无需重复认证。')
       }
     }}>查看此线路的接收状态</Button>}
+    {onCloseEditor && <Button disabled={pending && !error} onClick={onCloseEditor}>{attempt ? '关闭' : '取消修改'}</Button>}
   </Stack>
   const versionValid = /^\d+(\.\d+)*$/.test(versionInput.trim()) && versionInput.trim().length <= 24
   const storeVersion = async () => {

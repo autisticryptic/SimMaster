@@ -157,10 +157,35 @@ impl DeviceTrustObservation {
         Ok(value)
     }
     /// 数据库读取同样有界且严格；未知字段/反射值失败，不冒充历史成功。
-    pub(super) fn decode(value: &str) -> Result<Self, &'static str> {
+    pub(in super::super) fn decode(value: &str) -> Result<Self, &'static str> {
         if value.is_empty() || value.len() > MAX_OBSERVATION_BYTES { return Err("app_login_storage_failed"); }
         let observation: Self = serde_json::from_str(value).map_err(|_| "app_login_storage_failed")?;
         if !observation.valid() { return Err("app_login_storage_failed"); }
         Ok(observation)
+    }
+
+    /// A display-only reading. The forwarding switch and SDK errors are not
+    /// device checks. A missing/failed observation cannot imply expiration.
+    pub(in super::super) fn check_label(&self) -> &'static str {
+        let mut passed = false;
+        let mut rejected = false;
+        let mut incomplete = false;
+        for check in [&self.security_verify, &self.existing_device] {
+            match check.state {
+                TrustQueryState::NotRequested | TrustQueryState::NotConfigured => continue,
+                TrustQueryState::Failed => incomplete = true,
+                TrustQueryState::Observed => match check.authentication_code {
+                    Some(1) => passed = true,
+                    Some(2) => rejected = true,
+                    _ => incomplete = true,
+                },
+            }
+        }
+        match (passed, rejected, incomplete) {
+            (true, true, _) => "conflict",
+            (false, true, _) => "rejected",
+            (true, false, false) => "passed",
+            _ => "unknown",
+        }
     }
 }

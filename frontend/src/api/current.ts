@@ -439,6 +439,13 @@ export interface HostedReconnect { max_attempts: number; initial_delay_ms: numbe
 export interface HostedLineSettings {
   number?: string | null
   login_label?: string | null
+  last_check?: {
+    observed_at: number
+    device: 'passed' | 'rejected' | 'conflict' | 'unknown'
+    previously_passed: boolean
+    hosting_enabled: boolean | null
+    maintenance: boolean
+  }
   line_id: string
   revision: number
   offline_reception: boolean

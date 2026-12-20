@@ -1,4 +1,4 @@
-import type { AppAccountView, AppLoginAttempt, JegotripAccountView } from '../api/current'
+import type { AppAccountView, AppLoginAttempt, HostedLineSettings, JegotripAccountView } from '../api/current'
 
 export type JegotripLine = {
   key: string
@@ -37,8 +37,9 @@ export function jegotripLines(summaries: JegotripAccountView[], accounts: AppAcc
   for (const summary of summaries) {
     const receiver = summary.voice_line_id ? receivers.get(summary.voice_line_id) : undefined
     if (receiver) receivers.delete(receiver.line_id)
-    const attempt = latest.find(a => a.account_id === summary.account_id ||
-      (!a.account_id && !!receiver && a.line_id === receiver.line_id))
+    const attempt = latest.find(a => a.account_id
+      ? a.account_id === summary.account_id && (!a.line_id || a.line_id === summary.voice_line_id)
+      : !!receiver && a.line_id === receiver.line_id)
     lines.push({ key: `account:${summary.account_id}`, number: summary.masked_number || summary.masked_login_name, summary, receiver, attempt })
   }
   for (const receiver of receivers.values()) {
@@ -46,6 +47,23 @@ export function jegotripLines(summaries: JegotripAccountView[], accounts: AppAcc
     lines.push({ key: `receiver:${receiver.line_id}`, number: attempt?.masked_number || `线路 ${receiver.line_id.slice(-8)}`, receiver, attempt })
   }
   return lines
+}
+
+// A dated observation is not a live grant, a business switch or media readiness.
+export function lastCheckLabels(check: HostedLineSettings['last_check']) {
+  if (!check || !Number.isSafeInteger(check.observed_at) || check.observed_at <= 0 || check.observed_at > 253402300799) return
+  let device: string
+  switch (check.device) {
+    case 'passed': device = '安全验证通过'; break
+    case 'rejected': device = check.previously_passed === true ? '曾通过，上次安全验证失败（原因未确认）' : '安全验证失败，设备未获认可'; break
+    case 'conflict': device = '验证结果不一致，无法确认'; break
+    default: device = '未确认'
+  }
+  return {
+    time: new Date(check.observed_at * 1000).toLocaleString(), device,
+    hosting: check.hosting_enabled === true ? '已开启' : check.hosting_enabled === false ? '未开启' : '未确认',
+    maintenance: check.maintenance === true,
+  }
 }
 
 export function offlineSmsLabel(receiver: AppAccountView): string | undefined {
@@ -134,7 +152,7 @@ export function receiverStatus(receiver?: AppAccountView) {
     }
     case 'stopping': return { label: '正在停止', stage: 0 }
     case 'authentication_failed': return { label: '接收未启动', stage: 0 }
-    case 'credential_expired': return { label: '认证已过期', stage: 0 }
+    case 'credential_expired': return { label: 'SDK 凭据已过期', stage: 0 }
     case 'disconnected': return { label: '连接断开', stage: 0 }
     case 'stopped': return { label: '已停止', stage: 0 }
     default: return { label: '等待状态更新', stage: 0 }

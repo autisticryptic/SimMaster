@@ -8,7 +8,7 @@ type Props = {
   page: 'ims' | 'overview' | 'notifications'
   locked: boolean
   refresh: () => void
-  onIdentity?: (value: Pick<Settings, 'line_id' | 'revision' | 'number' | 'login_label'>) => void
+  onIdentity?: (value: Pick<Settings, 'line_id' | 'revision' | 'number' | 'login_label' | 'last_check'>) => void
 }
 
 function settingsError(error: unknown) {
@@ -42,7 +42,7 @@ export default function HostedLineSettings({ receiver, page, locked, refresh, on
     void api.getHostedSettings(id).then(({ data: value }) => {
       if (!active) return
       if (!value || value.line_id !== id || value.revision !== revision || !Array.isArray(value.trunk?.codec_allow)) throw new Error()
-      onIdentity?.({ line_id: id, revision, number: value.number, login_label: value.login_label })
+      onIdentity?.({ line_id: id, revision, number: value.number, login_label: value.login_label, last_check: value.last_check })
       setData(value)
     }).catch(() => { if (active) setError('无法读取当前线路的设置。') })
     return () => { active = false; current.current = false }
@@ -123,7 +123,7 @@ export default function HostedLineSettings({ receiver, page, locked, refresh, on
           onChange={e => setData({ ...data, reconnect: { ...reconnect, max_delay_ms: Number(e.target.value) * 1000 } })} />
       </Stack>}
       {invalid && <Alert severity="warning">可尝试 1 至 16 次。首次等待 1 至 600 秒，最长等待不得小于首次等待且不超过 3600 秒。</Alert>}
-      <Typography variant="caption" color="text.secondary">仅重试临时断线。服务端拒绝、会话撤销或认证过期时暂停接收。</Typography>
+      <Typography variant="caption" color="text.secondary">仅重试临时断线。服务端拒绝、会话撤销或 SDK 凭据过期时暂停接收。</Typography>
       <Button sx={{ alignSelf: 'flex-start' }} variant="contained" disabled={disabled || !!invalid} onClick={() => submit({ kind: 'reconnect', reconnect })}>保存重连设置</Button>
     </>}
     {page === 'notifications' && data.media_configured && <FormControlLabel label="允许按本线路规则转发来电通知" control={<Switch

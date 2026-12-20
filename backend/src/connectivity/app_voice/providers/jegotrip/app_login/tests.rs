@@ -331,6 +331,56 @@ impl Fixture {
     }
 }
 impl Drop for Fixture {fn drop(&mut self){let _=std::fs::remove_file(&self.path);}}
+
+#[tokio::test]
+async fn line_overview_separates_device_history_business_and_receiver_without_network_io() {
+    let f = Fixture::new(vec![], false);
+    let create = || super::super::account_test_support::config(&f.cert.root);
+    let line = f.accounts.create(create(), 100).await.unwrap().account.line_id;
+    let other = f.accounts.create(create(), 100).await.unwrap().account.line_id;
+    let (account, device) = f.temp.database.with_conn(|c| {
+        let alias = [3u8; 32];
+        let key = [4u8; 32];
+        let original = device_identity::resolve(c, &alias, None, None, 100).map_err(|e| e.code)?;
+        let device = device_identity::confirm(c, &alias, &original, &key, 101).map_err(|e| e.code)?;
+        let account = accounts::record(c, &key, "a***", "***0123", 1, 101).map_err(|e| e.code)?;
+        accounts::link_voice_line(c, &account, &line)?;
+        Ok((account, device))
+    }).unwrap();
+    let read = |id: &str| serde_json::to_value(f.accounts.line_settings(id).unwrap()).unwrap()["last_check"].clone();
+    let decision = |code| Ok(Some(http::TrustDecision { authentication_code: Some(code) }));
+    let record = |at, security, existing, business| {
+        let observation = DeviceTrustObservation::capture(&device, at, security, existing, business);
+        let attempt = id();
+        f.temp.database.with_conn(|c| {
+            store::insert_with_intent(c, &attempt, "test", LoginIntent::CheckDeviceTrust, at)?;
+            store::set_account(c, &attempt, "test", &account, at)?;
+            store::set_device_trust(c, &attempt, "test", &observation, at)?;
+            store::finish(c, &attempt, "test", None, at)
+        }).unwrap();
+    };
+    assert!(read(&line).is_null());
+    record(110, decision(1), decision(1), Ok(false));
+    assert_eq!(read(&line), json!({"observed_at":110,"device":"passed","previously_passed":false,
+        "hosting_enabled":false,"maintenance":false}));
+    record(120, decision(2), decision(2), Ok(true));
+    assert_eq!(read(&line), json!({"observed_at":120,"device":"rejected","previously_passed":true,
+        "hosting_enabled":true,"maintenance":false}));
+    assert!(read(&other).is_null());
+    record(130, decision(1), decision(2), Ok(true));
+    assert_eq!(read(&line)["device"], "conflict");
+    record(140, Ok(None), decision(1), Err(Error::new("app_login_service_maintenance")));
+    assert_eq!(read(&line), json!({"observed_at":140,"device":"passed","previously_passed":false,
+        "hosting_enabled":null,"maintenance":true}));
+    record(150, Err(Error::new("app_login_service_maintenance")), decision(1), Ok(false));
+    assert_eq!(read(&line)["device"], "unknown");
+    f.temp.database.with_conn(|c| c.execute("UPDATE jegotrip_device_identities SET revision=revision+1 WHERE id=?1",
+        [&device.id]).map_err(|_| "fixture")).unwrap();
+    assert!(read(&line).is_null());
+    assert!(f.script.paths().is_empty());
+    assert_eq!(f.factory.build_count(), 0);
+}
+
 async fn terminal(m:&AppLoginManager,id:&str)->AttemptView {
     tokio::time::timeout(Duration::from_secs(8),async {loop {let v=m.get(id).unwrap();if v.completed || v.error.is_some(){return v;}tokio::time::sleep(Duration::from_millis(5)).await;}}).await.unwrap()
 }

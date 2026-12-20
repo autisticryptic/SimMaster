@@ -1,7 +1,7 @@
 import type { AppLoginAttempt, AppLoginInput, JegotripLoginInput, JegotripLoginIntent, JegotripTrustQueryObservation, JegotripDeviceSyncObservation, JegotripStartupFailure, JegotripCommunicationOperation } from '../api/current'
 import { validCommunicationOperation, communicationWrites } from './communicationOps.ts'
 
-export type AppLoginMode = 'account' | 'phone'
+export type AppLoginMode = 'account' | 'phone' | 'email'
 export interface AppLoginDraft {
   mode: AppLoginMode
   username: string
@@ -26,8 +26,9 @@ export function canSubmitAppLogin(draft: AppLoginDraft): boolean {
   const byteLength = (value: string) => new TextEncoder().encode(value).length
   if (!draft.consent || !user || byteLength(user) > 254 || /\p{Cc}/u.test(user)
     || !draft.password || byteLength(draft.password) > 1024 || /\p{Cc}/u.test(draft.password)) return false
-  return draft.mode !== 'phone'
-    || (/^\+?\d{1,4}$/.test(draft.country.trim()) && /^\d{1,20}$/.test(user))
+  if (draft.mode === 'email') return /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(user)
+  return draft.mode === 'account'
+    || (draft.mode === 'phone' && /^\+?\d{1,4}$/.test(draft.country.trim()) && /^\d{1,20}$/.test(user))
 }
 
 export function appLoginInput(attemptId: string, draft: AppLoginDraft): AppLoginInput {
@@ -133,7 +134,7 @@ const errors: Record<string, string> = {
   app_account_authentication_rejected: '无忧行拒绝了接收器登录，请核对账号认证状态。',
   app_account_sdk_response_invalid: 'SDK 登录响应未通过检查，已暂停接收。这不代表账号密码错误。',
   app_account_hosting_rejected: '无忧行拒绝了托管注册，请核对托管业务状态。',
-  app_account_credential_expired: '认证已过期，请重新登录账号。',
+  app_account_credential_expired: 'SDK 接收凭据已过期，请重新登录账号。这不代表设备授信已过期。',
   app_account_disconnected: '接收器与无忧行的连接已断开。',
   app_account_backend_unavailable: '接收服务暂时不可用，请检查连接和安装配置。',
   app_account_operation_timeout: '接收器操作超时，请查看最新连接状态。',

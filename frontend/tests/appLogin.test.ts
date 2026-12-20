@@ -2,7 +2,22 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { appLoginInput, canSubmitAppLogin, jegotripLoginInput, canSubmitJegotripLogin, emptyAppLoginDraft, validJegotripDeviceId, validPhoneAppUuid, deviceTrustQueryLabel, deviceSyncLabel, callForwardingQueryLabel, localReceiverTaskLabel, appLoginError, appBusinessLabel, appLoginPhase, appLoginNeedsPolling, type AppLoginDraft } from '../src/policies/appLogin.ts'
 import type { AppLoginAttempt } from '../src/api/current.ts'
-import { hostedSmsRows, incomingAnswerLabel, jegotripLines, offlineSmsLabel, receiverNeedsLogin, receiverStatus, rejectedInviteLabel } from '../src/policies/jegotripLines.ts'
+import { hostedSmsRows, incomingAnswerLabel, jegotripLines, lastCheckLabels, offlineSmsLabel, receiverNeedsLogin, receiverStatus, rejectedInviteLabel } from '../src/policies/jegotripLines.ts'
+
+void test('dated observations never infer device expiry from disabled hosting or maintenance', () => {
+  const check = { observed_at: 1700000000, device: 'passed' as const, previously_passed: false, hosting_enabled: false, maintenance: false }
+  assert.equal(lastCheckLabels(check)?.device, '安全验证通过')
+  assert.equal(lastCheckLabels(check)?.hosting, '未开启')
+  const failed = { ...check, device: 'rejected' as const, previously_passed: true, hosting_enabled: true }
+  assert.match(lastCheckLabels(failed)?.device ?? '', /曾通过.*安全验证失败/)
+  assert.equal(lastCheckLabels(failed)?.hosting, '已开启')
+  assert.equal(lastCheckLabels({ ...failed, device: 'conflict' })?.device, '验证结果不一致，无法确认')
+  assert.equal(lastCheckLabels({ ...failed, device: 'unknown', maintenance: true })?.device, '未确认')
+  assert.equal(lastCheckLabels({ ...failed, hosting_enabled: null })?.hosting, '未确认')
+  assert.equal(lastCheckLabels(undefined), undefined)
+  assert.equal(lastCheckLabels({ ...check, observed_at: Infinity }), undefined)
+  assert.equal(lastCheckLabels(Object.assign(check, { device: 'private-message' }))?.device, '未确认')
+})
 
 void test('offline SMS counts belong to the current ready receiver and never echo unknown fields', () => {
   const receiver = { line_id: 'line', provider_id: 'app_voice', phase: 'hosted', revision: 1, io_cleanup_required: true,
@@ -70,7 +85,11 @@ void test('matching masked numbers never merge accounts or assign readiness to a
   const lines = jegotripLines([
     { ...summary, account_id: 'a', voice_line_id: null },
     { ...summary, account_id: 'b', voice_line_id: 'receiver' },
-  ], [{ ...receiver, line_id: 'hardware', provider_id: 'baseband' }, receiver], [])
+  ], [{ ...receiver, line_id: 'hardware', provider_id: 'baseband' }, receiver], [
+    { account_id: 'b', line_id: 'retired-line', updated_at: 10 } as AppLoginAttempt,
+    { account_id: 'a', line_id: 'receiver', updated_at: 11 } as AppLoginAttempt,
+  ])
+  assert.ok(lines.every(line => !line.attempt))
   assert.equal(lines.length, 2)
   assert.equal(lines[0].receiver, undefined)
   assert.equal(lines[1].receiver?.line_id, 'receiver')
@@ -105,6 +124,16 @@ void test('only authentication rejection and expiry prompt a configured receiver
 
 const id = '0123456789abcdef0123456789abcdef'
 const draft: AppLoginDraft = { mode: 'account', username: ' user@example.invalid ', password: ' p@ss ', country: '44', consent: true, startReceiver: true }
+void test('email is an ordinary account login without a telephone country code', () => {
+  const email = { ...draft, mode: 'email' as const, intent: 'attach_hosting' as const }
+  const input = jegotripLoginInput('0'.repeat(32), email)
+  assert.equal(input.country_code, null)
+  assert.equal(input.username, 'user@example.invalid')
+  assert.equal(input.intent, 'attach_hosting')
+  for (const username of ['12345', 'a@', 'a@b@c.test', 'x y@example.invalid']) {
+    assert.equal(canSubmitJegotripLogin({ ...email, username }), false)
+  }
+})
 
 void test('account login keeps password exact and never submits personal SDK credentials', () => {
   assert.deepEqual(appLoginInput(id, draft), { attempt_id: id, username: 'user@example.invalid', password: ' p@ss ', country_code: null, enable_hosting: true, start_receiver: true })

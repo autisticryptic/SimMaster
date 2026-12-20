@@ -1,10 +1,10 @@
 import { useState } from 'react'
 import type { HostedLineSettings as Settings } from '../../api/current'
 import type { useJegotripLines } from '../../hooks/useJegotripLines'
-import { Alert, Box, Button, Card, CardContent, CardHeader, Chip, Paper, Stack, Tab, Tabs, Typography } from '@mui/material'
+import { Alert, Box, Button, Card, CardContent, CardHeader, Chip, Dialog, DialogContent, DialogTitle, Paper, Stack, Tab, Tabs, Typography } from '@mui/material'
 import { Wifi } from '@mui/icons-material'
 import { accountAliveLabel, appBusinessLabel, appLoginError, appLoginPhase, startupConnectDetailLabel, startupFailureLabel, startupTlsDetailLabel } from '../../policies/appLogin'
-import { incomingAnswerLabel, offlineSmsLabel, receiverNeedsLogin, receiverStatus, rejectedInviteLabel, type JegotripLine } from '../../policies/jegotripLines'
+import { incomingAnswerLabel, lastCheckLabels, offlineSmsLabel, receiverNeedsLogin, receiverStatus, rejectedInviteLabel, type JegotripLine } from '../../policies/jegotripLines'
 import AppCallNotificationsPane from './AppCallNotificationsPane'
 import AppInviteNotificationsPane from './AppInviteNotificationsPane'
 import SMSPage from '../SMS'
@@ -21,9 +21,11 @@ type Props = { line: JegotripLine; state: ReturnType<typeof useJegotripLines> }
 export default function AppAccountsPanel({ line, state }: Props) {
   const [page, setPage] = useState<'overview' | 'ims' | 'sms' | 'automation' | 'notifications'>('overview')
   const { receiver, attempt, summary } = line
-  const [identity, setIdentity] = useState<Pick<Settings, 'line_id' | 'revision' | 'number' | 'login_label'>>()
+  const [identity, setIdentity] = useState<Pick<Settings, 'line_id' | 'revision' | 'number' | 'login_label' | 'last_check'>>()
+  const [editingLogin, setEditingLogin] = useState<string>()
   const info = identity && identity.line_id === receiver?.line_id && identity.revision === receiver.revision ? identity : undefined
   const number = info?.number || line.number
+  const check = lastCheckLabels(info?.last_check)
   const { label, stage } = receiverStatus(receiver)
   const busy = state.busy !== null
   const pending = ['sdk_login_pending', 'sdk_logged_in', 'hosting_pending', 'stopping'].includes(receiver?.phase ?? '')
@@ -79,7 +81,15 @@ export default function AppAccountsPanel({ line, state }: Props) {
             <Typography variant="body2">绑定号码 · {number}</Typography>
             {summary && <Typography variant="body2" sx={{ overflowWrap: 'anywhere' }}>登录账号 · {info?.login_label || (info?.number ? '旧记录未保存完整账号名' : summary.masked_login_name)}</Typography>}
             {receiver && <Typography variant="body2" sx={{ overflowWrap: 'anywhere' }}>线路 ID · {receiver.line_id}</Typography>}
-            {summary && <Typography variant="caption" color="text.secondary">上次认证 · {new Date(summary.last_authenticated_at * 1000).toLocaleString()}</Typography>}
+            {summary && <Typography variant="caption" color="text.secondary" display="block">上次账号登录 · {new Date(summary.last_authenticated_at * 1000).toLocaleString()}</Typography>}
+            {receiver && summary && !needsLogin && !mustPause && !locked && <>
+              <Button size="small" sx={{ mt: 1 }} onClick={() => setEditingLogin(scope)}>修改登录信息</Button>
+              {editingLogin === scope && <Dialog open fullWidth maxWidth="sm" aria-labelledby="edit-line-login">
+                <DialogTitle id="edit-line-login">修改登录信息 · {number}</DialogTitle>
+                <DialogContent><AppAccountLoginPane open lineSetup onCreated={state.refresh} onCloseEditor={() => setEditingLogin(undefined)}
+                  target={{ account_id: summary.account_id, receiver: { line_id: receiver.line_id, revision: receiver.revision } }} /></DialogContent>
+              </Dialog>}
+            </>}
           </Paper>
           <Paper variant="outlined" sx={{ p: 2 }}>
             <Typography variant="subtitle2" mb={1}>接收状态</Typography>
@@ -93,6 +103,15 @@ export default function AppAccountsPanel({ line, state }: Props) {
             </Stack>
           </Paper>
         </Box>
+        {info && <Box role="region" aria-label="上次核验" sx={{ px: 0.5 }}>
+          <Typography variant="subtitle2">上次核验{check && ` · ${check.time}`}</Typography>
+          <Stack direction={{ xs: 'column', sm: 'row' }} gap={{ xs: 0.25, sm: 3 }}>
+            <Typography variant="body2">设备授信 · {check?.device ?? '当前设备暂无匹配记录'}</Typography>
+            <Typography variant="body2">托管业务 · {check?.hosting ?? '未确认'}</Typography>
+          </Stack>
+          {check?.maintenance && <Typography variant="body2" color="warning.main">上次核验时服务端提示维护，恢复时间未知。</Typography>}
+          <Typography variant="caption" color="text.secondary">仅显示核验时的结果，不代表当前仍有效。托管开关和本机接收状态分别判断。</Typography>
+        </Box>}
         {receiver && <Stack direction="row" gap={1} flexWrap="wrap" alignItems="center">
           <Chip size="small" label={automatic ? '开机自动接收' : blocked ? '需确认后恢复' : mustPause ? '接收任务未释放' : '自动接收已暂停'} />
           {mustPause && <Button size="small" variant="outlined" disabled={busy || receiver.phase === 'stopping' || !!receiver.active_call_count} onClick={() => void state.operate(line, false)}>{scheduled ? '取消重连并暂停' : receiver.io_cleanup_required && !current && !pending ? '释放任务并暂停' : '暂停接收'}</Button>}

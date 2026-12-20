@@ -27,7 +27,9 @@ test('Jegotrip occupies the selected line only and shows actual receiver progres
     }
     const data = url.pathname === '/api/cellular-ims/lines' ? [hardware]
       : url.pathname === '/api/jegotrip/accounts' ? [summary, { ...summary, account_id: 'fixture-B', masked_number: '***4321', voice_line_id: null }]
-        : url.pathname === '/api/non-3gpp/accounts' ? [receiver] : []
+        : url.pathname === '/api/non-3gpp/accounts' ? [receiver]
+          : url.pathname.endsWith('/settings') ? { line_id: receiver.line_id, revision: 1, trunk: { codec_allow: [] },
+            last_check: { observed_at: 1700000000, device: 'rejected', previously_passed: true, hosting_enabled: true, maintenance: false } } : []
     return route.fulfill({ json: { status: 'ok', data } })
   })
   await page.goto('/e2e/fixtures/lines.html')
@@ -45,6 +47,8 @@ test('Jegotrip occupies the selected line only and shows actual receiver progres
   await expect(panel.getByText('短信收件箱')).toHaveCount(0)
   await expect(page.getByRole('dialog')).toHaveCount(0)
   await expect(panel.getByText('短信就绪')).toBeVisible()
+  await expect(panel.getByText(/设备授信 · 曾通过，上次安全验证失败/)).toBeVisible()
+  await expect(panel.getByText('托管业务 · 已开启')).toBeVisible()
   await expect(panel.getByText('离线短信已同步 · 本次连接补收 2 条')).toBeVisible()
   await expect(panel.getByText(/private-position/)).toHaveCount(0)
   await expect(panel.getByText('来电未就绪')).toBeVisible()
@@ -66,6 +70,7 @@ test('Jegotrip occupies the selected line only and shows actual receiver progres
   await page.getByRole('button', { name: /无忧行.*4321/ }).click()
   await expect(page.getByRole('region', { name: '无忧行线路配置' })).toHaveCount(0)
   await expect(panel.getByText(/尚未关联接收器/)).toBeVisible()
+  await expect(panel.getByRole('region', { name: '上次核验' })).toHaveCount(0)
   await expect(panel.getByText(/Trunk 尚未就绪/)).toHaveCount(0)
   await expect(panel.getByText(/来电未响铃/)).toHaveCount(0)
   await expect(panel.getByText('本线路短信')).toHaveCount(0)
@@ -181,6 +186,8 @@ test('hosted settings bind to the selected line and keep PBX drafts separate fro
   await expect(panel.getByText(/分机 6108/)).toBeVisible()
   await panel.getByRole('tab', { name: '概览' }).click()
   await expect(panel.getByText('绑定号码 · +12025550123')).toBeVisible()
+  await expect(panel.getByText('设备授信 · 当前设备暂无匹配记录')).toBeVisible()
+  await expect(panel.getByText('托管业务 · 未确认')).toBeVisible()
   await expect(panel.getByLabel('上线后补收离线短信')).toHaveCount(0)
   await expect(panel.getByLabel('断线后自动释放连接')).toHaveCount(0)
   await panel.getByLabel('断线后自动重连').check()
@@ -276,7 +283,7 @@ test('WLAN setup reads only the local phone report and submits one explicit auth
   expect(requests).toEqual(['/api/jegotrip/login/attempts'])
 })
 
-test('only the rejected login offers renewal and submits its original receiver revision', async ({ page }) => {
+test('optional email editor clears credentials on mode change; rejected login renews its original receiver revision', async ({ page }) => {
   const receivers = ['app_account_hosting_rejected', 'app_account_authentication_rejected'].map((last_error, index) => ({
     line_id: `app-account-${String(index).repeat(32)}`, provider_id: 'app_voice', revision: index + 2,
     phase: 'authentication_failed', io_cleanup_required: false, last_error,
@@ -307,6 +314,19 @@ test('only the rejected login offers renewal and submits its original receiver r
   await expect(panel.getByText('托管注册被拒')).toBeVisible()
   await expect(panel.getByLabel('无忧行密码')).toHaveCount(0)
   expect(setups).toBe(0)
+  await panel.getByRole('button', { name: '修改登录信息' }).click()
+  const editor = page.getByRole('dialog')
+  await editor.getByLabel('已绑定手机号').fill('123456')
+  await editor.getByLabel('无忧行密码').fill('fixture-input')
+  await editor.getByRole('checkbox').check()
+  await editor.getByRole('combobox').click()
+  await page.getByRole('option', { name: '邮箱登录' }).click()
+  await expect(editor.getByLabel('登录邮箱')).toHaveValue('')
+  await expect(editor.getByLabel('无忧行密码')).toHaveValue('')
+  await expect(editor.getByRole('checkbox')).not.toBeChecked()
+  await editor.getByRole('button', { name: '取消修改' }).click()
+  await expect(editor).toHaveCount(0)
+  expect(targets).toEqual([])
   await page.getByRole('button', { name: /无忧行.*7101/ }).click()
   await panel.getByLabel('已绑定手机号').fill('123456')
   await panel.getByLabel('无忧行密码').fill('fixture-input')
