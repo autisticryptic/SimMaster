@@ -102,6 +102,10 @@ fn active_account(conn: &Connection, key: &[u8]) -> Result<Option<Identity>, Err
     conn.query_row(&format!("SELECT {COLUMNS} FROM jegotrip_device_identities WHERE account_key=?1 AND retired=0"), [key], decode)
         .optional().map_err(|_| Error::new(STORAGE))
 }
+pub(super) fn active_for_account(conn: &Connection, key: &[u8]) -> Result<Option<Snapshot>, Error> {
+    if key.len() != 32 { return Err(Error::new(STORAGE)); }
+    Ok(active_account(conn, key)?.map(|row| row.snapshot))
+}
 fn count(conn: &Connection, table: &str) -> Result<i64, Error> {
     // Only fixed internal table names are passed, never request input.
     conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)).map_err(|_| Error::new(STORAGE))
