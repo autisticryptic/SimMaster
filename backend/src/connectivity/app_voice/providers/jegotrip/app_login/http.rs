@@ -208,7 +208,6 @@ pub(super) struct TrustDecision { pub authentication_code:Option<i64> }
 impl BoundNumber {
     pub fn identity(&self)->Zeroizing<String> { Zeroizing::new(format!("+{}{}",self.country,self.mobile.expose_to_backend())) }
     pub fn masked(&self)->String { let s=self.mobile.expose_to_backend();format!("***{}",&s[s.len().saturating_sub(4)..]) }
-    pub(super) fn app_account_id(&self)->Option<&str> { self.app_account_id.as_ref().map(Secret::expose_to_backend) }
 }
 pub(super) struct AppClient { config:HttpDeployment, transport:Arc<dyn Transport>, session:Option<Secret>,
     version_store:Option<Arc<dyn super::app_version::VersionStore>>,
@@ -302,17 +301,6 @@ impl AppClient {
     pub(super) fn trusted_reuse_write_started(&self)->bool { self.trusted_reuse_write_started.load(std::sync::atomic::Ordering::SeqCst) }
     /// Bind a checked installation-store identity before any network request.
     pub fn with_device_id(mut self,device_id:&str)->Self { self.use_device_identity(device_id); self }
-    /// Explicit imported App session from the owner's existing phone login.
-    /// This never creates a session by itself; caller must verify with the
-    /// authenticated user-info/trust replies before changing any configuration.
-    pub(super) fn with_session_token(mut self, token:&Secret)->Result<Self,Error> {
-        let value=token.expose_to_backend();
-        if value.is_empty() || value.len()>4096 || value.chars().any(char::is_control) {
-            return Err(Error::new("app_login_request_invalid"));
-        }
-        self.session=Some(token.clone()); Ok(self)
-    }
-    pub(super) fn session_token_present(&self)->bool { self.session.is_some() }
     pub fn use_device_identity(&mut self,device_id:&str) {
         self.session=None;
         if let Ok(mut slot)=self.enroll_id.lock() { *slot=None; }
@@ -537,27 +525,15 @@ impl AppClient {
         Ok(())
     }
     pub async fn bound_number(&self,request:&LoginRequest)->Result<BoundNumber,Error> {
-        let bound=self.read_bound_number().await?;
-        if let Some(requested_country)=&request.country_code {
-            if bound.country!=*requested_country || bound.mobile.expose_to_backend()!=request.username.expose_to_backend().trim() {
-                return Err(Error::new("app_login_identity_mismatch"));
-            }
-        }
-        Ok(bound)
-    }
-    /// Authenticated existing-session verification for imported phone migration
-    /// files. The caller compares the bound number with the file and target line.
-    pub(super) async fn bound_number_for_import(&self)->Result<BoundNumber,Error> {
-        if self.session.is_none() { return Err(Error::new("app_login_request_invalid")); }
-        self.read_bound_number().await
-    }
-    async fn read_bound_number(&self)->Result<BoundNumber,Error> {
         let doc=self.post(&self.config.endpoints.user_info,b"",Authentication::Session,true).await?;
         let body=crypto::body(&doc)?;
         let mobile=body.get("mobile").and_then(|v|v.as_str()).ok_or(Error::new("app_login_phone_binding_required"))?;
         let country=body.get("country_code").and_then(|v|v.as_str()).ok_or(Error::new("app_login_phone_binding_required"))?.trim_start_matches('+');
         if mobile.is_empty() || mobile.len()>20 || !mobile.bytes().all(|b|b.is_ascii_digit())
             || country.is_empty() || country.len()>4 || !country.bytes().all(|b|b.is_ascii_digit()) { return Err(Error::new("app_login_phone_binding_required")); }
+        if let Some(requested_country)=&request.country_code {
+            if country!=requested_country || mobile!=request.username.expose_to_backend().trim() { return Err(Error::new("app_login_identity_mismatch")); }
+        }
         // Original SysApplication.getUserId reads User.accountid. No alias to
         // user_id/phone number/SDK identity is inferred for the device report.
         let app_account_id=body.get("accountid").and_then(|v|v.as_str()).filter(|s|

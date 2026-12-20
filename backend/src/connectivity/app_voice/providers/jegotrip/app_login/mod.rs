@@ -9,7 +9,6 @@ mod device_trust;
 mod device_sync;
 mod trusted_reuse;
 mod local_receiver;
-mod import;
 mod push_status;
 mod communication;
 mod communication_profile;
@@ -22,7 +21,6 @@ mod accounts;
 #[cfg(test)] mod device_identity_tests;
 
 pub(crate) use config::DatabaseConfiguration;
-pub(crate) use import::{AuthorizationImportRequest, AuthorizationImportView};
 pub(crate) use app_version::AppVersionView;
 pub(crate) use device_identity::DeviceIdentityState;
 pub(crate) use push_status::PushStatusView;

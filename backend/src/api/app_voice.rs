@@ -13,7 +13,7 @@ use std::sync::Arc;
 use crate::connectivity::app_voice::providers::jegotrip::account_runtime::line_settings::SettingsChange;
 use crate::{
     api::models::ApiResponse,
-    connectivity::app_voice::providers::jegotrip::{account_config::AccountConfig, account_runtime::AccountManager, app_login::{AppLoginManager, LoginRequest, JegotripLoginRequest, ConfigurationWriteRequest, AppVersionWriteRequest, DeviceIdentityWriteRequest, AuthorizationImportRequest, AuthorizationImportView}, PROVIDER_ID},
+    connectivity::app_voice::providers::jegotrip::{account_config::AccountConfig, account_runtime::AccountManager, app_login::{AppLoginManager, LoginRequest, JegotripLoginRequest, ConfigurationWriteRequest, AppVersionWriteRequest, DeviceIdentityWriteRequest}, PROVIDER_ID},
     state::AppState,
 };
 
@@ -107,7 +107,6 @@ pub fn routes() -> Router<AppState> {
         .route("/api/non-3gpp/accounts/{line_id}/resume", post(resume_account))
         .route("/api/non-3gpp/accounts/{line_id}/stop", post(stop_account))
         .route("/api/non-3gpp/accounts/{line_id}/settings", get(get_line_settings).put(change_line_settings))
-        .route("/api/non-3gpp/accounts/{line_id}/authorization-import", post(import_authorization))
         .route("/api/non-3gpp/accounts/{line_id}/inbox", get(get_inbox))
         .route("/api/non-3gpp/accounts/{line_id}/messages", get(get_messages))
         .route("/api/non-3gpp/accounts/{line_id}/notifications", get(get_notifications))
@@ -255,15 +254,6 @@ pub async fn jegotrip_delete_device_identity(State(manager):State<Arc<AppLoginMa
 pub async fn jegotrip_login_submit(State(manager):State<Arc<AppLoginManager>>,request:Result<Json<JegotripLoginRequest>,JsonRejection>)->Response {
     let Ok(Json(request))=request else{return failure("app_login_request_invalid");};
     match manager.submit_jegotrip(request) {Ok(view)=>success(StatusCode::ACCEPTED,Ok(view)),Err(e)=>failure(e.code)}
-}
-
-pub async fn import_authorization(State(manager):State<Arc<AppLoginManager>>,Path(line_id):Path<String>,
-    request:Result<Json<AuthorizationImportRequest>,JsonRejection>)->Response {
-    let Ok(Json(request))=request else{return failure("app_login_request_invalid");};
-    match manager.import_authorization(&line_id,request,now() as i64).await {
-        Ok(view)=>success(StatusCode::OK,Ok::<AuthorizationImportView,&'static str>(view)),
-        Err(error)=>failure(error.code),
-    }
 }
 
 pub async fn jegotrip_push_status(State(manager):State<Arc<AppLoginManager>>)->Response {

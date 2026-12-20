@@ -14,7 +14,6 @@ import HostedLineSettings from './HostedLineSettings'
 import HostedDialer from './HostedDialer'
 import HostedTrunkReview from './HostedTrunkReview'
 import AppAccountLoginPane from './AppAccountLoginPane'
-import AuthorizationImportPanel from './AuthorizationImportPanel'
 
 type Props = { line: JegotripLine; state: ReturnType<typeof useJegotripLines> }
 
@@ -117,8 +116,6 @@ export default function AppAccountsPanel({ line, state }: Props) {
         {(page === 'overview' || page === 'ims') && lastDecline && <Alert severity="warning">{lastDecline}</Alert>}
         {receiver && (page === 'ims' || page === 'overview' || page === 'notifications') && <HostedLineSettings
           key={`${scope}:${page}`} receiver={receiver} page={page} locked={locked} refresh={state.refresh} onIdentity={setIdentity} />}
-        {receiver && page === 'overview' && <AuthorizationImportPanel key={receiver.line_id} lineId={receiver.line_id}
-          revision={receiver.revision} number={info?.number || line.number} disabled={locked} onImported={state.refresh} />}
         {receiver && page === 'automation' && <AutomationCenter key={scope} embedded lineId={receiver.line_id}
           fixedTarget={{ kind: 'hosted_line', line_id: receiver.line_id }} />}
         {receiver && page === 'sms' && <SMSPage key={scope} embeddedLineId={receiver.line_id} receiveOnly />}
