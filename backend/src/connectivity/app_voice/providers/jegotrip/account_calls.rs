@@ -62,15 +62,17 @@ impl Call {
     fn retire(&self) { self.cancelled.store(true,Ordering::SeqCst); self.ticket.revoke(); let mut state=lock(&self.state);
         state.socket.take(); if let Some(media)=&state.media { media.retire(); } }
     fn view(&self) -> CallView {
-        let(phase,media_active,local,error,(rtp_uplink_packets,rtp_downlink_packets))={let state=lock(&self.state);(state.phase,
+        let(phase,media_active,local,error,traffic)={let state=lock(&self.state);(state.phase,
             state.phase==Phase::Connected&&self.ticket.is_live()&&state.media.as_ref().is_some_and(|media|media.scope().is_open()),state.local,state.error,
-            state.media.as_ref().map_or((0,0), |media| media.rtp_counts()))};
+            state.media.as_ref().map(|media| media.rtp_snapshot()))};
+        let (rtp_uplink_packets, rtp_downlink_packets, rtp_quality) = traffic
+            .map_or((0, 0, None), |(up, down, stats)| (up, down, Some(stats)));
         // SDP rendering does not retain the call-state lock or affect action
         // admission. Read-only polling cannot reject a legitimate answer.
         let sdp=local.and_then(|local|self.offer.with_local_endpoint(&self.ticket,local).ok()).and_then(|body|std::str::from_utf8(&body).ok().map(str::to_owned));
         CallView{id:self.id.clone(),history_id:self.history.id(),phase:phase.name(),received_at_unix_seconds:self.received,peer:self.caller.clone(),
             peer_source:if self.ticket.outbound(){"outbound_target"}else{"native_invitation_peer"},
-            media_active:media_active&&self.ticket.is_live(),rtp_uplink_packets,rtp_downlink_packets,sdp,last_error:error,notification_error:*lock(&self.notice_error),
+            media_active:media_active&&self.ticket.is_live(),rtp_uplink_packets,rtp_downlink_packets,rtp_quality,sdp,last_error:error,notification_error:*lock(&self.notice_error),
             answered_elsewhere: (phase == Phase::Ended && self.ticket.answered_elsewhere()).then_some(true),
             sdk_invite_notification:self.invite_consumed.load(Ordering::SeqCst).then_some("consumed")}
     }
@@ -79,6 +81,8 @@ impl Call {
 pub struct CallView { pub id:String,pub history_id:i64,pub phase:&'static str,pub received_at_unix_seconds:u64,pub peer:String,
     pub peer_source:&'static str,pub media_active:bool,pub sdp:Option<String>,pub last_error:Option<&'static str>,
     pub rtp_uplink_packets:u64,pub rtp_downlink_packets:u64,
+    #[serde(skip_serializing_if="Option::is_none")]
+    rtp_quality: Option<audio::RtpQuality>,
     #[serde(skip_serializing_if="Option::is_none")]
     pub answered_elsewhere:Option<bool>,
     #[serde(skip_serializing_if="Option::is_none")]

@@ -35,7 +35,7 @@ fn count(database: &Database, table: &str) -> i64 {
 fn offline_gateway_variants_persist_once_and_bad_page_never_skips_a_position() {
     let (db, line, context) = setup();
     let mut writer = Writer::new();
-    writer.properties(&[RpcProperty { key:b"Sip.Message.From",value:b"fixture-sender" }]).unwrap();
+    writer.properties(&[RpcProperty { key:b"SIP.Message.from",value:b"fixture-sender" }]).unwrap();
     writer.bytes(b"fixture-text").unwrap();
     writer.bytes(&[0xff, 0]).unwrap();
     let versioned = writer.finish();
@@ -49,11 +49,22 @@ fn offline_gateway_variants_persist_once_and_bad_page_never_skips_a_position() {
         assert_eq!(saved.next_position(),4);
         assert_eq!(count(&db,"sms_messages"),3);
     }
+    let mut duplicate = Writer::new();
+    duplicate.properties(&[
+        RpcProperty { key:b"SIP.Message.from", value:b"fixture-sender" },
+        RpcProperty { key:b"Sip.Message.From", value:b"other-sender" },
+    ]).unwrap();
+    duplicate.bytes(b"fixture-text").unwrap();
+    duplicate.bytes(b"").unwrap();
+    let invalid_headers = duplicate.finish();
+    let conflict = page(&context,b"fixture",4,&[(4,stream),(5,invalid_headers.expose_to_transport())],5);
+    assert_eq!(context.commit_offline(&db,&conflict).err(),Some("app_account_offline_stream_unsupported"));
+    assert_eq!(count(&db,"sms_messages"),3);
     let partial = &stream[..stream.len()-1];
     let invalid = page(&context,b"fixture",4,&[(4,stream),(5,partial)],5);
     assert_eq!(context.commit_offline(&db,&invalid).err(),Some("app_account_offline_stream_unsupported"));
     assert_eq!(count(&db,"sms_messages"),3);
-    assert_eq!(count(&db,"app_voice_offline_quarantine"),1);
+    assert_eq!(count(&db,"app_voice_offline_quarantine"),2);
     let position:i64 = db.with_conn(|conn| conn.query_row("SELECT next_position FROM app_voice_offline_cursors WHERE line_id=?1",[&line],|row|row.get(0)).map_err(|_|STORAGE)).unwrap();
     assert_eq!(position,4);
 }

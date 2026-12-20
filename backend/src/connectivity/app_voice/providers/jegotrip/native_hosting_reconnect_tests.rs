@@ -25,8 +25,8 @@ async fn offline_page(peer: &mut CommonPeer, expected: i64, position: i64, high:
     let mut sms = Writer::new();
     sms.bytes(b"Sip.Request").unwrap();
     sms.properties(&[
-        RpcProperty { key: b"MtcSmgwMessageFromKey", value: b"fixture-sender" },
-        RpcProperty { key: b"MtcSmgwMessageKey", value: format!("offline-{position}").as_bytes() },
+        RpcProperty { key: b"mtcSmgwMessageFromKey", value: b"fixture-sender" },
+        RpcProperty { key: b"MTCSMGWMESSAGEKEY", value: format!("offline-{position}").as_bytes() },
     ]).unwrap();
     sms.bytes(b"").unwrap();
     let mut page = Writer::new();
@@ -166,6 +166,7 @@ async fn reconnect_during_ring() {
     acked.await.unwrap();
     let rows = manager.messages(&line, 10).unwrap();
     assert_eq!(rows.iter().map(|row| row.message.content.as_str()).collect::<Vec<_>>(), ["native 短信", "offline-8", "offline-7"]);
+    assert!(rows[1..].iter().all(|row| row.message.phone_number == "fixture-sender"));
     let events = temp.database.get_recent_app_events(Some(&line), 32).unwrap();
     assert_eq!(events.iter().filter(|e| e.event_type == "sms.received").count(), 3);
     let ended = manager.hangup_call(&line, 1, &fresh.id, unix_now()).await.unwrap();

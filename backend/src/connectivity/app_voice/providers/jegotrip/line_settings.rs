@@ -42,7 +42,8 @@ fn last_check(conn: &rusqlite::Connection, line: &str, revision: u64) -> Option<
     // and receiver survived the change. A malformed latest record fails closed.
     let mut query = conn.prepare("SELECT d.id, d.revision, CASE WHEN typeof(t.device_trust)='text'
             AND length(CAST(t.device_trust AS BLOB)) BETWEEN 1 AND 2048 THEN t.device_trust END,
-            t.business_state, t.error='app_login_service_maintenance'
+            t.business_state, t.error='app_login_service_maintenance',
+            t.error='app_login_device_untrusted' AND t.server_code=506
         FROM app_voice_accounts a JOIN jegotrip_accounts j ON j.voice_line_id=a.line_id
         JOIN jegotrip_device_identities d ON d.account_key=j.identity_key AND d.retired=0
         JOIN jegotrip_login_attempts t ON t.account_id=j.account_id
@@ -58,14 +59,18 @@ fn last_check(conn: &rusqlite::Connection, line: &str, revision: u64) -> Option<
             .and_then(|text| DeviceTrustObservation::decode(text).ok()) else { break; };
         if record.device_identity_id != row.get_ref(0).ok()?.as_str().ok()?
             || record.device_identity_revision != row.get::<_,u64>(1).ok()? { continue; }
+        let device = match (record.check_label(), row.get::<_, Option<bool>>(5).ok()?) {
+            ("passed" | "conflict", Some(true)) => "conflict",
+            (_, Some(true)) => "rejected",
+            (label, _) => label,
+        };
         if let Some(recent) = last.as_mut() {
-            if record.observed_at < recent.observed_at && record.check_label() == "passed" {
+            if record.observed_at < recent.observed_at && device == "passed" {
                 recent.previously_passed = true;
                 break;
             }
             continue;
         }
-        let device = record.check_label();
         // The observation can precede a request to switch on hosting. Only a
         // confirmed final readback supersedes it; a pending write is unknown.
         let hosting_enabled = match row.get_ref(3).ok()?.as_str().ok()? {

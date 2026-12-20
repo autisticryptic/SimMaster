@@ -88,6 +88,19 @@ function callFailure(entry: Record<string, unknown>): string | undefined {
     default: return
   }
 }
+function sequenceNotice(value: unknown, direction: string, packets: number): string | undefined {
+  if (packets < 2 || !value || typeof value !== 'object' || Array.isArray(value)) return
+  const stats = value as Record<string, unknown>
+  const fields = ['gaps', 'late_or_duplicate', 'source_changes'] as const
+  if (!fields.every(key => Object.hasOwn(stats, key))) return
+  const { gaps, late_or_duplicate: late, source_changes: changes } = stats
+  if (typeof gaps !== 'number' || typeof late !== 'number' || typeof changes !== 'number'
+    || ![gaps, late, changes].every(n => Number.isSafeInteger(n) && n >= 0)
+    || late + changes >= packets || gaps > (packets - 1 - late - changes) * 32766) return
+  const issues = [gaps && `序号缺口 ${gaps}`, late && `乱序或重复 ${late}`, changes && `音源切换 ${changes}`].filter(Boolean)
+  if (issues.length) return `${direction}：${issues.join('，')}`
+}
+
 function callTraffic(entry: Record<string, unknown>): string | undefined {
   if (!Object.hasOwn(entry, 'phase') || !Object.hasOwn(entry, 'media_active')) return
   const ended = entry.phase === 'ended' && entry.media_active === false
@@ -97,7 +110,13 @@ function callTraffic(entry: Record<string, unknown>): string | undefined {
   if (typeof up !== 'number' || typeof down !== 'number' || !Number.isSafeInteger(up) || !Number.isSafeInteger(down) || up < 0 || down < 0) return
   if (ended && !up && !down) return
   const direction = up && down ? '双向' : up ? '仅上行' : down ? '仅下行' : '暂无数据'
-  return `${ended ? '最终' : '本次'} RTP 转发 · ${direction}（上行 ${up} 包，下行 ${down} 包）`
+  const totals = `${ended ? '最终' : '本次'} RTP 转发 · ${direction}（上行 ${up} 包，下行 ${down} 包）`
+  const data = entry.rtp_quality
+  if (!Object.hasOwn(entry, 'rtp_quality') || !data || typeof data !== 'object' || Array.isArray(data)) return totals
+  const quality = data as Record<string, unknown>
+  const issues = [Object.hasOwn(quality, 'uplink') && sequenceNotice(quality.uplink, '上行', up),
+    Object.hasOwn(quality, 'downlink') && sequenceNotice(quality.downlink, '下行', down)].filter(Boolean)
+  return issues.length ? `${totals} · ${issues.join('；')}` : totals
 }
 function callPhase(entry: Record<string, unknown>): Pick<SdkInviteRow, 'phase' | 'active'> {
   const unknownPhase = { phase: '', active: false }

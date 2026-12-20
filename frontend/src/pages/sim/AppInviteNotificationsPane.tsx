@@ -59,6 +59,6 @@ export default function AppInviteNotificationsPane({ lineId, enabled, revision, 
       {row.traffic && <Typography variant="body2">{row.traffic}</Typography>}
       <Typography variant="caption" color="text.secondary">原通话记录 {row.historyId} · {row.label}</Typography>
     </Stack>)}
-    <Typography variant="caption" color="text.secondary">转发包数为本次通话累计值，双向声音需在通话中确认。</Typography>
+    <Typography variant="caption" color="text.secondary">转发包数为本次通话累计值。序号缺口可能由迟到包补齐，不等于实际丢包。双向声音需在通话中确认。</Typography>
   </Stack>
 }

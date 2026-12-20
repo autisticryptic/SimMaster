@@ -143,7 +143,8 @@ test('hosted settings bind to the selected line and keep PBX drafts separate fro
     username: '', secret: '', context: '', incoming_mode: 'bound_pending', incoming_binding: '', outgoing_binding: '',
     ip_connect_mode: 'gsm_answer', codec_allow: [], register_expiry_secs: 600, vowifi_only: false }
   const settings = { line_id: id, revision: 1, number: '+12025550123', login_label: 'account@example.invalid', offline_reception: true, reconnect: null, cleanup_on_disconnect: true,
-    media_configured: false, trunk, secret_set: false, call_notifications: false }
+    media_configured: false, trunk, secret_set: false, call_notifications: false,
+    last_check: { observed_at: 1700000000, device: 'passed', previously_passed: false, hosting_enabled: null, maintenance: true } }
   await page.route('**/*', async route => {
     const req = route.request(), url = new URL(req.url())
     if (url.hostname !== '127.0.0.1') return route.abort()
@@ -186,8 +187,9 @@ test('hosted settings bind to the selected line and keep PBX drafts separate fro
   await expect(panel.getByText(/分机 6108/)).toBeVisible()
   await panel.getByRole('tab', { name: '概览' }).click()
   await expect(panel.getByText('绑定号码 · +12025550123')).toBeVisible()
-  await expect(panel.getByText('设备授信 · 当前设备暂无匹配记录')).toBeVisible()
+  await expect(panel.getByText('设备授信 · 安全验证通过')).toBeVisible()
   await expect(panel.getByText('托管业务 · 未确认')).toBeVisible()
+  await expect(panel.getByText(/上次核验时服务端提示维护，恢复时间未知/)).toBeVisible()
   await expect(panel.getByLabel('上线后补收离线短信')).toHaveCount(0)
   await expect(panel.getByLabel('断线后自动释放连接')).toHaveCount(0)
   await panel.getByLabel('断线后自动重连').check()
@@ -328,10 +330,12 @@ test('optional email editor clears credentials on mode change; rejected login re
   await expect(editor).toHaveCount(0)
   expect(targets).toEqual([])
   await page.getByRole('button', { name: /无忧行.*7101/ }).click()
-  await panel.getByLabel('已绑定手机号').fill('123456')
-  await panel.getByLabel('无忧行密码').fill('fixture-input')
-  await panel.getByRole('checkbox').check()
-  await panel.getByRole('button', { name: '认证并接收' }).click()
+  await panel.getByRole('button', { name: '重新认证 / 修改登录信息' }).click()
+  const renewal = page.getByRole('dialog')
+  await renewal.getByLabel('已绑定手机号').fill('123456')
+  await renewal.getByLabel('无忧行密码').fill('fixture-input')
+  await renewal.getByRole('checkbox').check()
+  await renewal.getByRole('button', { name: '认证并接收' }).click()
   await expect.poll(() => targets).toEqual([{ account_id: summaries[1].account_id, automatic_reception: true,
     receiver: { line_id: receivers[1].line_id, revision: 3 } }])
 })

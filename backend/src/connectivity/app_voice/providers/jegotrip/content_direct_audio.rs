@@ -157,7 +157,7 @@ async fn forward(plan: &MediaEndpointPlan, mut paths: Channels, relay: &AudioRel
                     let kind = relay.admitted_kind(data)?;
                     send_asterisk(plan, relay, data, Some(end)).await?;
                     if kind == AudioPacketKind::Rtp {
-                        counts.downlink.fetch_add(1, Ordering::Relaxed);
+                        counts.downlink.forwarded(data);
                         if let Some(metrics) = &relay.metrics { metrics.record_rtp_to_asterisk(data.len()); }
                     }
                 }
@@ -176,7 +176,7 @@ async fn forward(plan: &MediaEndpointPlan, mut paths: Channels, relay: &AudioRel
                 }
                 sequence = next;
                 if kind == AudioPacketKind::Rtp {
-                    counts.uplink.fetch_add(1, Ordering::Relaxed);
+                    counts.uplink.forwarded(&outgoing[..size]);
                     if let Some(metrics) = &relay.metrics { metrics.record_rtp_from_asterisk(size); }
                 }
             }

@@ -60,6 +60,9 @@ async fn real_trunk(native_hangup:bool){
     }
     let ended=phase(&manager,&account.line_id,&call.id,"ended").await;assert!(!ended.media_active);assert!(ended.last_error.is_none());bounded(media_task).await.unwrap();
     assert_eq!((ended.rtp_uplink_packets, ended.rtp_downlink_packets), (1, 1));
+    let view = serde_json::to_value(&ended).unwrap();
+    assert_eq!(view["rtp_quality"]["uplink"]["gaps"], 0);
+    assert_eq!(view["rtp_quality"]["downlink"]["late_or_duplicate"], 0);
     assert!(temp.database.get_call_by_id(call.history_id).unwrap().unwrap().end_time.is_some());assert_eq!(link.diagnostics().active_relays,0);
     done.send(()).unwrap();bounded(manager.stop(&account.line_id,account.revision,100)).await.unwrap();bounded(sdk_task).await.unwrap();assert!(dropped.load(Ordering::SeqCst));
     assert!(link.trunk_local_ip().is_none());let reused=UdpSocket::bind(sip_addr).await.unwrap();assert_eq!(reused.local_addr().unwrap(),sip_addr);let reused=UdpSocket::bind(offered).await.unwrap();assert_eq!(reused.local_addr().unwrap(),offered);

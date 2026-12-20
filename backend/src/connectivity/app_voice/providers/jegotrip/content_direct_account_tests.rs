@@ -210,6 +210,9 @@ async fn scenario_direct(outcome: Outcome) {
             } else { manager.hangup_call(&line, 1, &call.id, 100).await.unwrap() };
             assert_eq!(done.last_error, (outcome == Outcome::Interrupted).then_some("jegotrip_media_interrupted"));
             assert_eq!((done.rtp_uplink_packets, done.rtp_downlink_packets), (1,1));
+            let view = serde_json::to_value(&done).unwrap();
+            assert_eq!(view["rtp_quality"]["uplink"]["gaps"], 0);
+            assert_eq!(view["rtp_quality"]["downlink"]["source_changes"], 0);
         } else { assert_eq!(result.err(), Some("jegotrip_media_direct_rejected")); }
     }
     media.await.unwrap();

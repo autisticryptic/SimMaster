@@ -17,7 +17,6 @@ use super::{
     transport_packets::{encode_call_packets, CallAssembler, CallKind, TLS_FRAGMENT_THRESHOLD},
 };
 use crate::connectivity::core::media::MediaRelayMetrics;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::{fmt, future::{poll_fn, Future}, net::{IpAddr, SocketAddr}, pin::Pin, sync::Arc, task::Poll, time::{Duration, Instant}};
 use tokio::{io::{AsyncWrite, ReadBuf}, net::UdpSocket, sync::{oneshot, Mutex}, task::JoinHandle};
 use zeroize::Zeroizing;
@@ -135,14 +134,67 @@ impl Future for AudioWaiter {
 impl Drop for AudioWaiter { fn drop(&mut self) { if !self.delivered { self.scope.close(); } } }
 // Allocated per relay so a previous or parallel call cannot supply evidence
 // for this call. Count complete RTP datagrams only after successful forwarding.
+#[derive(Default, Clone, Copy, serde::Serialize)]
+struct SequenceStats {
+    gaps: u64,
+    late_or_duplicate: u64,
+    source_changes: u64,
+}
+#[derive(Default, Clone, Copy, serde::Serialize)]
+pub(super) struct RtpQuality { uplink: SequenceStats, downlink: SequenceStats }
+
 #[derive(Default)]
-struct RtpCounts { uplink: AtomicU64, downlink: AtomicU64 }
+struct SequenceTracker {
+    highest: Option<(u32, u16)>,
+    packets: u64,
+    stats: SequenceStats,
+}
+#[derive(Default)]
+struct Direction(std::sync::Mutex<SequenceTracker>);
+impl Direction {
+    // Called only after admitted_kind and successful delivery. Observe the
+    // inner RTP sequence, never Mpath fragments, RTCP or socket attempts.
+    fn forwarded(&self, rtp: &[u8]) {
+        let Some(header) = rtp.get(..12) else { return; };
+        let seq = u16::from_be_bytes([header[2], header[3]]);
+        let source = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.packets = state.packets.saturating_add(1);
+        if let Some((last_source, highest)) = state.highest {
+            if source != last_source {
+                state.stats.source_changes = state.stats.source_changes.saturating_add(1);
+            } else {
+                let delta = seq.wrapping_sub(highest);
+                if delta == 0 || delta >= 0x8000 {
+                    state.stats.late_or_duplicate = state.stats.late_or_duplicate.saturating_add(1);
+                    return;
+                }
+                // Gaps are observations, not final loss: a late packet may fill one.
+                state.stats.gaps = state.stats.gaps.saturating_add(u64::from(delta - 1));
+            }
+        }
+        state.highest = Some((source, seq));
+    }
+    fn snapshot(&self) -> (u64, SequenceStats) {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        (state.packets, state.stats)
+    }
+}
+#[derive(Default)]
+struct RtpCounts { uplink: Direction, downlink: Direction }
 pub(super) struct AudioHandle { scope: RpcConnectionScope, counts: Arc<RtpCounts>, join: Mutex<Option<JoinHandle<Result<(), MediaError>>>> }
 pub(super) struct AudioClosed { pub io_released: bool, pub reason: Option<MediaError> }
 impl fmt::Debug for AudioHandle { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("AudioHandle(<redacted>)") } }
 impl AudioHandle {
-    pub(super) fn rtp_counts(&self) -> (u64, u64) {
-        (self.counts.uplink.load(Ordering::Relaxed), self.counts.downlink.load(Ordering::Relaxed))
+    pub(super) fn rtp_snapshot(&self) -> (u64, u64, RtpQuality) {
+        let (up, uplink) = self.counts.uplink.snapshot();
+        let (down, downlink) = self.counts.downlink.snapshot();
+        (up, down, RtpQuality { uplink, downlink })
+    }
+    #[cfg(test)]
+    fn rtp_counts(&self) -> (u64, u64) {
+        let (up, down, _) = self.rtp_snapshot();
+        (up, down)
     }
     pub(super) fn scope(&self) -> RpcConnectionScope { self.scope.clone() }
     pub(super) fn retire(&self) { self.scope.close(); }
@@ -280,7 +332,7 @@ async fn run(mut plan: MediaEndpointPlan, connector: Arc<dyn RuntimeConnector>, 
                 for packet in packets { write_raw(&plan, &mut io, packet.expose_to_transport(), earlier(tls.next_deadline(), partial_deadline)).await?; }
                 sequence = next;
                 if kind == AudioPacketKind::Rtp {
-                    counts.uplink.fetch_add(1, Ordering::Relaxed);
+                    counts.uplink.forwarded(&rtp[..count]);
                     if let Some(metrics) = &relay.metrics { metrics.record_rtp_from_asterisk(count); }
                 }
             }
@@ -337,7 +389,7 @@ async fn run(mut plan: MediaEndpointPlan, connector: Arc<dyn RuntimeConnector>, 
                                 let kind = relay.admitted_kind(bytes)?;
                                 send_asterisk(&plan, &relay, bytes, earlier(tls.next_deadline(), partial_deadline)).await?;
                                 if kind == AudioPacketKind::Rtp {
-                                    counts.downlink.fetch_add(1, Ordering::Relaxed);
+                                    counts.downlink.forwarded(bytes);
                                     if let Some(metrics) = &relay.metrics { metrics.record_rtp_to_asterisk(bytes.len()); }
                                 }
                             }

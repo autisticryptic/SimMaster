@@ -41,9 +41,10 @@ pub fn decode_online_message(arguments: &[u8]) -> Result<OnlineMessage<'_>, Code
 pub(super) fn decode_tagged_message(mut reader: Reader<'_>) -> Result<OnlineMessage<'_>, CodecError> {
     let receiver_kind = reader.bytes()?;
     if receiver_kind.is_empty() { return Err(CodecError::InvalidField); }
-    let properties = reader.properties()?;
+    let mut properties = reader.properties()?;
     let body = reader.bytes()?;
     let smgw = receiver_kind == super::smgw_text::SMGW_RECEIVER;
+    if smgw { normalize_gateway_keys(&mut properties)?; }
     let has_stream = smgw && !reader.is_empty();
     // An optional opaque stream is never part of the text. A tagged SMS
     // can also carry its entire sender and body in the gateway properties.
@@ -58,11 +59,27 @@ pub(super) fn decode_tagged_message(mut reader: Reader<'_>) -> Result<OnlineMess
 /// Jochen also accepts a map, text and opaque stream without a kind field.
 /// Require explicit SMGW metadata; a generic "from" or IM text is insufficient.
 pub(super) fn decode_gateway_stream(mut reader: Reader<'_>) -> Result<OnlineMessage<'_>, CodecError> {
-    let properties = reader.properties()?;
+    let mut properties = reader.properties()?;
     let body = reader.bytes()?;
     let _stream = reader.bytes()?;
     reader.finish()?;
+    normalize_gateway_keys(&mut properties)?;
     gateway_text(properties, body)
+}
+
+// Accept the gateway's ASCII header spelling variants, not arbitrary chat
+// aliases. Never let ordering choose between duplicate spellings of a key.
+fn normalize_gateway_keys(properties: &mut [RpcProperty<'_>]) -> Result<(), CodecError> {
+    const KEYS: [&[u8]; 4] = [b"Sip.Message.From", b"Sip.Message.Time", b"MtcSmgwMessageFromKey", b"MtcSmgwMessageKey"];
+    let mut seen = [false; KEYS.len()];
+    for property in properties {
+        if let Some(index) = KEYS.iter().position(|key| property.key.eq_ignore_ascii_case(key)) {
+            if seen[index] { return Err(CodecError::DuplicateKey); }
+            seen[index] = true;
+            property.key = KEYS[index];
+        }
+    }
+    Ok(())
 }
 
 fn gateway_text<'a>(mut properties: Vec<RpcProperty<'a>>, body: &'a [u8]) -> Result<OnlineMessage<'a>, CodecError> {

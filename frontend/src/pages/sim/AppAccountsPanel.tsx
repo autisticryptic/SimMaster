@@ -82,8 +82,8 @@ export default function AppAccountsPanel({ line, state }: Props) {
             {summary && <Typography variant="body2" sx={{ overflowWrap: 'anywhere' }}>登录账号 · {info?.login_label || (info?.number ? '旧记录未保存完整账号名' : summary.masked_login_name)}</Typography>}
             {receiver && <Typography variant="body2" sx={{ overflowWrap: 'anywhere' }}>线路 ID · {receiver.line_id}</Typography>}
             {summary && <Typography variant="caption" color="text.secondary" display="block">上次账号登录 · {new Date(summary.last_authenticated_at * 1000).toLocaleString()}</Typography>}
-            {receiver && summary && !needsLogin && !mustPause && !locked && <>
-              <Button size="small" sx={{ mt: 1 }} onClick={() => setEditingLogin(scope)}>修改登录信息</Button>
+            {receiver && summary && !mustPause && !locked && <>
+              <Button size="small" sx={{ mt: 1 }} onClick={() => setEditingLogin(scope)}>{needsLogin ? '重新认证 / 修改登录信息' : '修改登录信息'}</Button>
               {editingLogin === scope && <Dialog open fullWidth maxWidth="sm" aria-labelledby="edit-line-login">
                 <DialogTitle id="edit-line-login">修改登录信息 · {number}</DialogTitle>
                 <DialogContent><AppAccountLoginPane open lineSetup onCreated={state.refresh} onCloseEditor={() => setEditingLogin(undefined)}
@@ -128,8 +128,8 @@ export default function AppAccountsPanel({ line, state }: Props) {
         {receiver?.reconnect_state === 'unsupervised' && <Alert severity="warning">自动重连未运行，请手动启动接收。</Alert>}
         {receiver?.reconnect_state === 'exhausted' && <Alert severity="warning">自动重连已停止，请检查网络和配置后再启动接收。</Alert>}
         {attempt && (!receiver || !attempt.completed) && <Typography variant="body2">最近任务 · {appLoginPhase(attempt.phase)} · {appBusinessLabel(attempt.business_state)}{attempt.error && ` · ${appLoginError(attempt.error)}`}</Typography>}
-        {needsLogin && receiver?.io_cleanup_required && <Alert severity="info">请先停止接收，再在此线路重新认证。</Alert>}
-        {needsLogin && !locked && <AppAccountLoginPane key={`${line.key}:${scope}`} open lineSetup onCreated={state.refresh}
+        {needsLogin && mustPause && <Alert severity="info">请先暂停接收，再在此线路重新认证。</Alert>}
+        {needsLogin && (!receiver || !summary) && !locked && !mustPause && <AppAccountLoginPane key={`${line.key}:${scope}`} open lineSetup onCreated={state.refresh}
           target={{ account_id: summary?.account_id, receiver: receiver && { line_id: receiver.line_id, revision: receiver.revision } }} />}
         </>}
         {(page === 'overview' || page === 'ims') && answerLabel && <Typography variant="body2" color="text.secondary">接听 · {answerLabel}</Typography>}

@@ -134,6 +134,24 @@ async fn actual_original_tcp_tls_then_native_mpath_relay_delivers_both_rtp_direc
     done.send(()).unwrap(); bounded(serving).await.unwrap();
     let reused = UdpSocket::bind(fixture.local).await.unwrap(); assert_eq!(reused.local_addr().unwrap(), fixture.local);
 }
+#[test]
+fn source_changes_restart_the_sequence_and_do_not_export_identifiers() {
+    let counts = RtpCounts::default();
+    counts.uplink.forwarded(&rtp(1, 0, 172));
+    for seq in [900, 904, 901, 905] {
+        let mut frame = rtp(seq, 0, 172);
+        frame[8..12].copy_from_slice(&0xfedcba98u32.to_be_bytes());
+        counts.uplink.forwarded(&frame);
+    }
+    let (total, stats) = counts.uplink.snapshot();
+    assert_eq!(total, 5);
+    assert_eq!(serde_json::to_value(stats).unwrap(), serde_json::json!({
+        "gaps": 3, "late_or_duplicate": 1, "source_changes": 1
+    }));
+    assert_eq!(counts.downlink.snapshot().0, 0);
+    assert_eq!(RtpCounts::default().uplink.snapshot().0, 0);
+}
+
 #[tokio::test]
 async fn sustained_duplex_relay_counts_complete_rtp_only_across_sequence_wrap() {
     let cert = Certificates::generate("IP:127.0.0.1");
@@ -143,6 +161,13 @@ async fn sustained_duplex_relay_counts_complete_rtp_only_across_sequence_wrap() 
     let (release, stop) = oneshot::channel();
     const FRAMES: u16 = 128;
     const REPORT: &[u8] = &[0x80, 201, 0, 1, 0x12, 0x34, 0x56, 0x78];
+    fn frame(i: u16, down: bool) -> Vec<u8> {
+        if i == 0 { return REPORT.to_vec(); }
+        if !down { return rtp(i.wrapping_sub(3), 0x45, 172); }
+        // Rindt's wrap, gap, late packet and repeated high-water mark vector.
+        let seq = match i { 1 => 65534, 2 => 65535, 3 => 0, 4 => 2, 5 => 1, _ => i - 4 };
+        rtp(seq, 0x23, 172)
+    }
     let serving = tokio::spawn(async move { bounded(async move {
         let mut peer = Peer::accept(listener, server).await;
         request_is_original_mpath(peer.next_rpc().await.unwrap().unwrap().payload.expose_to_transport());
@@ -150,14 +175,14 @@ async fn sustained_duplex_relay_counts_complete_rtp_only_across_sequence_wrap() 
         let mut decoder = tcp_mpath::Receiver::default();
         let mut seq = 0x3fc0;
         for i in 0..=FRAMES {
-            let down = if i == 0 { REPORT.to_vec() } else { rtp(i, 0x23, 172) };
+            let down = frame(i, true);
             let (packets, next) = tcp_mpath::encode_payload(0, seq, i, 0, &down).unwrap();
             seq = next;
             peer.send_raw(packets[0].expose_to_transport()).await;
             let raw = peer.next_raw().await.unwrap().unwrap();
             let Some(MpathInput::Payload { channel: 0, payload, .. }) = decoder.on_packet(&raw, Instant::now()).unwrap()
                 else { panic!("missing uplink frame") };
-            let up = if i == 0 { REPORT.to_vec() } else { rtp(i, 0x45, 172) };
+            let up = frame(i, false);
             assert_eq!(payload.expose_to_transport(), up);
         }
         finished.send(()).unwrap();
@@ -168,15 +193,19 @@ async fn sustained_duplex_relay_counts_complete_rtp_only_across_sequence_wrap() 
     for i in 0..=FRAMES {
         let (size, source) = bounded(fixture.asterisk.recv_from(&mut buffer)).await.unwrap();
         assert_eq!(source, fixture.local);
-        let down = if i == 0 { REPORT.to_vec() } else { rtp(i, 0x23, 172) };
+        let down = frame(i, true);
         assert_eq!(&buffer[..size], down);
         if i == 0 { assert_eq!(fixture.handle.rtp_counts(), (0, 0)); }
-        let up = if i == 0 { REPORT.to_vec() } else { rtp(i, 0x45, 172) };
+        let up = frame(i, false);
         fixture.asterisk.send_to(&up, fixture.local).await.unwrap();
     }
     bounded(wait).await.unwrap();
     assert!(bounded(fixture.handle.close()).await.io_released);
     assert_eq!(fixture.handle.rtp_counts(), (u64::from(FRAMES), u64::from(FRAMES)));
+    assert_eq!(serde_json::to_value(fixture.handle.rtp_snapshot().2).unwrap(), serde_json::json!({
+        "uplink": {"gaps":0,"late_or_duplicate":0,"source_changes":0},
+        "downlink": {"gaps":1,"late_or_duplicate":2,"source_changes":0}
+    }));
     release.send(()).unwrap(); bounded(serving).await.unwrap();
 }
 

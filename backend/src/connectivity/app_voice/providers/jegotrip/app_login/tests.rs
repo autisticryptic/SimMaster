@@ -374,6 +374,19 @@ async fn line_overview_separates_device_history_business_and_receiver_without_ne
         "hosting_enabled":null,"maintenance":true}));
     record(150, Err(Error::new("app_login_service_maintenance")), decision(1), Ok(false));
     assert_eq!(read(&line)["device"], "unknown");
+    let attempt = id();
+    let initial = DeviceTrustObservation::capture(&device, 160, Ok(None), Ok(None), Ok(false));
+    f.temp.database.with_conn(|c| {
+        store::insert_with_intent(c, &attempt, "test", LoginIntent::EnableHosting, 160)?;
+        store::set_account(c, &attempt, "test", &account, 160)?;
+        store::set_device_trust(c, &attempt, "test", &initial, 160)?;
+        store::step(c, &attempt, "test", "enabling_business", Some("rejected"), 161)
+    }).unwrap();
+    assert_eq!(read(&line)["observed_at"], 150);
+    f.temp.database.with_conn(|c| store::finish(c, &attempt, "test",
+        Some(Error { code: "app_login_device_untrusted", server_code: Some(506) }), 162)).unwrap();
+    assert_eq!(read(&line)["device"], "rejected");
+    assert_eq!(read(&line)["hosting_enabled"], false);
     f.temp.database.with_conn(|c| c.execute("UPDATE jegotrip_device_identities SET revision=revision+1 WHERE id=?1",
         [&device.id]).map_err(|_| "fixture")).unwrap();
     assert!(read(&line).is_null());

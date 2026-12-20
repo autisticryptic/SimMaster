@@ -73,6 +73,18 @@ void test('RTP evidence is per connected relay and requires two exact packet cou
   for (const fields of [{ phase: 'ended' }, { media_active: false }, { rtp_uplink_packets: -1 }, { rtp_downlink_packets: 'secret' },
     { rtp_uplink_packets: undefined }, { rtp_downlink_packets: Number.MAX_SAFE_INTEGER + 1 }]) assert.equal(traffic(fields), undefined)
 })
+void test('per-direction sequence observations do not expose raw sources or make a loss estimate', () => {
+  const call = { history_id: 1, phase: 'connected', media_active: true, rtp_uplink_packets: 7, rtp_downlink_packets: 7 }
+  const stats = { gaps: 1, late_or_duplicate: 2, source_changes: 0, source: 'private-source' }
+  const traffic = (rtp_quality: unknown) => sdkInviteRows([{ ...call, rtp_quality }])[0]?.traffic
+  const label = traffic({ uplink: stats, downlink: { ...stats, gaps: 0, late_or_duplicate: 0, source_changes: 1 } })
+  assert.match(label ?? '', /上行：序号缺口 1，乱序或重复 2；下行：音源切换 1/)
+  assert.doesNotMatch(label ?? '', /丢包|private-source/)
+  for (const uplink of [null, 'private', { ...stats, gaps: -1 }, { ...stats, late_or_duplicate: 7 },
+    { ...stats, source_changes: 1.5 }, { ...stats, gaps: Number.MAX_SAFE_INTEGER }, Object.create(stats)]) {
+    assert.equal(traffic({ uplink }), traffic(undefined))
+  }
+})
 void test('current call is visible ahead of past calls and a media flag alone never implies connected', () => {
   const rows = sdkInviteRows([
     ...Array.from({ length: 24 }, (_, i) => ({ history_id: i + 10, phase: 'ended' })),

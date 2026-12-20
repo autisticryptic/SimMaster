@@ -44,6 +44,41 @@ fn gateway_stream_delivers_only_text_to_the_current_sms_binding() {
 }
 
 #[test]
+fn sms_headers_fold_ascii_only_for_gateway_keys_and_reject_ambiguous_maps() {
+    let fields = [
+        RpcProperty { key: b"mtcSMGWmessageFROMkey", value: b"sender" },
+        RpcProperty { key: b"MTCSMGWMESSAGEKEY", value: b"notice" },
+        RpcProperty { key: b"sip.message.TIME", value: b"1700000000123" },
+        RpcProperty { key: b"sip.messagegw.oid", value: b"ignored" },
+    ];
+    for raw in [arguments(b"Sip.Request", &fields, b""), gateway_arguments(&fields, b"")] {
+        let sms = decode_online_message(raw.expose_to_transport()).unwrap();
+        assert_eq!(sms.body, b"notice");
+        assert!(sms.properties.iter().any(|p| p.key == b"Sip.Message.From" && p.value == b"sender"));
+        assert!(sms.properties.iter().any(|p| p.key == b"Sip.Message.Time" && p.value == fields[2].value));
+        assert!(sms.properties.contains(&fields[3]));
+    }
+    let tagged = arguments(b"Sip.Request", &[RpcProperty { key: b"sip.message.from", value: b"sender" }], b"ordinary");
+    assert_eq!(decode_online_message(tagged.expose_to_transport()).unwrap().properties[0].key, b"Sip.Message.From");
+    let chat = arguments(b"fixture.im", &fields, b"original");
+    let msg = decode_online_message(chat.expose_to_transport()).unwrap();
+    assert!(fields.iter().all(|p| msg.properties.contains(p)));
+    assert_eq!(msg.body, b"original");
+    for duplicate in [
+        RpcProperty { key: b"MtcSmgwMessageFromKey", value: b"sender" },
+        RpcProperty { key: b"MtcSmgwMessageKey", value: b"other" },
+        RpcProperty { key: b"Sip.Message.Time", value: b"1700000000123" },
+        RpcProperty { key: b"SIP.MESSAGE.FROM", value: b"other" },
+    ] {
+        let mut ambiguous = fields.to_vec();
+        ambiguous.push(duplicate);
+        for raw in [arguments(b"Sip.Request", &ambiguous, b""), gateway_arguments(&ambiguous, b"")] {
+            assert!(decode_online_message(raw.expose_to_transport()).is_err());
+        }
+    }
+}
+
+#[test]
 fn tagged_gateway_properties_work_with_no_opaque_tail_and_do_not_reclassify_im() {
     let sender = RpcProperty { key: b"MtcSmgwMessageFromKey", value: b"sender" };
     let text = RpcProperty { key: b"MtcSmgwMessageKey", value: "短信通知".as_bytes() };
