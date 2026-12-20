@@ -59,7 +59,7 @@ export default function AuthorizationImportPanel({ lineId, revision, number, dis
     try {
       const response = await api.importJegotripAuthorization(lineId, { expected_revision: revision, confirm: true, file })
       if (!response.data || response.data.line_id !== lineId || response.data.server_verification.authentication_code !== 1
-        || response.data.server_verification.hosting_enabled !== true) throw new Error('app_login_response_invalid')
+        || typeof response.data.server_verification.hosting_enabled !== 'boolean') throw new Error('app_login_response_invalid')
       if (mounted.current) {
         setResult(response.data); setConfirm(false)
       }

@@ -384,7 +384,7 @@ test('authorization migration preview requires matching target and shows server 
       receiver.revision += 1; settings.revision = receiver.revision
       return route.fulfill({ json: { status: 'ok', data: { line_id: id, revision: receiver.revision, masked_number: '***0123',
         masked_login_name: 'u***', device_uuid: 'D5C0199B-1644-4D33-8912-B8BD5AB49224', exported_at: 1700000000,
-        app_version: '8.9.4.0', server_verification: { authentication_code: 1, hosting_enabled: true, local_cs_forward: 1,
+        app_version: '8.9.4.0', server_verification: { authentication_code: 1, hosting_enabled: false, local_cs_forward: 1,
           checked_at: 1700000000, phone_credentials_refreshed: true, device_identity_id: 'c'.repeat(32),
           device_identity_revision: 2, unchanged_device_identity: false } } } })
     }
@@ -430,7 +430,7 @@ test('authorization migration preview requires matching target and shows server 
   await confirm.check()
   await importPanel.getByRole('button', { name: '确认导入并验证' }).click()
   await expect(importPanel.getByText(/导入完成 · 服务器验证结果/)).toBeVisible()
-  await expect(importPanel.getByText(/服务器核对号码 · \*\*\*0123 · authentication_code=1 · 托管业务已开启/)).toBeVisible()
+  await expect(importPanel.getByText(/服务器核对号码 · \*\*\*0123 · authentication_code=1 · 托管业务未开启/)).toBeVisible()
   await expect(importPanel.getByText(/已刷新电话\/SIP凭据/)).toBeVisible()
   expect(writes).toHaveLength(2)
 })
