@@ -350,6 +350,91 @@ test('scheduled reconnect can be cancelled after the old receiver has released a
   expect(writes).toEqual([`/api/non-3gpp/accounts/${lineId}/stop`])
 })
 
+test('authorization migration preview requires matching target and shows server verification result', async ({ page }) => {
+  const id = `app-account-${'a'.repeat(32)}`
+  const receiver = { line_id: id, provider_id: 'app_voice', revision: 1, phase: 'stopped', io_cleanup_required: false,
+    reception_mode: 'paused' }
+  const summary = { account_id: 'b'.repeat(32), masked_number: '***0123', masked_login_name: 'u***',
+    voice_line_id: id, last_authenticated_at: 1 }
+  const trunk = { enabled: false, registration_mode: 'static_peer', asterisk_host: '', asterisk_port: 5060, local_port: 0,
+    username: '', secret: '', context: '', incoming_mode: 'bound_pending', incoming_binding: '', outgoing_binding: '',
+    ip_connect_mode: 'gsm_answer', codec_allow: [], register_expiry_secs: 600, vowifi_only: false }
+  const settings = { line_id: id, revision: 1, number: '+447700900123', login_label: 'user@example.invalid',
+    offline_reception: true, reconnect: null, cleanup_on_disconnect: true, media_configured: false, trunk, secret_set: false,
+    call_notifications: false }
+  const writes: unknown[] = []
+  let failNext = false
+  await page.route('**/*', async route => {
+    const request = route.request(), url = new URL(request.url())
+    if (url.hostname !== '127.0.0.1') return route.abort()
+    if (!url.pathname.startsWith('/api/')) return route.continue()
+    const path = url.pathname
+    if (request.method() === 'POST') {
+      expect(path).toBe(`/api/non-3gpp/accounts/${id}/authorization-import`)
+      const input = request.postDataJSON()
+      writes.push(input)
+      expect(input.expected_revision).toBe(receiver.revision)
+      expect(input.confirm).toBe(true)
+      expect(input.file.device.app_device_uuid).toBe('D5C0199B-1644-4D33-8912-B8BD5AB49224')
+      expect(input.file.authorization.app_session_token).toBe('fixture-import-session')
+      if (failNext) {
+        failNext = false
+        return route.fulfill({ json: { status: 'error', message: 'app_login_identity_mismatch' } })
+      }
+      receiver.revision += 1; settings.revision = receiver.revision
+      return route.fulfill({ json: { status: 'ok', data: { line_id: id, revision: receiver.revision, masked_number: '***0123',
+        masked_login_name: 'u***', device_uuid: 'D5C0199B-1644-4D33-8912-B8BD5AB49224', exported_at: 1700000000,
+        app_version: '8.9.4.0', server_verification: { authentication_code: 1, hosting_enabled: true, local_cs_forward: 1,
+          checked_at: 1700000000, phone_credentials_refreshed: true, device_identity_id: 'c'.repeat(32),
+          device_identity_revision: 2, unchanged_device_identity: false } } } })
+    }
+    const data = path === '/api/jegotrip/accounts' ? [summary]
+      : path === '/api/non-3gpp/accounts' ? [receiver]
+        : path.endsWith('/settings') ? settings
+          : path === '/api/jegotrip/login/attempts' ? [] : []
+    return route.fulfill({ json: { status: 'ok', data } })
+  })
+  const migration = (mobile: string) => ({
+    format: 'jegotrip-authorization-migration', version: 1, exported_at: 1700000000, source: 'android_root_phone',
+    app_version: '8.9.4.0', app_version_code: 8940,
+    account: { country_code: '44', mobile, username: 'user@example.invalid', account_id: null },
+    device: { app_device_uuid: 'D5C0199B-1644-4D33-8912-B8BD5AB49224' },
+    authorization: { app_session_token: 'fixture-import-session' },
+  })
+  await page.goto('/e2e/fixtures/lines.html')
+  await page.getByRole('button', { name: /无忧行.*0123/ }).click()
+  const panel = page.getByTestId('jegotrip-line')
+  const importPanel = panel.getByTestId('jegotrip-authorization-import')
+  await expect(importPanel.getByText('从手机导入授权迁移文件')).toBeVisible()
+  const file = importPanel.locator('input[type=file]')
+  await file.setInputFiles({ name: 'bad.json', mimeType: 'application/json', buffer: Buffer.from('{}') })
+  await expect(importPanel.getByText(/授权迁移文件格式不受支持/)).toBeVisible()
+  await file.setInputFiles({ name: 'wrong.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(migration('7700900999'))) })
+  await expect(importPanel.getByText(/目标线路/)).toContainText('+447700900123')
+  await expect(importPanel.getByText(/文件账号与当前线路约定账号不一致/)).toBeVisible()
+  await expect(importPanel.getByRole('button', { name: '确认导入并验证' })).toBeDisabled()
+  await file.setInputFiles({ name: 'right.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(migration('7700900123'))) })
+  await expect(importPanel.getByText('文件账号 · +44***0123')).toBeVisible()
+  await expect(importPanel.getByText(/本地预览不是授权成功/)).toBeVisible()
+  await importPanel.getByRole('button', { name: '取消' }).click()
+  await expect(importPanel.getByText('文件账号 · +44***0123')).toHaveCount(0)
+  expect(writes).toEqual([])
+  await file.setInputFiles({ name: 'right.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(migration('7700900123'))) })
+  const confirm = importPanel.getByRole('checkbox')
+  await expect(confirm).toBeEnabled()
+  await confirm.check()
+  failNext = true
+  await importPanel.getByRole('button', { name: '确认导入并验证' }).click()
+  await expect(importPanel.getByText(/文件账号与当前线路账号不一致/)).toBeVisible()
+  expect(writes).toHaveLength(1)
+  await confirm.check()
+  await importPanel.getByRole('button', { name: '确认导入并验证' }).click()
+  await expect(importPanel.getByText(/导入完成 · 服务器验证结果/)).toBeVisible()
+  await expect(importPanel.getByText(/服务器核对号码 · \*\*\*0123 · authentication_code=1 · 托管业务已开启/)).toBeVisible()
+  await expect(importPanel.getByText(/已刷新电话\/SIP凭据/)).toBeVisible()
+  expect(writes).toHaveLength(2)
+})
+
 test('blocked hardware stays in the original selectable workbench with saved controls', async ({ page }, testInfo) => {
   const requests: Array<{ path: string; method: string }> = []
   page.on('pageerror', (error) => { void testInfo.attach('browser-error', { body: error.stack ?? error.message, contentType: 'text/plain' }) })

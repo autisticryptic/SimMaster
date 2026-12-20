@@ -346,6 +346,48 @@ export interface JegotripAccountView {
   configuration_revision: number
   voice_line_id: string | null
 }
+export interface JegotripAuthorizationMigrationAccount {
+  country_code: string
+  mobile: string
+  username: string
+  account_id?: string | null
+}
+export interface JegotripAuthorizationMigration {
+  format: 'jegotrip-authorization-migration'
+  version: 1
+  exported_at: number
+  source: 'android_root_phone'
+  app_version?: string | null
+  app_version_code?: number | null
+  account: JegotripAuthorizationMigrationAccount
+  device: { app_device_uuid: string }
+  authorization: { app_session_token: string }
+}
+export interface JegotripAuthorizationImportInput {
+  expected_revision: number
+  confirm: boolean
+  file: JegotripAuthorizationMigration
+}
+export interface JegotripAuthorizationImportVerification {
+  authentication_code: number
+  hosting_enabled: boolean
+  local_cs_forward: number | null
+  checked_at: number
+  phone_credentials_refreshed: boolean
+  device_identity_id: string
+  device_identity_revision: number
+  unchanged_device_identity: boolean
+}
+export interface JegotripAuthorizationImportResult {
+  line_id: string
+  revision: number
+  masked_number: string
+  masked_login_name: string
+  device_uuid: string
+  exported_at: number
+  app_version: string | null
+  server_verification: JegotripAuthorizationImportVerification
+}
 
 export interface AppLoginInput {
   attempt_id: string
@@ -1290,6 +1332,12 @@ class SimAdminCurrentAPI {
   async saveHostedSettings(lineId: string, revision: number, change: HostedChange) {
     return request<ApiResponse<HostedLineSettings>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/settings`, {
       method: 'PUT', body: JSON.stringify({ expected_revision: revision, change }), timeoutMs: 15000,
+    })
+  }
+
+  async importJegotripAuthorization(lineId: string, input: JegotripAuthorizationImportInput) {
+    return request<ApiResponse<JegotripAuthorizationImportResult>>(`/non-3gpp/accounts/${encodeURIComponent(lineId)}/authorization-import`, {
+      method: 'POST', body: JSON.stringify(input), cache: 'no-store', timeoutMs: 30000,
     })
   }
 
