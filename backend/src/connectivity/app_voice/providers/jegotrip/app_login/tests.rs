@@ -1442,7 +1442,7 @@ fn result_line_account(f:&Fixture,line:&str)->Option<String> {
     f.manager.app_accounts().unwrap().into_iter().find(|a|a.voice_line_id.as_deref()==Some(line)).map(|a|a.account_id)
 }
 #[tokio::test]
-async fn authorization_import_rejects_unconfirmed_wrong_account_untrusted_disabled_and_revoked_without_changes() {
+async fn authorization_import_rejects_unconfirmed_wrong_account_untrusted_and_revoked_without_changes() {
     let f=Fixture::new(normal_steps(true),false);let line=create_import_target(&f).await;
     let before_identity=f.manager.device_identities().unwrap().identities.remove(0);
     let before=f.temp.database.with_conn(|c|account_store::load(c,&line)).unwrap().unwrap();
@@ -1458,13 +1458,11 @@ async fn authorization_import_rejects_unconfirmed_wrong_account_untrusted_disabl
     let after_bad=f.temp.database.with_conn(|c|account_store::load(c,&line)).unwrap().unwrap();
     assert_eq!(after_bad.metadata.revision,before.metadata.revision);assert_eq!(after_bad.config.credentials.sdk.phone_login_token.expose_to_backend(),"fixture-original-pwd");
     assert_eq!(f.manager.device_identities().unwrap().identities[0].device_id,before_identity.device_id);
-    for (auth,enabled,expected) in [(2,true,"app_login_device_untrusted"),(1,false,"app_login_business_not_enabled")] {
-        lock(&f.script.steps).clear();lock(&f.script.steps).extend(import_replies(auth,enabled));lock(&f.script.seen).clear();
-        let request:AuthorizationImportRequest=serde_json::from_value(authorization_import_request(before.metadata.revision)).unwrap();
-        assert_eq!(f.manager.import_authorization(&line,request,100).await.err().unwrap().code,expected);
-        let stored=f.temp.database.with_conn(|c|account_store::load(c,&line)).unwrap().unwrap();
-        assert_eq!(stored.metadata.revision,before.metadata.revision);assert_eq!(f.manager.device_identities().unwrap().identities[0].device_id,before_identity.device_id);
-    }
+    lock(&f.script.steps).clear();lock(&f.script.steps).extend(import_replies(2,true));lock(&f.script.seen).clear();
+    let request:AuthorizationImportRequest=serde_json::from_value(authorization_import_request(before.metadata.revision)).unwrap();
+    assert_eq!(f.manager.import_authorization(&line,request,100).await.err().unwrap().code,"app_login_device_untrusted");
+    let stored=f.temp.database.with_conn(|c|account_store::load(c,&line)).unwrap().unwrap();
+    assert_eq!(stored.metadata.revision,before.metadata.revision);assert_eq!(f.manager.device_identities().unwrap().identities[0].device_id,before_identity.device_id);
     lock(&f.script.steps).clear();lock(&f.script.steps).push_back(reply("/user",json!({"code":429,"body":{"token":"must-not-export"}})));lock(&f.script.seen).clear();
     let request:AuthorizationImportRequest=serde_json::from_value(authorization_import_request(before.metadata.revision)).unwrap();
     let error=f.manager.import_authorization(&line,request,100).await.err().unwrap();
@@ -1487,6 +1485,37 @@ async fn authorization_import_is_idempotent_for_same_uuid_and_preserves_line_set
     assert_eq!(second.server_verification.device_identity_revision,identity_after_first.revision);assert_eq!(second.revision,3);
     assert_eq!(f.manager.app_accounts().unwrap().len(),1);
     assert_eq!(f.factory.build_count(),0);assert_eq!(f.accounts.get(&line,now() as u64).await.unwrap().phase,"stopped");
+    f.manager.shutdown().await;
+}
+#[tokio::test]
+async fn authorization_import_accepts_trusted_device_when_hosting_is_disabled_and_preserves_blocked_state() {
+    let mut steps=normal_steps(true);steps.extend(import_replies(1,false));let f=Fixture::new(steps,false);let line=create_import_target(&f).await;
+    let before=f.temp.database.with_conn(|c|account_store::load(c,&line)).unwrap().unwrap();
+    f.temp.database.with_conn(|c|c.execute("INSERT INTO app_voice_reception_policy(line_id,revision,mode,login_label) VALUES(?1,?2,'blocked',NULL)",
+        rusqlite::params![line, before.metadata.revision as i64]).unwrap()).unwrap();
+    let before_identity=f.manager.device_identities().unwrap().identities.remove(0);
+    lock(&f.script.seen).clear();
+    let request:AuthorizationImportRequest=serde_json::from_value(authorization_import_request(1)).unwrap();
+    let result=f.manager.import_authorization(&line,request,100).await.unwrap();
+    assert_eq!(result.revision,2);assert_eq!(result.server_verification.authentication_code,1);
+    assert!(!result.server_verification.hosting_enabled);assert!(result.server_verification.phone_credentials_refreshed);
+    assert!(!result.server_verification.unchanged_device_identity);
+    assert_eq!(result.server_verification.device_identity_id,before_identity.id);
+    assert_eq!(f.script.paths(),["/user","/state","/csb/token","/voip","/state"]);
+    assert!(!f.script.paths().contains(&"/enable".to_owned()));
+    let stored=f.temp.database.with_conn(|c|account_store::load(c,&line)).unwrap().unwrap();
+    assert_eq!(stored.metadata.revision,2);assert_eq!(stored.config.credentials.sdk.phone_login_token.expose_to_backend(),"fixture-imported-pwd");
+    assert_eq!(stored.config.credentials.hosting.sip_password.expose_to_backend(),"fixture-SipPwd");
+    assert_ne!(before.config.credentials.sdk.phone_login_token.expose_to_backend(),"fixture-imported-pwd");
+    let identities=f.manager.device_identities().unwrap().identities;
+    assert_eq!(identities.len(),1);assert_eq!(identities[0].device_id,"D5C0199B-1644-4D33-8912-B8BD5AB49224");
+    let policy:Vec<(String,String)> = f.temp.database.with_conn(|c| {
+        let mut s=c.prepare("SELECT line_id,mode FROM app_voice_reception_policy ORDER BY line_id").unwrap();
+        s.query_map([],|r|Ok((r.get(0)?,r.get(1)?))).unwrap().collect::<Result<_,_>>().unwrap()
+    });
+    assert_eq!(policy,vec![(line.clone(),"blocked".to_owned())]);
+    let current=f.accounts.get(&line,now() as u64).await.unwrap();assert_eq!(current.phase,"stopped");
+    assert_eq!(f.factory.build_count(),0);assert!(!serde_json::to_string(&result).unwrap().contains("fixture-import"));
     f.manager.shutdown().await;
 }
 

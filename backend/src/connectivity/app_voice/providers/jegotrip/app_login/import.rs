@@ -3,10 +3,12 @@
 //! The file carries the phone App's current account summary, its stable App
 //! UUID and the existing App session token. Nothing is trusted from the file:
 //! the App HTTPS `user_info` and `getCallStatus` responses must confirm the
-//! same account, original UUID trust, enabled hosting and fresh phone/SIP
-//! material. No business switch, enrolment, device report, receiver start or
-//! forced login is performed. Paused/blocked reception state is preserved by
-//! the same-identity refresh path.
+//! same account, original UUID trust and fresh phone/SIP material. Hosting
+//! state is reported but is not required: the operator may import login and
+//! device authorization before enabling the remote business later. No business
+//! switch, enrolment, device report, receiver start or forced login is
+//! performed. Paused/blocked reception state is preserved by the same-identity
+//! refresh path.
 use super::{AppLoginManager, Error};
 use super::http::{CallStatus, TransportFactory};
 use super::super::{account_store, credentials::Secret};
@@ -121,7 +123,6 @@ impl AuthorizationMigration {
 
 fn require_current_authorization(status: CallStatus) -> Result<CallStatus, Error> {
     if status.authentication_code != Some(1) { return Err(Error::new("app_login_device_untrusted")); }
-    if !status.hosting_enabled { return Err(Error::new("app_login_business_not_enabled")); }
     Ok(status)
 }
 fn masked_hint(username: &str) -> String {
