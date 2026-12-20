@@ -1491,8 +1491,8 @@ async fn authorization_import_is_idempotent_for_same_uuid_and_preserves_line_set
 async fn authorization_import_accepts_trusted_device_when_hosting_is_disabled_and_preserves_blocked_state() {
     let mut steps=normal_steps(true);steps.extend(import_replies(1,false));let f=Fixture::new(steps,false);let line=create_import_target(&f).await;
     let before=f.temp.database.with_conn(|c|account_store::load(c,&line)).unwrap().unwrap();
-    f.temp.database.with_conn(|c|c.execute("INSERT INTO app_voice_reception_policy(line_id,revision,mode,login_label) VALUES(?1,?2,'blocked',NULL)",
-        rusqlite::params![line, before.metadata.revision as i64]).unwrap()).unwrap();
+    f.temp.database.with_conn(|c| Ok(c.execute("INSERT INTO app_voice_reception_policy(line_id,revision,mode,login_label) VALUES(?1,?2,'blocked',NULL)",
+        rusqlite::params![line, before.metadata.revision as i64]).unwrap())).unwrap();
     let before_identity=f.manager.device_identities().unwrap().identities.remove(0);
     lock(&f.script.seen).clear();
     let request:AuthorizationImportRequest=serde_json::from_value(authorization_import_request(1)).unwrap();
@@ -1511,8 +1511,10 @@ async fn authorization_import_accepts_trusted_device_when_hosting_is_disabled_an
     assert_eq!(identities.len(),1);assert_eq!(identities[0].device_id,"D5C0199B-1644-4D33-8912-B8BD5AB49224");
     let policy:Vec<(String,String)> = f.temp.database.with_conn(|c| {
         let mut s=c.prepare("SELECT line_id,mode FROM app_voice_reception_policy ORDER BY line_id").unwrap();
-        s.query_map([],|r|Ok((r.get(0)?,r.get(1)?))).unwrap().collect::<Result<_,_>>().unwrap()
-    });
+        let rows=s.query_map([], |r| -> rusqlite::Result<(String,String)> { Ok((r.get(0)?,r.get(1)?)) }).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        Ok(rows)
+    }).unwrap();
     assert_eq!(policy,vec![(line.clone(),"blocked".to_owned())]);
     let current=f.accounts.get(&line,now() as u64).await.unwrap();assert_eq!(current.phase,"stopped");
     assert_eq!(f.factory.build_count(),0);assert!(!serde_json::to_string(&result).unwrap().contains("fixture-import"));
