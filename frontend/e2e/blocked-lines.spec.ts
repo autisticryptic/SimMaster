@@ -206,6 +206,52 @@ test('hosted settings bind to the selected line and keep PBX drafts separate fro
   await expect(panel.getByText('来电未就绪')).toBeVisible()
 })
 
+test('new terminal observation refreshes without saving a draft, repeating login or carrying stale results', async ({ page }) => {
+  await page.clock.install()
+  const line = { provider_id: 'app_voice', line_id: 'snapshot-line', revision: 7, phase: 'stopped', io_cleanup_required: false }
+  const summary = { account_id: 'snapshot-account', masked_number: '***4554', masked_login_name: 'L***', voice_line_id: line.line_id, last_authenticated_at: 1 }
+  const writes: string[] = []
+  let completed = false, reads = 0, unavailable = false
+  await page.route('**/*', async route => {
+    const request = route.request(), url = new URL(request.url())
+    if (url.hostname !== '127.0.0.1') return route.abort()
+    if (!url.pathname.startsWith('/api/')) return route.continue()
+    if (request.method() !== 'GET') { writes.push(url.pathname); return route.abort() }
+    if (url.pathname.endsWith('/settings')) {
+      reads++
+      if (unavailable) return route.fulfill({ status: 503, json: { status: 'error' } })
+      const last_check = reads > 3 ? undefined : { observed_at: 1700000000 + reads, device: completed ? 'rejected' : 'passed',
+        previously_passed: completed, hosting_enabled: false, maintenance: false }
+      return route.fulfill({ json: { status: 'ok', data: { ...line, last_check, trunk: { codec_allow: [] }, reconnect: null } } })
+    }
+    const attempt = { attempt_id: 'fixture-attempt', account_id: summary.account_id, line_id: line.line_id, completed: true, updated_at: 2 }
+    const data = url.pathname === '/api/jegotrip/accounts' ? [summary] : url.pathname === '/api/non-3gpp/accounts' ? [line]
+      : url.pathname === '/api/jegotrip/login/attempts' && completed ? [attempt] : []
+    return route.fulfill({ json: { status: 'ok', data } })
+  })
+  await page.goto('/e2e/fixtures/lines.html')
+  await page.getByRole('button', { name: /无忧行.*4554/ }).click()
+  const panel = page.getByTestId('jegotrip-line')
+  await expect(panel.getByText('设备授信 · 安全验证通过')).toBeVisible()
+  await panel.getByLabel('断线后自动重连').check()
+  await panel.getByLabel('最多尝试次数').fill('9')
+  completed = true
+  await page.clock.fastForward(5500)
+  await expect(panel.getByText(/设备授信 · 曾通过，上次安全验证失败/)).toBeVisible()
+  await expect(panel.getByLabel('最多尝试次数')).toHaveValue('9')
+  await page.clock.fastForward(5500)
+  expect(reads).toBe(2)
+  unavailable = true
+  await panel.getByRole('button', { name: '刷新本地记录' }).click()
+  await expect(panel.getByText(/无法读取当前线路的设置和核验记录/)).toBeVisible()
+  await expect(panel.getByText(/上次安全验证失败/)).toHaveCount(0)
+  unavailable = false
+  await panel.getByRole('button', { name: '重试', exact: true }).click()
+  await expect(panel.getByText('设备授信 · 当前设备暂无匹配记录')).toBeVisible()
+  await expect(panel.getByLabel('最多尝试次数')).toHaveValue('9')
+  expect(writes).toEqual([])
+})
+
 test('WLAN setup reads only the local phone report and submits one explicit authentication', async ({ page }) => {
   const requests: string[] = []
   const receiver = { line_id: 'new-line', revision: 1, provider_id: 'app_voice', phase: 'hosting_pending', reception_mode: 'enabled' }

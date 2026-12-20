@@ -3,12 +3,15 @@ import { Alert, Box, Button, CircularProgress, FormControlLabel, Stack, Switch, 
 import { api, type AppAccountView, type HostedChange, type HostedLineSettings as Settings } from '../../api/current'
 import TrunkProfileDialog from './TrunkProfileDialog'
 
+export type LineIdentity = Pick<Settings, 'line_id' | 'revision' | 'number' | 'login_label' | 'last_check'> & { checkKey: string }
+
 type Props = {
   receiver: AppAccountView
   page: 'ims' | 'overview' | 'notifications'
   locked: boolean
   refresh: () => void
-  onIdentity?: (value: Pick<Settings, 'line_id' | 'revision' | 'number' | 'login_label' | 'last_check'>) => void
+  checkKey: string
+  onIdentity: (value: LineIdentity) => void
 }
 
 function settingsError(error: unknown) {
@@ -23,10 +26,11 @@ function settingsError(error: unknown) {
   }
 }
 
-export default function HostedLineSettings({ receiver, page, locked, refresh, onIdentity }: Props) {
+export default function HostedLineSettings({ receiver, page, locked, refresh, checkKey, onIdentity }: Props) {
   const { line_id: id, revision } = receiver
   const [data, setData] = useState<Settings>()
   const [error, setError] = useState('')
+  const [readError, setReadError] = useState(false)
   const [saving, setSaving] = useState(false)
   const [reload, setReload] = useState(0)
   const [editing, setEditing] = useState(false)
@@ -38,15 +42,17 @@ export default function HostedLineSettings({ receiver, page, locked, refresh, on
   useEffect(() => {
     let active = true
     current.current = true
-    setData(undefined); setError('')
+    setReadError(false)
     void api.getHostedSettings(id).then(({ data: value }) => {
       if (!active) return
       if (!value || value.line_id !== id || value.revision !== revision || !Array.isArray(value.trunk?.codec_allow)) throw new Error()
-      onIdentity?.({ line_id: id, revision, number: value.number, login_label: value.login_label, last_check: value.last_check })
-      setData(value)
-    }).catch(() => { if (active) setError('无法读取当前线路的设置。') })
+      onIdentity({ line_id: id, revision, number: value.number, login_label: value.login_label, last_check: value.last_check, checkKey })
+      // A terminal login attempt may update the observations without changing
+      // the configuration. Do not replace an unsaved reconnect draft on refresh.
+      setData(previous => previous?.line_id === id && previous.revision >= revision ? previous : value)
+    }).catch(() => { if (active) setReadError(true) })
     return () => { active = false; current.current = false }
-  }, [id, revision, reload, onIdentity])
+  }, [id, revision, reload, checkKey, onIdentity])
 
   const save = async (change: HostedChange) => {
     if (!data || locked || writing.current || data.revision !== revision) throw new Error('请先停止接收并刷新线路。')
@@ -76,13 +82,15 @@ export default function HostedLineSettings({ receiver, page, locked, refresh, on
       if (current.current && version === fileGeneration.current) setMedia(input)
     } catch { if (current.current && version === fileGeneration.current) setError('请选择此线路的通话媒体 JSON，手机报告不含媒体证书与路由。') }
   }
-  if (!data) return error ? <Alert severity="warning" action={<Button onClick={() => { refresh(); setReload(v => v + 1) }}>重试</Button>}>{error}</Alert> : <CircularProgress size={20} />
-  const disabled = locked || saving || data.revision !== revision
+  const readWarning = readError && <Alert severity="warning" action={<Button onClick={() => { refresh(); setReload(v => v + 1) }}>重试</Button>}>无法读取当前线路的设置和核验记录。</Alert>
+  if (!data || data.line_id !== id) return readWarning || <CircularProgress size={20} />
+  const disabled = locked || saving || readError || data.revision !== revision
   const { reconnect, trunk } = data
   const invalid = reconnect && (!Number.isInteger(reconnect.max_attempts) || reconnect.max_attempts < 1 || reconnect.max_attempts > 16
     || !Number.isInteger(reconnect.initial_delay_ms) || reconnect.initial_delay_ms < 1000 || reconnect.initial_delay_ms > 600000
     || !Number.isInteger(reconnect.max_delay_ms) || reconnect.max_delay_ms < reconnect.initial_delay_ms || reconnect.max_delay_ms > 3600000)
   return <Stack spacing={1.5}>
+    {readWarning}
     {locked && <Typography variant="caption" color="text.secondary">修改设置前请先在概览暂停接收。</Typography>}
     {error && <Alert severity="warning">{error}</Alert>}
     {notice && <Alert severity="success">{notice}</Alert>}

@@ -1,5 +1,4 @@
 import { useState } from 'react'
-import type { HostedLineSettings as Settings } from '../../api/current'
 import type { useJegotripLines } from '../../hooks/useJegotripLines'
 import { Alert, Box, Button, Card, CardContent, CardHeader, Chip, Dialog, DialogContent, DialogTitle, Paper, Stack, Tab, Tabs, Typography } from '@mui/material'
 import { Wifi } from '@mui/icons-material'
@@ -10,7 +9,7 @@ import AppInviteNotificationsPane from './AppInviteNotificationsPane'
 import SMSPage from '../SMS'
 import AutomationCenter from '../AutomationCenter'
 import NotificationCenterPage from '../NotificationCenter'
-import HostedLineSettings from './HostedLineSettings'
+import HostedLineSettings, { type LineIdentity } from './HostedLineSettings'
 import HostedDialer from './HostedDialer'
 import HostedTrunkReview from './HostedTrunkReview'
 import AppAccountLoginPane from './AppAccountLoginPane'
@@ -21,11 +20,14 @@ type Props = { line: JegotripLine; state: ReturnType<typeof useJegotripLines> }
 export default function AppAccountsPanel({ line, state }: Props) {
   const [page, setPage] = useState<'overview' | 'ims' | 'sms' | 'automation' | 'notifications'>('overview')
   const { receiver, attempt, summary } = line
-  const [identity, setIdentity] = useState<Pick<Settings, 'line_id' | 'revision' | 'number' | 'login_label' | 'last_check'>>()
+  const [identity, setIdentity] = useState<LineIdentity>()
+  const [readVersion, setReadVersion] = useState(0)
+  const checkKey = `${readVersion}:${attempt?.completed ? `${attempt.attempt_id}:${attempt.updated_at}` : ''}`
   const [editingLogin, setEditingLogin] = useState<string>()
   const info = identity && identity.line_id === receiver?.line_id && identity.revision === receiver.revision ? identity : undefined
   const number = info?.number || line.number
-  const check = lastCheckLabels(info?.last_check)
+  const currentRecord = info?.checkKey === checkKey
+  const check = currentRecord ? lastCheckLabels(info?.last_check) : undefined
   const { label, stage } = receiverStatus(receiver)
   const busy = state.busy !== null
   const pending = ['sdk_login_pending', 'sdk_logged_in', 'hosting_pending', 'stopping'].includes(receiver?.phase ?? '')
@@ -104,11 +106,14 @@ export default function AppAccountsPanel({ line, state }: Props) {
           </Paper>
         </Box>
         {info && <Box role="region" aria-label="上次核验" sx={{ px: 0.5 }}>
-          <Typography variant="subtitle2">上次核验{check && ` · ${check.time}`}</Typography>
-          <Stack direction={{ xs: 'column', sm: 'row' }} gap={{ xs: 0.25, sm: 3 }}>
+          <Stack direction="row" alignItems="center" gap={1} flexWrap="wrap">
+            <Typography variant="subtitle2">上次核验{check && ` · ${check.time}`}</Typography>
+            <Button size="small" disabled={!currentRecord} onClick={() => setReadVersion(v => v + 1)}>刷新本地记录</Button>
+          </Stack>
+          {currentRecord ? <Stack direction={{ xs: 'column', sm: 'row' }} gap={{ xs: 0.25, sm: 3 }}>
             <Typography variant="body2">设备授信 · {check?.device ?? '当前设备暂无匹配记录'}</Typography>
             <Typography variant="body2">托管业务 · {check?.hosting ?? '未确认'}</Typography>
-          </Stack>
+          </Stack> : <Typography variant="body2">核验记录待更新</Typography>}
           {check?.maintenance && <Typography variant="body2" color="warning.main">上次核验时服务端提示维护，恢复时间未知。</Typography>}
           <Typography variant="caption" color="text.secondary">仅显示核验时的结果，不代表当前仍有效。托管开关和本机接收状态分别判断。</Typography>
         </Box>}
@@ -135,7 +140,7 @@ export default function AppAccountsPanel({ line, state }: Props) {
         {(page === 'overview' || page === 'ims') && answerLabel && <Typography variant="body2" color="text.secondary">接听 · {answerLabel}</Typography>}
         {(page === 'overview' || page === 'ims') && lastDecline && <Alert severity="warning">{lastDecline}</Alert>}
         {receiver && (page === 'ims' || page === 'overview' || page === 'notifications') && <HostedLineSettings
-          key={`${scope}:${page}`} receiver={receiver} page={page} locked={locked} refresh={state.refresh} onIdentity={setIdentity} />}
+          key={`${scope}:${page}`} receiver={receiver} page={page} locked={locked} refresh={state.refresh} checkKey={checkKey} onIdentity={setIdentity} />}
         {receiver && page === 'overview' && <AuthorizationImportPanel key={receiver.line_id} lineId={receiver.line_id}
           revision={receiver.revision} number={info?.number || line.number} disabled={locked} onImported={state.refresh} />}
         {receiver && page === 'automation' && <AutomationCenter key={scope} embedded lineId={receiver.line_id}
