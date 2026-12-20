@@ -13,7 +13,8 @@ function onlyKeys(value: Record<string, unknown>, required: string[], optional: 
 }
 function text(value: unknown, minimum: number, maximum: number, digits = false): value is string {
   return typeof value === 'string' && value.length >= minimum && value.length <= maximum
-    && !/[\u0000-\u001f\u007f]/.test(value) && (!digits || /^\d+$/.test(value))
+    && [...value].every(char => { const code = char.charCodeAt(0); return code >= 32 && code !== 127 })
+    && (!digits || /^\d+$/.test(value))
 }
 function optionalText(value: unknown, maximum: number): value is string | null | undefined {
   return value === undefined || value === null || text(value, 1, maximum)
