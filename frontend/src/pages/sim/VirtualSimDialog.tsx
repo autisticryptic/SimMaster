@@ -11,6 +11,7 @@ interface Props {
   onClose: () => void
   onSaved: (profile: VirtualSimProfileView) => void
   onAppSaved?: () => void
+  onViewLine?: (lineId: string, accountId: string | null) => boolean
   initialAccess?: AccessKind
 }
 
@@ -52,7 +53,7 @@ function describeError(error: unknown) {
   return text || '保存失败'
 }
 
-export default function VirtualSimDialog({ open, onClose, onSaved, onAppSaved, initialAccess = 'five_codes' }: Props) {
+export default function VirtualSimDialog({ open, onClose, onSaved, onAppSaved, onViewLine, initialAccess = 'five_codes' }: Props) {
   const [accessKind, setAccessKind] = useState<AccessKind>('five_codes')
   const [draft, setDraft] = useState<Draft>(emptyDraft)
   const [providers, setProviders] = useState<Non3gppProviderView[]>([])
@@ -225,7 +226,7 @@ export default function VirtualSimDialog({ open, onClose, onSaved, onAppSaved, i
           </Box>
 
           {error ? <Alert severity="error">{error}</Alert> : null}
-          </> : open && <AppAccountLoginPane open lineSetup onCreated={onAppSaved} />}
+          </> : open && <AppAccountLoginPane open lineSetup onCreated={onAppSaved} onViewLine={onViewLine} />}
         </Stack>
       </DialogContent>
       <DialogActions>

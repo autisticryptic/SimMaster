@@ -12,8 +12,9 @@ import JegotripConfigurationDialog from './JegotripConfigurationDialog'
 
 const emptyDraft = emptyAppLoginDraft
 
-export default function AppAccountLoginPane({ open, onCreated, lineSetup = true, target }: {
+export default function AppAccountLoginPane({ open, onCreated, lineSetup = true, target, onViewLine }: {
   open: boolean; onCreated?: () => void; lineSetup?: boolean; target?: JegotripLoginInput['line_target']
+  onViewLine?: (lineId: string, accountId: string | null) => boolean
 }) {
   const [draft, setDraft] = useState<AppLoginDraft>(emptyDraft)
   const [setup, setSetup] = useState<AppLoginSetup | null>(null)
@@ -69,7 +70,7 @@ export default function AppAccountLoginPane({ open, onCreated, lineSetup = true,
         const value = response.data
         if (!value || value.attempt_id !== attemptId) throw new Error('missing attempt')
         setAttempt(value)
-        if (value.error) setError(appLoginError(value.error))
+          if (value.error && !lineSetup) setError(appLoginError(value.error))
         if (!appLoginNeedsPolling(value)) {
           setDeviceRefresh((current) => current + 1)
           if (value.account_id || value.line_id) onCreated?.()
@@ -81,7 +82,7 @@ export default function AppAccountLoginPane({ open, onCreated, lineSetup = true,
     }
     timer = setTimeout(() => { void poll() }, 400)
     return () => { active = false; if (timer) clearTimeout(timer) }
-  }, [open, attemptId, onCreated])
+  }, [open, attemptId, onCreated, lineSetup])
 
   const submit = async () => {
     if (inFlight.current || submitting || !acceptingSelected || !canSubmitJegotripLogin(draft) || (attempt && appLoginNeedsPolling(attempt))) return
@@ -118,7 +119,7 @@ export default function AppAccountLoginPane({ open, onCreated, lineSetup = true,
 
   const pending = submitting || (attempt !== null && appLoginNeedsPolling(attempt))
   if (lineSetup) return <Stack spacing={1.75}>
-    {!target && <PhoneReport disabled={pending} />}
+    {!target && !attempt?.line_id && <PhoneReport disabled={pending} />}
     {error && <Alert severity="warning">{error}</Alert>}
     {!setup && !error && <Typography role="status">正在读取线路设置…</Typography>}
     {!setup && error && <Button onClick={() => setRefreshSetup(v => v + 1)}>重试</Button>}
@@ -128,7 +129,7 @@ export default function AppAccountLoginPane({ open, onCreated, lineSetup = true,
     {provisioning && <JegotripConfigurationDialog open onClose={() => setProvisioning(false)} onSaved={() => { setProvisioning(false); setRefreshSetup(v => v + 1) }} />}
     {accepting && !(attempt?.completed && attempt.line_id) && <>
       <Typography variant="subtitle2">{target?.receiver ? '重新认证此线路，保留短信和 Trunk 设置' : '登录无忧行并关联号码'}</Typography>
-      <Typography variant="body2" color="text.secondary">请先在无忧行 App 开通托管。关联后本机自动接收，重启后继续。可在概览暂停，不会修改运营商托管开关。</Typography>
+      <Typography variant="body2" color="text.secondary">请确认此号码已在无忧行 App 开通托管，且手机端不再同时接收。关联后本机自动接收，重启后继续。可在概览暂停，不会修改运营商托管开关。</Typography>
       <Stack direction="row" spacing={1}>
         {draft.mode === 'phone' && <TextField size="small" label="区号" sx={{ width: 96 }} disabled={pending} value={draft.country}
           onChange={e => setDraft({ ...draft, country: e.target.value, consent: false })} />}
@@ -149,6 +150,12 @@ export default function AppAccountLoginPane({ open, onCreated, lineSetup = true,
     </>}
     {attempt && <Alert severity={attempt.error ? 'warning' : 'info'}>{attempt.error ? appLoginError(attempt.error) : attempt.completed && attempt.line_id
       ? '已关联接收器，请在对应线路查看托管注册进度。' : appLoginPhase(attempt.phase)}</Alert>}
+    {attempt?.completed && attempt.line_id && onViewLine && <Button variant="outlined" onClick={() => {
+      if (attempt.line_id && !onViewLine(attempt.line_id, attempt.account_id ?? null)) {
+        onCreated?.()
+        setError('正在刷新新线路，请稍后再点查看。无需重复认证。')
+      }
+    }}>查看此线路的接收状态</Button>}
   </Stack>
   const versionValid = /^\d+(\.\d+)*$/.test(versionInput.trim()) && versionInput.trim().length <= 24
   const storeVersion = async () => {

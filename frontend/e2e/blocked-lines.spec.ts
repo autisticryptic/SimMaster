@@ -199,6 +199,9 @@ test('hosted settings bind to the selected line and keep PBX drafts separate fro
 
 test('WLAN setup reads only the local phone report and submits one explicit authentication', async ({ page }) => {
   const requests: string[] = []
+  const receiver = { line_id: 'new-line', revision: 1, provider_id: 'app_voice', phase: 'hosting_pending', reception_mode: 'enabled' }
+  const summary = { account_id: 'new-account', voice_line_id: receiver.line_id, masked_number: '***1234', masked_login_name: 'T***', last_authenticated_at: 1 }
+  let inventoryReady = false
   await page.route('**/*', async route => {
     const req = route.request(), url = new URL(req.url())
     if (url.hostname !== '127.0.0.1') return route.abort()
@@ -210,10 +213,16 @@ test('WLAN setup reads only the local phone report and submits one explicit auth
       expect(input.line_target).toEqual({ automatic_reception: true })
       expect(input.start_receiver).toBe(true)
       expect(input).not.toHaveProperty('device_id')
+      expect(input).not.toHaveProperty('sdk_settings')
+      expect(input).not.toHaveProperty('slots')
+      expect(input).not.toHaveProperty('app_version')
       expect(JSON.stringify(input)).not.toContain('private-marker')
-      return route.fulfill({ json: { status: 'ok', data: { attempt_id: input.attempt_id, completed: true, line_id: 'new-line', phase: 'completed' } } })
+      return route.fulfill({ json: { status: 'ok', data: { attempt_id: input.attempt_id, completed: true,
+        line_id: receiver.line_id, account_id: summary.account_id, phase: 'completed' } } })
     }
-    const data = url.pathname === '/api/jegotrip/login/setup' ? { accepting: true, native_configured: true } : []
+    const data = url.pathname === '/api/jegotrip/login/setup' ? { accepting: true, native_configured: true }
+      : url.pathname === '/api/jegotrip/accounts' ? [{ ...summary, account_id: 'old-account', voice_line_id: 'old-line' }, ...(inventoryReady ? [summary] : [])]
+        : url.pathname === '/api/non-3gpp/accounts' ? [{ ...receiver, line_id: 'old-line', phase: 'stopped' }, ...(inventoryReady ? [receiver] : [])] : []
     return route.fulfill({ json: { status: 'ok', data } })
   })
   await page.goto('/e2e/fixtures/lines.html')
@@ -225,18 +234,45 @@ test('WLAN setup reads only the local phone report and submits one explicit auth
   const file = dialog.locator('input[type=file]')
   await file.setInputFiles({ name: 'bad.json', mimeType: 'application/json', buffer: Buffer.from('{}') })
   await expect(dialog.getByText(/请选择 read_phone/)).toBeVisible()
+  const sample = { package: 'com.cmi.jegotrip', app_version: '8.0.1.0', app_process: 'not_seen', hosting_status: 'not_checked',
+    slots: [{ slot: 1, state: 'LOADED', mcc_mnc: '12345' }, { slot: 2, state: 'LOADED', mcc_mnc: '12346' }],
+    sdk_settings: { state: 'no_readable_fields', values: {}, scan: { files: 3, readable: 3, xml_like: 1, limited: false } } }
+  await file.setInputFiles({ name: 'phone.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(sample)) })
+  await expect(dialog.getByText(/扫描 3 份配置 · 可读取 3 份 · 可识别 XML 标记 1 份/)).toBeVisible()
+  await expect(dialog.getByText(/未识别到连接或音频设置/)).toBeVisible()
+  await expect(dialog.getByText(/手机无忧行版本 · 8.0.1.0/)).toBeVisible()
+  await expect(dialog.getByLabel('已绑定手机号')).toHaveValue('')
+  await expect(dialog.getByRole('checkbox')).not.toBeChecked()
+  await file.setInputFiles({ name: 'duplicates.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify({
+    ...sample, slots: [sample.slots[0], sample.slots[0]],
+  })) })
+  await expect(dialog.getByText(/请选择 read_phone/)).toBeVisible()
+  await expect(dialog.getByText(/扫描 3 份配置/)).toHaveCount(0)
   await file.setInputFiles({ name: 'report.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify({
     package: 'com.cmi.jegotrip', slots: [{ slot: 2, state: 'READY', mcc_mnc: '12345' }], hosting_status: 'not_checked',
-    sdk_settings: { values: { AudioCodec: ['PCMA'] } }, extra: 'private-marker',
+    sdk_settings: { values: { AudioCodec: ['PCMA'], TlsOnly: [0, 1], PacketTime: [20] } }, extra: 'private-marker',
   })) })
   await expect(dialog.getByText(/卡槽 2 · 已就绪/)).toBeVisible()
   await expect(dialog.getByText(/音频编码 · PCMA/)).toBeVisible()
+  await expect(dialog.getByText(/仅 TLS · 多份配置不一致/)).toBeVisible()
+  await expect(dialog.getByText(/音频打包时间 · 20 ms/)).toBeVisible()
   expect(requests).toEqual([])
   await dialog.getByLabel('已绑定手机号').fill('123456')
   await dialog.getByLabel('无忧行密码').fill('fixture-input')
   await dialog.getByRole('checkbox').check()
   await dialog.getByRole('button', { name: '认证并接收' }).click()
   await expect(dialog.getByText(/已关联接收器/)).toBeVisible()
+  const view = dialog.getByRole('button', { name: '查看此线路的接收状态' })
+  const loaded = page.waitForResponse(r => new URL(r.url()).pathname === '/api/non-3gpp/accounts')
+  await view.click()
+  await loaded
+  await expect(dialog.getByText(/无需重复认证/)).toBeVisible()
+  inventoryReady = true
+  await view.click()
+  await expect(page.locator('button[aria-pressed]').filter({ hasText: 'new-line' })).toHaveCount(1)
+  await view.click()
+  await expect(dialog).toHaveCount(0)
+  await expect(page.getByTestId('jegotrip-line').getByText('正在注册托管')).toBeVisible()
   expect(requests).toEqual(['/api/jegotrip/login/attempts'])
 })
 

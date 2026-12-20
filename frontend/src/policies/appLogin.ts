@@ -116,7 +116,7 @@ const errors: Record<string, string> = {
   app_login_device_identity_limit: '设备标识或历史保留记录已达上限，请管理员核对；不会覆盖旧绑定。',
   app_login_device_identity_in_use: '有登录任务、接收器或未完成的清理正在使用该标识，请等待任务结束并停止接收器后再修改。',
   app_login_device_untrusted: '本次未取得该原 UUID 的明确服务器认可，或服务端拒绝本机（506）；生成或更换设备标识不等于通过一键验证。已停止，未自动申请新授信。',
-  app_login_business_not_enabled: '所选接管操作不写业务开关，但服务器本次读回托管尚未开启。请在本人手机开启，或确认已授信后另选明确开启业务的操作；仍以服务端结果为准。',
+  app_login_business_not_enabled: '服务端显示该号码尚未开启托管。请在无忧行 App 核对绑定号码和托管状态；本机未更改托管或呼转。',
   app_login_device_sync_context_missing: '已配置设备同步，但缺少本次 user-info.accountid 或受支持的本人手机报告资料；未猜测字段或申请新授信，请检查安装配置。',
   app_login_business_unconfirmed: '开通请求已被接受，但未确认业务状态；未启动接收器。',
   app_login_rate_limited: '服务请求过于频繁，请勿自动重复登录。',

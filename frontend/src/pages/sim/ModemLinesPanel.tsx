@@ -1364,6 +1364,15 @@ export default function ModemLinesPanel({ basicInfoForLine, workbench = false, w
       <VirtualSimDialog
         open={virtualSimOpen}
         onAppSaved={app.refresh}
+        onViewLine={(lineId, accountId) => {
+          const matches = app.lines.filter(line => line.receiver?.line_id === lineId
+            && (accountId === null || line.summary?.account_id === accountId))
+          if (app.error || matches.length !== 1) return false
+          setLineSearch('')
+          selectApp(matches[0].key)
+          setVirtualSimOpen(false)
+          return true
+        }}
         onClose={() => setVirtualSimOpen(false)}
         onSaved={() => {
           void load(true)
