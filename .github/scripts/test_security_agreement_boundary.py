@@ -42,6 +42,8 @@ class SecurityAgreementBoundaryTests(unittest.TestCase):
         parser=(BASE/'security_agreement.rs').read_text()
         self.assertIn('allowed.len() > MAX_OFFERS',parser)
         self.assertIn('fields.join(separator)',parser)
+    @unittest.skipUnless((ROOT / 'offline-registration-sim/cellular_adapter.rs').is_file(), 'local simulator not distributed')
+    def test_local_adapter_uses_production_security_offer(self):
         adapter=(ROOT/'offline-registration-sim/cellular_adapter.rs').read_text()
         self.assertIn('variant.build_security_offer(',adapter)
         self.assertIn('select_security_server_for_mechanism(self.profile',adapter)

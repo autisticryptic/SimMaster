@@ -1,3 +1,19 @@
+# 私有工具、运行环境与设备截图只留在本机。不要忽略 .github/scripts/。
+/scripts/
+/offline-registration-sim/
+/bruno-api/environments/
+/backend/src/connectivity/app_voice/providers/jegotrip/tools/
+/.github/scripts/test_jegotrip_phone_settings.py
+/.github/scripts/test_jegotrip_root_trust.py
+/.github/scripts/test_jegotrip_backup_identity.py
+/.github/scripts/test_ims_readonly_evidence.py
+/.github/scripts/test_offline_registration_ci.py
+/static/*.png
+/docs/*HANDOFF_*.md
+/docs/archive/
+/20??-??-??*.jsonl.bak
+/*.patch
+/*.diff
 # Rust 构建产物
 backend/target/
 target/

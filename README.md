@@ -15,46 +15,6 @@
     </a >
   </div>
 
-  <br/>
-
-  <details>
-    <summary>查看 v1.1.4 界面截图（当前开发分支界面可能不同）</summary>
-    <br/>
-  <picture>
-    <img src="./static/Dashboard.png" width="100%" alt="Dashboard" />
-	<br/><br/>
-	<img src="./static/SIM.png" width="100%" alt="SIM" />
-	<br/><br/>
-	<img src="./static/eSIM.png" width="100%" alt="eSIM" />
-	<br/><br/>
-	<img src="./static/WiFi_Calling.png" width="100%" alt="WiFi_Calling" />
-	<br/><br/>
-	<img src="./static/Cellular_Network.png" width="100%" alt="Cellular_Network" />
-	<br/><br/>
-	<img src="./static/WLAN.png" width="100%" alt="WLAN" />
-	<br/><br/>
-	<img src="./static/SMS.png" width="100%" alt="SMS" />
-	<br/><br/>
-	<img src="./static/NotificationLogs.png" width="100%" alt="NotificationLogs" />
-	<br/><br/>
-	<img src="./static/NotificationRules.png" width="100%" alt="NotificationRules" />
-	<br/><br/>
-	<img src="./static/DeviceStatusRule.png" width="100%" alt="DeviceStatusRule" />
-	<br/><br/>
-	<img src="./static/NotificationChannels.png" width="100%" alt="NotificationChannels" />
-	<br/><br/>
-	<img src="./static/Automation.png" width="100%" alt="Automation" />
-	<br/><br/>
-	<img src="./static/Basic_Configuration.png" width="100%" alt="Basic_Configuration" />
-	<br/><br/>
-	<img src="./static/Security_Settings.png" width="100%" alt="Security_Settings" />
-	<br/><br/>
-	<!-- OTA 页面截图将在新的 OTA 流程完成后重新补充。 -->
-	<img src="./static/Dashboard_Dark.png" width="100%" alt="Dashboard_Dark" />
-	<br/><br/>
-  </picture>
-  </details>
-
 
 </div>
 
@@ -66,7 +26,7 @@ VoLTE、VoWiFi、SIP Trunk、设备网络、通知和自动化。
 
 项目由 Rust + Axum 后端与 React + TypeScript 前端组成。后端默认通过 ModemManager
 D-Bus 管理 modem，也提供需显式启用的实验性 native QMI/MBIM/AT 后端；具体完成边界见
-[原生后端状态](./docs/NATIVE_BACKEND_STATUS.md)。生产环境由同一个后端进程托管前端 SPA，
+[设备与线路架构](./docs/ARCHITECTURE.md)。生产环境由同一个后端进程托管前端 SPA，
 默认安装到 `/opt/simadmin` 并通过 systemd 运行。
 
 > 当前 IMS、多基带和 eSIM 能力与 modem 固件、内核驱动、运营商配置及 SIM 权限高度相关。
@@ -76,7 +36,7 @@ D-Bus 管理 modem，也提供需显式启用的实验性 native QMI/MBIM/AT 后
 
 - **多线路隔离**：设备信息、SIM、APN、数据、漫游、飞行模式、射频/频段、运营商注册、
   VoLTE、VoWiFi、eSIM、短信和语音策略均按稳定 `line_id` 寻址与持久化。
-- **无忧行 WLAN 线路**：按账号管理线路、接收状态、重连与 Trunk 设置。业务开通和接收就绪分别判断，见[实测进度](./docs/JEGOTRIP_NATIVE_HOSTING_DELIVERY.md)。
+- **无忧行 WLAN 线路**：按账号管理线路、接收状态、重连与 Trunk 设置。业务开通和接收就绪分别判断，见[实测进度](./docs/JEGOTRIP.md)。
 - **多路径 IMS**：共享 SIP、Digest-AKA、短信编解码与语音核心；VoWiFi 使用内置的
   IKEv2/ESP over ePDG 用户态协议栈，VoLTE 使用独立 IMS bearer 与 Linux `ip xfrm`。
 - **语音与短信编排**：短信可按线路在 VoWiFi、VoLTE、CS 之间排序与回退，IMS 语音可在
@@ -103,9 +63,8 @@ SimAdmin/
 ├── backend/          Rust 后端、硬件接入、IMS 协议栈和业务服务
 ├── frontend/         React 19 + TypeScript + MUI 管理界面
 ├── bruno-api/        可直接执行的 Bruno REST API 集合
-├── docs/             安装、运维、开发、变更记录与专题资料
-├── deploy/           离线安装器、设备资源、udev 和 systemd 单元
-├── scripts/          构建、统一发布打包和实验室测试
+├── docs/             安装、开发、运行与排障手册
+├── deploy/           离线安装器、设备资源和 systemd 单元
 ├── install_latest.sh 固定版本的在线下载入口（默认不激活）
 └── uninstall.sh      待重构的卸载脚本（当前不使用）
 ```
@@ -122,7 +81,7 @@ SimAdmin/
 
 ## 安装
 
-从同一源码版本构建前后端后，用 `scripts/pack-ota.sh` 生成新格式发布包。Linux/systemd
+使用同一版本的 GitHub Actions 构建包或经核验的正式发布包。Linux/systemd
 ARM64、AMD64 均受支持；目标机需要 Python 3.8+。先取得可信的包及摘要，**校验成功才解包**：
 
 ```bash
@@ -141,7 +100,7 @@ sh /absolute/path/to/simadmin-package/install.sh
 运营商数据库是可选组件：缺少 `carrier-bundles.sqlite3` 不阻止程序启动，可随后在 WebUI 的
 “运营商 IMS Profile -> 数据库下载”中选择兼容的 schema v7 数据库，或预置到
 `/opt/simadmin/carrier-bundles.sqlite3`。独立数据库项目现提供完整、无图标、保守精简无图标
-三个版本；精简不代表所有运营商都可用标准派生注册，边界见 [运营商 Profile](./docs/CARRIER_PROFILES.md)。
+三个版本；精简不代表所有运营商都可用标准派生注册，边界见 [运营商配置](./docs/ARCHITECTURE.md)。
 
 以上安装命令需在目标机以 root 执行，路径替换为真实文件位置。依赖准备、配对备份、
 升级回滚与硬件激活边界详见 [安装指南](./docs/INSTALL.md)。主服务实际启动后访问
@@ -149,16 +108,15 @@ sh /absolute/path/to/simadmin-package/install.sh
 
 ## 文档导航
 
-开发从 `autisticryptic/SimMaster` 的 `main` 继续。先读[当前交接](./docs/HANDOFF.md)，完整分类见[文档导航](./docs/README.md)。
+开发基线为 `autisticryptic/SimMaster` 的 `master`。从[当前交接](./docs/HANDOFF.md)继续开发。
 
 | 入口 | 用途 |
 |---|---|
-| [开发计划](./docs/DEVELOPMENT_PLAN.md) | 剩余任务、实机验证与发布条件 |
-| [安装与运行](./docs/INSTALL.md) | 部署、依赖、systemd、数据与硬件约束 |
-| [架构](./docs/ARCHITECTURE.md) / [开发者指南](./docs/DEVELOPER.md) | 模块与开发测试流程 |
-| [无忧行托管](./docs/JEGOTRIP_NATIVE_HOSTING_DELIVERY.md) | 软件能力、实机状态和接收验收 |
-| [Bruno API](./bruno-api/README.md) / [版本记录](./docs/CHANGELOG.md) | 可执行接口与用户可见变更 |
-| [历史档案](./docs/archive/README.md) | 旧排查、接手、分支及阶段记录，不直接重放旧操作 |
+| [安装与运行](./docs/INSTALL.md) | 依赖、安装、激活与回滚 |
+| [开发指南](./docs/DEVELOPER.md) / [Bruno API](./bruno-api/README.md) | 源码、接口、验证与发布 |
+| [架构](./docs/ARCHITECTURE.md) | 设备、线路隔离、路由与运营商配置 |
+| [IMS](./docs/IMS.md) | 注册、续期与设备排障 |
+| [无忧行](./docs/JEGOTRIP.md) | WLAN 线路、托管状态和验收范围 |
 
 本机私有工具与研究资料位于 `.local/` 或独立的受保护归档，不随 Git 分发；
 其中可能含凭据和数据库，不作为普通发布附件或可全部删除的缓存。

@@ -27,7 +27,7 @@ class RegisterFallbackBoundaryTests(unittest.TestCase):
         self.assertIn("require_sec_agree: primary.server_required_sec_agree", generic)
         self.assertIn("server_required_sec_agree: primary.server_required_sec_agree", generic)
 
-    def test_attempt_local_state_precedes_hint_and_dynamic_retry_in_both_callers(self):
+    def test_attempt_local_state_precedes_hint_and_dynamic_retry(self):
         live = source(BASE / "live.rs")
         body = live.split("let registration = match registration_result", 1)[1].split("let artifacts = match channel", 1)[0]
         self.assertLess(body.index("fallback_state.observe("), body.index("security_hint::decide("))
@@ -35,6 +35,9 @@ class RegisterFallbackBoundaryTests(unittest.TestCase):
         self.assertIn("None => fallback_state.apply(", live)
         self.assertIn("Some(variant) => variant", live)
         self.assertIn("failure.auth_rounds == 0", body)
+
+    @unittest.skipUnless(SIM.is_dir(), 'local simulator not distributed')
+    def test_local_adapter_preserves_retry_order(self):
         adapter = source(SIM / "cellular_adapter.rs")
         advance = adapter.split("fn advance(", 1)[1].split("fn label(", 1)[0]
         self.assertIn("RegisterFallbackState::new(", adapter)
@@ -66,13 +69,16 @@ class RegisterFallbackBoundaryTests(unittest.TestCase):
         self.assertLess(initial.index("candidate_history.record("), initial.index("candidate_attempts.saturating_add(1)"))
         auth = live.split("async fn prepare_authenticated_channel(", 1)[1].split("async fn authenticated_request(", 1)[0]
         self.assertLess(auth.index("self.required_security && security_server.is_none()"), auth.index("identity::run_usim_aka"))
+        state = source(BASE / "register_fallback.rs")
+        self.assertIn("confirmed_security_required", state)
+        self.assertIn("old.policy == candidate.policy", state)
+
+    @unittest.skipUnless(SIM.is_dir(), 'local simulator not distributed')
+    def test_local_adapter_keeps_candidate_history(self):
         adapter = source(SIM / "cellular_adapter.rs")
         self.assertIn("RegisterCandidateHistory::default()", adapter)
         self.assertIn("self.history.record(", adapter)
         self.assertIn("self.fallback.requires_protection(self.profile)", adapter)
-        state = source(BASE / "register_fallback.rs")
-        self.assertIn("confirmed_security_required", state)
-        self.assertIn("old.policy == candidate.policy", state)
 
     def test_bare_421_gate_cannot_parse_or_select_the_offer(self):
         hint = source(BASE / "security_hint.rs")
@@ -84,6 +90,7 @@ class RegisterFallbackBoundaryTests(unittest.TestCase):
         self.assertIn("index != 0", hint)
         self.assertIn('eq_ignore_ascii_case("aes-cbc")', hint)
 
+    @unittest.skipUnless(SIM.is_dir(), 'local simulator not distributed')
     def test_matrices_are_synthetic_and_keep_all_twelve_hint_cases(self):
         hint = source(SIM / "security_hint.rs")
         fallback = source(SIM / "fallback.rs")
@@ -102,6 +109,7 @@ class RegisterFallbackBoundaryTests(unittest.TestCase):
         hint_peer = simulator.split('if self.scenario.mode.starts_with("hint_") {', 1)[1].split('if matches!(self.scenario.mode, "second_security"', 1)[0]
         self.assertIn('format!("Require: sec-agree\\r\\nSecurity-Server:', hint_peer)
 
+    @unittest.skipUnless(SIM.is_dir(), 'local simulator not distributed')
     def test_fallback_wire_assertions_cover_required_negative_and_bounded_paths(self):
         fallback = source(SIM / "fallback.rs")
         modes = {case[1] for case in rust_cases(SIM / "fallback.rs")}

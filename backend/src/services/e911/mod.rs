@@ -1,6 +1,6 @@
 //! E911 address and entitlement orchestration.
 //!
-//! Per `docs/E911_IMPLEMENTATION_RESEARCH.md`, this layer owns per-line/SIM
+//! This layer owns per-line/SIM
 //! orchestration, permissions, state and audit. The protocol (TS.43 query,
 //! HTTP EAP-AKA) lives in `connectivity::core::entitlement`; VoWiFi runtime
 //! only consumes the final capability and never executes address forms itself.

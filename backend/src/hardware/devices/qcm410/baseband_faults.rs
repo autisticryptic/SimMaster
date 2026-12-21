@@ -7,7 +7,7 @@
 //! The one fault this platform can observe from outside the firmware is the
 //! bam-dmux runtime-PM latch. Full diagnosis, including the experiments that
 //! ruled out EFS corruption, image damage and reflashing, is in
-//! `docs/QCM410_BAM_DMUX_MODEM_CRASH.md`; the short version:
+//! `docs/IMS.md`; the short version:
 //!
 //! A cold-boot race between the mainline `qcom_bam_dmux` probe and firmware
 //! still initialising its Data Services Memory pool crashes the modem DSP with

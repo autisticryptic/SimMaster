@@ -58,7 +58,7 @@ class CrossOwnerReconciliationTests(unittest.TestCase):
             workflow = (ROOT / '.github/workflows' / name).read_text()
             for suite in ('reconciliation::tests', 'reconciliation_io::tests', 'switch_drain_tests'):
                 self.assertIn('profile_lease::runtime::' + suite, workflow)
-            self.assertIn('offline-registration-sim/run.py --history', workflow)
+            self.assertNotIn('offline-registration-sim/', workflow)
             self.assertIn('cellular_ims::live::refresh_tests', workflow)
 
 

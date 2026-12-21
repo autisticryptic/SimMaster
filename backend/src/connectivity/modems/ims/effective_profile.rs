@@ -1,7 +1,7 @@
 //! Field-level merge of the carrier catalog baseline with the per-SIM user
 //! override, producing an immutable effective profile plus a source map.
 //!
-//! Resolution order (see `DEVELOPMENT_PLAN.md` P1.3):
+//! Resolution order (see `docs/ARCHITECTURE.md`):
 //!
 //! ```text
 //! line_id → SimBindingKey

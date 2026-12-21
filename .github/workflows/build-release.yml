@@ -1,9 +1,9 @@
 name: Build-Release
 
-# 多架构构建：普通 push 只生成 Actions artifacts；仅 main 上显式手动授权发布。
+# 多架构构建：普通 push 只生成 Actions artifacts；仅 master 上显式手动授权发布。
 # 整合开发分支不得覆盖旧版本 Release 或标签。
 #
-# 产物使用 scripts/pack-ota.sh 的统一契约：meta.json + simadmin + www/ +
+# 产物遵守 deploy/installer.py 的安装契约：meta.json + simadmin + www/ +
 # devices/ + 离线安装器 + 同版本主服务单元 + 完整 SHA256SUMS。
 # 兼容既有 OTA 元数据结构，但不代表旧 Web OTA 应用流程已验收。
 #
@@ -16,7 +16,7 @@ name: Build-Release
 on:
   push:
     branches:
-      - main
+      - master
       - 'dev/**'
   workflow_dispatch:
     inputs:
@@ -31,7 +31,7 @@ on:
         type: boolean
         default: true
       publish_release:
-        description: '仅 main 显式手动授权可发布新版本；所有 push 均只生成 artifact'
+        description: '仅 master 显式手动授权可发布新版本；所有 push 均只生成 artifact'
         required: false
         type: boolean
         default: false
@@ -74,7 +74,7 @@ jobs:
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
 
       - name: Test installer and package safety (temporary roots only)
-        run: python3 -m unittest discover -s scripts/tests -p 'test_installer.py' -v
+        run: python3 -B -m unittest discover -s deploy/tests -p 'test_*.py' -v
 
       - name: Decide publication policy
         id: publication
@@ -516,19 +516,6 @@ jobs:
             exit 1
           fi
 
-      - name: Simulate standard and historical IMS registration on Actions
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 -B offline-registration-sim/run.py \
-            --report offline-registration-sim/ci-results/standard.json
-          python3 -B offline-registration-sim/run.py --history \
-            --report offline-registration-sim/ci-results/history.json
-          python3 -B offline-registration-sim/run.py --security-hint \
-            --report offline-registration-sim/ci-results/security-hint.json
-          python3 -B offline-registration-sim/run.py --fallback \
-            --report offline-registration-sim/ci-results/fallback.json
-
       - name: Upload IMS regression results
         if: always()
         uses: actions/upload-artifact@v4
@@ -537,7 +524,6 @@ jobs:
           path: |
             backend/test-compile.log
             backend/ims-refresh-tests.log
-            offline-registration-sim/ci-results/
           retention-days: 7
 
   # ==================== 2. 后端构建 + 分架构打包 ====================
@@ -646,7 +632,7 @@ jobs:
           ARCH: ${{ matrix.arch }}
           TARGET: ${{ matrix.target }}
           VERSION: ${{ needs.prepare.outputs.version }}
-        run: sh scripts/pack-ota.sh
+        run: python3 -B deploy/build_artifact.py
 
       - name: Upload package artifact
         uses: actions/upload-artifact@v4
@@ -666,7 +652,7 @@ jobs:
   # Keep push builds in Actions artifacts only; never create a binary branch.
   release:
     name: Publish Release
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && needs.prepare.outputs.publish_release == 'true'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && needs.prepare.outputs.publish_release == 'true'
     needs: [prepare, build, check-tests]
     runs-on: ubuntu-24.04
     concurrency:
@@ -727,7 +713,7 @@ jobs:
 
             ### 验证范围
             - 当前状态与验收边界：本 commit 的 `docs/HANDOFF.md`。
-            - 本版本变更与限制：`docs/releases/${{ needs.prepare.outputs.version }}.md`（如有）。
+            - 构建与发布约束见 `docs/DEVELOPER.md`。
             - Beta 是预发布验证包，不代表尚未取得实机证据的功能已经通过验收。
 
             ### 产物（Linux）

@@ -14,18 +14,10 @@ def source(path):
 
 class JegotripMinimumConfigurationContracts(unittest.TestCase):
     def test_configuration_guide_distinguishes_identification_and_authorization(self):
-        doc = source('docs/JEGOTRIP_MINIMUM_CONFIGURATION.md')
-        for term in ['phone_uuid', 'device.dat', 'authentication_code', 'enrollId', 'sso_token',
-                     'App 会话', '电话 token', 'SIP 密码', 'ARC 返回 token', 'SDK `DeviceId` / `ClientId`']:
-            self.assertIn(term, doc)
-        for boundary in ['不是物理 IMEI', '没有证据支持', '原生代码、反射调用或服务器其他策略',
-                         '不是一份可直接导入的完整部署模板', '正常 Android SDK getter']:
+        doc = source('docs/JEGOTRIP.md')
+        for boundary in ['不是物理 IMEI', '不等于 SDK 设备标识', '不能代替服务端认证',
+                         '账号认证、电话服务及媒体配置分属不同层次', '不得绕过身份校验']:
             self.assertIn(boundary, doc)
-        self.assertIn('UUID 是原 App 授信/业务通路必须保持一致的材料', doc)
-        self.assertIn('不证明服务器对所有接口/账号只检查 UUID', doc)
-        self.assertIn('手机真实授信后', doc)
-        self.assertIn('263527个 Java code item', doc)
-        self.assertIn('未发现对这两个入口的 Java 调用', doc)
 
     def test_user_guidance_does_not_replace_native_configuration_with_app_uuid(self):
         ui = source('frontend/src/pages/sim/JegotripConfigurationDialog.tsx')
@@ -89,12 +81,10 @@ class JegotripMinimumConfigurationContracts(unittest.TestCase):
         self.assertIn("url.pathname.startsWith('/api/')", tests)
 
     def test_guidance_is_linked_and_keeps_the_real_receiver_acceptance_gap_visible(self):
-        guide = source('docs/JEGOTRIP_MINIMUM_CONFIGURATION.md')
-        delivery = source('docs/JEGOTRIP_NATIVE_HOSTING_DELIVERY.md')
-        self.assertIn('(JEGOTRIP_MINIMUM_CONFIGURATION.md)', delivery)
-        self.assertIn("'JEGOTRIP_MINIMUM_CONFIGURATION.md'", source('.github/scripts/test_documentation_layout.py'))
-        for item in ['旧任务36', '旧任务16', '旧任务17', 'moreOfflineMessages', 'stop/Join',
-                     '界面简化或已有1242项隔离回归都不能代替']:
+        guide = source('docs/JEGOTRIP.md')
+        self.assertIn('(JEGOTRIP.md)', source('docs/HANDOFF.md'))
+        for item in ['SDK 是否登录', '短信收件', '双向音频', '端口释放',
+                     '未知消息不推进已确认的游标', '不代表当前公开版本已支持']:
             self.assertIn(item, guide)
     def test_phone_transfer_input_is_not_a_trust_boolean_or_sdk_identity_override(self):
         policy = source('frontend/src/policies/appLogin.ts')

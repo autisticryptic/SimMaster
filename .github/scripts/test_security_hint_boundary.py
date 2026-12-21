@@ -42,18 +42,20 @@ class SecurityHintBoundaryTests(unittest.TestCase):
         self.assertIn('const MAX_AUTH_ROUNDS: u8 = 2;', shared)
         self.assertIn('Duration::from_secs(32)', shared)
 
-    def test_adapter_and_ci_exercise_same_hint_decision(self):
+    @unittest.skipUnless((ROOT / 'offline-registration-sim/cellular_adapter.rs').is_file(), 'local simulator not distributed')
+    def test_local_adapter_uses_production_hint_decision(self):
         adapter = (ROOT / 'offline-registration-sim/cellular_adapter.rs').read_text()
         self.assertIn('security_hint::decide(', adapter)
         self.assertIn('Decision::Stop(_) => return false', adapter)
         self.assertIn('select_security_server_for_mechanism', adapter)
         self.assertIn('fn accept_success(', adapter)
+
+    def test_public_ci_covers_hint_decision_without_private_simulator(self):
         for name in ('beta-validation.yml', 'build-release.yml'):
             text = (ROOT / '.github/workflows' / name).read_text()
             self.assertIn('cellular_ims::live::security_hint::tests', text)
             self.assertIn('cellular_ims::live::register_failure_diagnostics::tests', text)
-            self.assertIn('run.py --security-hint', text)
-            self.assertIn('ci-results/security-hint.json', text)
+            self.assertNotIn('offline-registration-sim/', text)
 
     def test_diagnostics_do_not_feed_acceptance(self):
         diagnostics = (BASE / 'register_failure_diagnostics.rs').read_text().split('#[cfg(test)]', 1)[0]

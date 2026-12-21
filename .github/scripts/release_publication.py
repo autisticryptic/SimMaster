@@ -1,14 +1,14 @@
-"""Publish only through an explicit main dispatch; all pushes are artifacts-only."""
+"""Publish only through an explicit master dispatch; all pushes are artifacts-only."""
 import os
 from pathlib import Path
 
 
-RELEASE_REF = "refs/heads/main"
+MASTER_REF = "refs/heads/master"
 
 
 def resolve_publication(event, ref, requested=False):
-    """Fail closed except explicitly authorized main workflow dispatches."""
-    if ref != RELEASE_REF:
+    """Fail closed except explicitly authorized master workflow dispatches."""
+    if ref != MASTER_REF:
         return {"publish_release": "false", "publication_reason": "non_release_ref"}
     if event == "push":
         return {"publish_release": "false", "publication_reason": "push_artifacts_only"}
@@ -20,7 +20,7 @@ def resolve_publication(event, ref, requested=False):
     return {
         "publish_release": "true" if explicit else "false",
         "publication_reason": (
-            "explicit_main_dispatch" if explicit else "dispatch_artifacts_only"
+            "explicit_master_dispatch" if explicit else "dispatch_artifacts_only"
         ),
     }
 

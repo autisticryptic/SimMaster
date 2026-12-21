@@ -16,7 +16,7 @@
 
 #![allow(dead_code)]
 
-#[cfg(test)]
+#[cfg(all(test, local_registration_sim))]
 pub(crate) mod offline_sim {
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../offline-registration-sim/simulator.rs"));
 }

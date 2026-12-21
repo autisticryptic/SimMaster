@@ -9,8 +9,8 @@ import { defineConfig, devices } from '@playwright/test'
  * has modem lines.
  *
  * The frontend under test is the local working copy, served by Vite, whose dev
- * server already proxies `/api` to a device (`VITE_API_PROXY_TARGET`, default
- * `http://127.0.0.1:3000`). So a UI change is testable without
+ * server proxies `/api` to `VITE_API_PROXY_TARGET` (default `http://127.0.0.1:3000`).
+ * Supply the target privately to test a UI change without
  * redeploying the frontend to the device.
  *
  *   E2E_PASSWORD=... pnpm test:e2e

@@ -2,8 +2,7 @@
 
 ## 1. 支持范围与安全边界
 
-本次修复统一了**离线发布包安装器**与**在线下载 bootstrap**。本地构建和 CI 使用同一个
-打包入口；主程序、前端、安装器、主服务单元和设备资源来自同一次打包，不再下载分支上的
+从同一构建取得主程序、前端、安装器、主服务单元和设备资源。不要下载分支上的
 unit 来拼接另一个版本的 Release。
 
 - 支持 Linux/systemd，`aarch64` / `x86_64`，固定 `/opt/simadmin` 和 `simadmin.service`。
@@ -23,34 +22,11 @@ unit 来拼接另一个版本的 Release。
 系统 D-Bus、内核驱动、QMI/MBIM 工具、MM/NM 等按设备和所选 backend 自行准备，见
 本页第8节。native 部署不要为了满足旧教程而安装/启动 MM。
 
-## 2. 构建与统一打包
+## 2. 选择构建产物
 
-**项目维护的编译、测试二进制和正式打包只在GitHub Actions执行，不在操作者本机编译。**
-以下构建命令只供Actions runner参考。构建环境需要Rust/Cargo、Node.js/pnpm和Python 3，以ARM64 musl为例：
+在 `master` 的 Build-Release 工作流中，选择与目标机匹配的 `pkg-arm64` 或 `pkg-amd64`。编译及正式打包只在 GitHub Actions 执行。普通推送只生成制品，不自动发布 Release。根目录的私人脚本不属于公开构建依赖。
 
-```bash
-cd frontend
-pnpm install --frozen-lockfile
-pnpm build
-cd ../backend
-rustup target add aarch64-unknown-linux-musl
-# 另行安装 Zig 和 cargo-zigbuild
-SQLITE3_STATIC=1 LIBSQLITE3_SYS_USE_PKG_CONFIG=0 \
-  cargo zigbuild --release --target aarch64-unknown-linux-musl
-cd ..
-sh scripts/pack-ota.sh --target aarch64-unknown-linux-musl
-```
-
-AMD64 使用 `--target x86_64-unknown-linux-musl`。已有产物可明确传入：
-
-```bash
-sh scripts/pack-ota.sh --target x86_64-unknown-linux-musl \
-  --binary /path/to/simadmin --frontend /path/to/dist
-```
-
-版本默认读取 `VERSION`，commit 来自当前 Git；二进制的 Cargo 版本必须与包版本一致，
-安装预检会执行 `simadmin --version` 核对。务必从同一源码版本构建全部内容，不要用旧二进制
-拼出新版本元数据。`scripts/build.sh` 的打包阶段及 CI 都调用这个入口。
+包版本来自该次构建，需与 `simadmin --version` 一致，提交标识以 `meta.json` 为准。不要将不同版本的二进制、网页或服务单元拼装在一起。
 
 输出：
 
@@ -212,14 +188,7 @@ WebUI 的运营商 IMS Profile 页面按现有流程选择并安装 catalog。
 Python 版本、包的 SHA256 和 `meta.json`，以及是否为标准配置路径/有无 systemd drop-in。
 不要发送密码、SIM 密钥、完整数据库或 E911 secret。安装器不会以忽略错误的方式继续覆盖。
 
-仓库内可重复的无硬件回归：
-
-```bash
-python3 -m unittest discover -s scripts/tests -p 'test_installer.py' -v
-```
-
-测试使用临时roots、ELF fixture和假systemctl/curl/程序输出，不执行真实安装或连接设备。
-具体测试数量以当前Actions日志为准；覆盖安全环境变量、vendor drop-in、错架构/截断ELF和失败回滚。
+自动化检查见[开发指南](DEVELOPER.md)。构建和安装预检通过不能代替实机部署验证。
 
 ## 8. 运行环境、配置和服务
 
@@ -247,7 +216,7 @@ carrier catalog是**可选**的sealed schema-v7只读库，缺失可启动并在
 线路配置按物理位置保存，SIM覆盖按卡身份保存。自动发现可以维护线路映射，
 不应反复改写用户的主配置注释。管理员密码修改会使旧会话失效，不靠重设密码排查普通接口故障。
 
-默认主unit在`scripts/simadmin.service`，工作目录`/opt/simadmin`，UMask0077。
+包内主服务单元位于 `system/simadmin.service`，工作目录 `/opt/simadmin`，UMask 0077。
 设备辅助unit由对应driver维护；QCM410的secondary service包含初始化和长期监视，
 进程仍在不等于卡已就绪，停止/重启它也不是纯显示操作。
 
@@ -259,7 +228,7 @@ systemctl status simadmin-secondary-qmi.service --no-pager
 systemctl status simadmin-modem-recovery.timer --no-pager
 ```
 
-日志可能包含用户身份，按[诊断说明](IMS_DIAGNOSTICS.md)脱敏。
+日志可能包含用户身份，按[诊断说明](IMS.md)脱敏。
 升级维护前记录主服务、辅助服务和恢复timer状态；收尾恢复本次暂停项，不遗留hold或套用旧PID。
 IP forwarding/NAT和线路路由由网络隔离实现管理，不能沿用旧文档“程序绝不修改网络”的笼统说法。
 
@@ -270,4 +239,4 @@ IP forwarding/NAT和线路路由由网络隔离实现管理，不能沿用旧文
 原线路工作台中的恢复待处理状态不得触发自动探测/写卡；正常状态也须遵守线路互斥与读回确认。
 
 VoWiFi与蜂窝IMS分别保有线路自己的承载/隧道、SIP和安全上下文；短信、语音与Trunk的费用限制
-独立于注册是否成功。具体策略见[IMS注册与兜底](IMS_REGISTRATION_POLICY.md)。
+独立于注册是否成功。具体策略见[IMS 注册与排障](IMS.md)。

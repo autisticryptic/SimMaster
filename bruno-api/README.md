@@ -344,10 +344,7 @@
 
 你可以在 Bruno 中配置环境变量来管理不同的服务器地址：
 
-集合已提供两个环境：
-
-- `410-direct`: `base_url=http://127.0.0.1:3000`
-- `410-adb`: `base_url=http://127.0.0.1:3300`
+请在本地创建环境，设置 `base_url` 为受信任的 SimAdmin 地址。仅本机连接时可使用 `http://127.0.0.1:3000`。不要提交真实设备地址、账号或会话。
 
 执行线路级请求前，还需在当前 Bruno 环境中设置 `line_id`。先请求
 `GET {{base_url}}/api/cellular-ims/lines`，从响应中的 `modem.line_id` 选择目标线路。

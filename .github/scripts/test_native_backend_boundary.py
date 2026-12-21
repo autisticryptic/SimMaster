@@ -116,9 +116,10 @@ class NativeBackendBoundaryTests(unittest.TestCase):
         self.assertIn("qmi_proxy_leases,", claim)
 
     def test_package_and_services_do_not_unconditionally_start_mm(self):
-        for name in ("simadmin.service", "simadmin-loopback.service"):
-            text = (ROOT / "scripts" / name).read_text()
-            self.assertFalse(any("ModemManager.service" in line for line in text.splitlines() if line.startswith("Wants=")))
+        text = (ROOT / 'deploy/system/simadmin.service').read_text()
+        for line in text.splitlines():
+            if line.startswith(('Wants=', 'Requires=')):
+                self.assertNotIn('ModemManager.service', line)
         # Online bootstrap is transport-only; package/config preflight belongs
         # to the shared installer. Behavioral fake-service tests cover ordering.
         bootstrap = (ROOT / "install_latest.sh").read_text()

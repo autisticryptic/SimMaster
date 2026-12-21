@@ -24,7 +24,7 @@ mod pcscf_refresh;
 #[path = "live_reg_event.rs"]
 mod live_reg_event;
 
-#[cfg(test)]
+#[cfg(all(test, local_registration_sim))]
 pub(crate) mod offline_sim_adapter {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),

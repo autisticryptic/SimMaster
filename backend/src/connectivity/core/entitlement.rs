@@ -1,7 +1,7 @@
 //! Shared E911 / TS.43 entitlement domain model.
 //!
 //! Clean-room from the public AOSP carrier entitlement client and GSMA
-//! TS.43 recommendations (see `docs/E911_IMPLEMENTATION_RESEARCH.md`). This
+//! TS.43 recommendations. This
 //! module is deliberately transport-free: it defines the state machine, the
 //! per-sub-status axis (`ProvStatus` / `TcStatus` / `AddrStatus`), the source
 //! taxonomy and the provider kinds that every consumer (API, orchestrator,

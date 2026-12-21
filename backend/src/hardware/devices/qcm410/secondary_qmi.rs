@@ -1504,7 +1504,7 @@ mod tests {
 
     #[test]
     fn parses_real_start_network_success() {
-        // Verbatim from the reference device (127.0.0.1, Maxis) after the
+        // From a reference device after the
         // custom module exposed /dev/wwan0qmi1 as a real QMI port.
         let output = "[/dev/wwan0qmi1] Network started\n\tPacket data handle: '3263198272'\n[/dev/wwan0qmi1] Client ID not released:\n\tService: 'wds'\n\t    CID: '2'\n";
         assert_eq!(

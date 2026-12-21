@@ -7,7 +7,7 @@
 //! recovery tooling. Everything else (automation, retries, network probes)
 //! reads only the catalog.
 //!
-//! Binding model (see `DEVELOPMENT_PLAN.md` P1):
+//! Binding model (see `docs/ARCHITECTURE.md`):
 //!   - a plain removable SIM is bound by its normalized ICCID;
 //!   - an eUICC is bound by its EID plus the currently enabled profile ICCID,
 //!     so switching eSIM profiles yields a different binding key;
