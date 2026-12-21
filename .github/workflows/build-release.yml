@@ -1,6 +1,6 @@
 name: Build-Release
 
-# 多架构构建：普通 push 只生成 Actions artifacts；仅 master 上显式手动授权发布。
+# 多架构构建：普通 push 只生成 Actions artifacts；仅 main 上显式手动授权发布。
 # 整合开发分支不得覆盖旧版本 Release 或标签。
 #
 # 产物使用 scripts/pack-ota.sh 的统一契约：meta.json + simadmin + www/ +
@@ -16,7 +16,7 @@ name: Build-Release
 on:
   push:
     branches:
-      - master
+      - main
       - 'dev/**'
   workflow_dispatch:
     inputs:
@@ -31,7 +31,7 @@ on:
         type: boolean
         default: true
       publish_release:
-        description: '仅 master 显式手动授权可发布新版本；所有 push 均只生成 artifact'
+        description: '仅 main 显式手动授权可发布新版本；所有 push 均只生成 artifact'
         required: false
         type: boolean
         default: false
@@ -663,55 +663,10 @@ jobs:
       # early build-matrix release step that can bypass failed tests.
 
   # ==================== 3. 汇总所有架构并发布 Release ====================
-  # Public download path for device deployment: GitHub requires authentication to
-  # download Actions artifacts, but a raw branch is readable. One orphan branch,
-  # force-pushed, so history never accumulates binaries.
-  publish-ci-artifacts:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
-    needs: [prepare, build, check-tests]
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - name: Download packages
-        uses: actions/download-artifact@v4
-        with:
-          pattern: pkg-*
-          path: dist
-          merge-multiple: true
-
-      - name: Download frontend
-        uses: actions/download-artifact@v4
-        with:
-          name: frontend-dist
-          path: dist/www
-
-      - name: Pack frontend
-        run: |
-          cd dist
-          tar -czf frontend-dist.tar.gz www
-
-      - name: Publish to ci-artifacts branch
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          mkdir -p out
-          cp dist/*.tar.gz out/
-          printf '%s\n' "$SHA" > out/COMMIT
-          cd out
-          sha256sum ./*.tar.gz > SHA256SUMS.txt
-          git init -q -b ci-artifacts
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add .
-          git commit -q -m "ci build $SHA"
-          git push --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" ci-artifacts
-
+  # Keep push builds in Actions artifacts only; never create a binary branch.
   release:
     name: Publish Release
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && needs.prepare.outputs.publish_release == 'true'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && needs.prepare.outputs.publish_release == 'true'
     needs: [prepare, build, check-tests]
     runs-on: ubuntu-24.04
     concurrency:

@@ -47,6 +47,18 @@ temp/
 /pi-session-*.html
 # 用户提供的无忧行手机备份含账号/会话/设备私有数据，禁止发布
 /无忧行*.zip
+# 根目录的设备材料、固件、报告和本机交接，不随公开仓库分发
+/*.apk
+/*.docx
+/EC20*.zip
+/EM05*.zip
+/工作报告-*.html
+/简略流程.jpg
+/*_HANDOFF*.md
+/docs/ESIM_IMS_PROFILE_TEST_*.md
+# 真实线路导出不得混入格式示例
+/jegotrip-line-backup*.json
+/jegotrip-authorization-migration*.json
 .device-dump/
 # Python 缓存
 __pycache__/

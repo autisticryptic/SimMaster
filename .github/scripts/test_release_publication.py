@@ -9,10 +9,10 @@ from release_publication import resolve_publication
 
 
 class ReleasePublicationTests(unittest.TestCase):
-    def test_master_push_never_publishes_even_if_requested(self):
+    def test_main_push_never_publishes_even_if_requested(self):
         for requested in (False, True, "true"):
             self.assertEqual(
-                resolve_publication("push", "refs/heads/master", requested),
+                resolve_publication("push", "refs/heads/main", requested),
                 {"publish_release": "false", "publication_reason": "push_artifacts_only"},
             )
 
@@ -21,7 +21,8 @@ class ReleasePublicationTests(unittest.TestCase):
             "refs/heads/dev/1.1.5-modem-backends",
             "refs/heads/fix/sim02-catalog-aka-baseline",
             "refs/heads/fix/1.1.4-beta3-cellular-ims",
-            "refs/heads/master-copy",
+            "refs/heads/main-copy",
+            "refs/heads/master",
             "refs/tags/v1.1.5-beta1",
             "",
         ):
@@ -31,29 +32,31 @@ class ReleasePublicationTests(unittest.TestCase):
                     "false",
                 )
 
-    def test_dispatch_defaults_to_artifacts_even_on_master(self):
+    def test_dispatch_defaults_to_artifacts_even_on_main(self):
         for requested in ("", "false", False, None, "0", "yes", 1):
             with self.subTest(requested=requested):
                 self.assertEqual(
                     resolve_publication(
-                        "workflow_dispatch", "refs/heads/master", requested
+                        "workflow_dispatch", "refs/heads/main", requested
                     )["publish_release"],
                     "false",
                 )
 
-    def test_only_explicit_master_dispatch_publishes(self):
+    def test_only_explicit_main_dispatch_publishes(self):
         for requested in (True, "true", " TRUE "):
             with self.subTest(requested=requested):
                 result = resolve_publication(
-                    "workflow_dispatch", "refs/heads/master", requested
+                    "workflow_dispatch", "refs/heads/main", requested
                 )
                 self.assertEqual(result["publish_release"], "true")
                 self.assertEqual(
-                    result["publication_reason"], "explicit_master_dispatch"
+                    result["publication_reason"], "explicit_main_dispatch"
                 )
 
     def test_development_dispatch_cannot_override_the_ref_guard(self):
         for ref in (
+            "refs/heads/master",
+            "refs/heads/main-copy",
             "refs/heads/dev/1.1.5-modem-backends",
             "refs/heads/fix/sim02-catalog-aka-baseline",
             "refs/tags/v1.1.5-beta1",
@@ -71,7 +74,7 @@ class ReleasePublicationTests(unittest.TestCase):
         for event in ("", "pull_request", "pull_request_target", "schedule"):
             with self.subTest(event=event):
                 self.assertEqual(
-                    resolve_publication(event, "refs/heads/master", True)[
+                    resolve_publication(event, "refs/heads/main", True)[
                         "publish_release"
                     ],
                     "false",
@@ -80,7 +83,7 @@ class ReleasePublicationTests(unittest.TestCase):
     def test_malformed_request_does_not_inject_outputs(self):
         result = resolve_publication(
             "workflow_dispatch",
-            "refs/heads/master",
+            "refs/heads/main",
             "true\npublication_reason=overridden",
         )
         self.assertEqual(result["publish_release"], "false")
@@ -94,7 +97,7 @@ class ReleasePublicationTests(unittest.TestCase):
                 **os.environ,
                 "GITHUB_OUTPUT": str(output),
                 "EVENT_NAME": "workflow_dispatch",
-                "GITHUB_REF": "refs/heads/master",
+                "GITHUB_REF": "refs/heads/main",
                 "INPUT_PUBLISH_RELEASE": "",
             }
             subprocess.run(
@@ -126,15 +129,19 @@ class ReleasePublicationTests(unittest.TestCase):
             build,
         )
         self.assertIn(
-            "if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && needs.prepare.outputs.publish_release == 'true'",
+            "if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && needs.prepare.outputs.publish_release == 'true'",
             release.split("    steps:", 1)[0],
         )
         self.assertIn("    permissions:\n      contents: write\n", release)
         self.assertNotIn("uses: softprops/action-gh-release@", before_release)
         self.assertIn("needs: [prepare, build, check-tests]", release)
+        self.assertNotIn('ci-artifacts', build)
+        self.assertNotIn('git push', before_release)
+        self.assertNotIn('contents: write', before_release)
         for workflow in (build, validation):
             triggers = workflow.split("  workflow_dispatch:", 1)[0]
-            self.assertIn("      - master\n", triggers)
+            self.assertIn("      - main\n", triggers)
+            self.assertNotIn("      - master\n", triggers)
             self.assertIn("      - 'dev/**'\n", triggers)
         self.assertIn("  pull_request:\n", validation)
         self.assertIn("pnpm run lint", before_release)
@@ -145,7 +152,7 @@ class ReleasePublicationTests(unittest.TestCase):
         self.assertLess(release.index("release_target.py"), release.index("uses: softprops/action-gh-release@"))
         self.assertIn(
             "      publish_release:\n"
-            "        description: '仅 master 显式手动授权可发布新版本；所有 push 均只生成 artifact'\n"
+            "        description: '仅 main 显式手动授权可发布新版本；所有 push 均只生成 artifact'\n"
             "        required: false\n"
             "        type: boolean\n"
             "        default: false",

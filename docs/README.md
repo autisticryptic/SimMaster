@@ -1,7 +1,6 @@
 # 文档导航
 
-项目文档按主题收敛为 **20份受控Markdown**，不再用几十份日期报告重复描述“当前状态”。
-用户本地私有eSIM报告不在公开文档集合内，不会随整理提交。
+[当前交接](HANDOFF.md)记录最新状态，[开发计划](DEVELOPMENT_PLAN.md)维护剩余验收，专题手册解释稳定契约。私人报告和实验材料不随仓库分发。
 
 ## 先看什么
 
@@ -16,11 +15,11 @@
 | 文档 | 用途 |
 |---|---|
 | [安装与运行](INSTALL.md) | 同版本校验包、部署/回滚、配置路径、运行环境及服务 |
-| [开发指南](DEVELOPER.md) | master工作流、Actions构建/测试、API与产物验证 |
+| [开发指南](DEVELOPER.md) | main 工作流、Actions 构建与测试、发布和产物核验 |
 | [无忧行逆向成果](JEGOTRIP_REVERSE_ENGINEERING_SUMMARY.md) | APK凭据链、原生协议、短信/来电/媒体、实现状态、证据与未验证边界 |
 | [无忧行托管交付](JEGOTRIP_NATIVE_HOSTING_DELIVERY.md) | 已验证的原生软件子集、授信复用及真实收件验收边界 |
 | [无忧行最小配置](JEGOTRIP_MINIMUM_CONFIGURATION.md) | App UUID、共享参数和手机授信材料分层 |
-| [手机备份读取](JEGOTRIP_PHONE_BACKUP_IMPORT.md) | 原始 root 备份的本地 UUID-only 读取，不上传密码/token 或缓存授信 |
+| [历史手机备份读取](JEGOTRIP_PHONE_BACKUP_IMPORT.md) | 旧版 UUID-only 工具契约，不代表当前单线路恢复已验收 |
 | [原生离线积压](JEGOTRIP_NATIVE_OFFLINE_INBOX.md) | 原生64位取件、事务持久游标、未知原包和授权/真实验收边界 |
 | [架构](ARCHITECTURE.md) | 线路/SIM身份、原工作台、强制namespace、路由域和DNS |
 | [设备驱动](DEVICE_DRIVERS.md) | 设备能力边界与新增适配 |
@@ -43,6 +42,6 @@ API请求样例另见[Bruno集合](../bruno-api/README.md)。
 
 - 新结论更新对应主题文档；HANDOFF保持简短，不追加数百行重复历史。
 - 不再新增日期命名的交接/Prompt模板。详细原始证据留Git历史或忽略的`.local`。
-- 旧文档在精简前提交`0502395`及本地`docs-before.zip`中保留，可按历史摘要定位。
+- 历史交接和逐次验证记录可从 `0502395`、`c50412e6` 回查，见[历史索引](archive/README.md)。
 - 日期、commit、运行程序、SIM和接入必须对应；测试/构建/发布/实网成功分开报告。
 - 用户要求：不本机编译；不以运营商特例代码或特例测试替代全局兜底修复。

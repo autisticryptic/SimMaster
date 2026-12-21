@@ -277,7 +277,7 @@ simadmin mm-ims-profile-lease --action reconcile-stale \
 ## 13. 验证与设备窗口要求
 
 构建/Rust/注册模拟只在 GitHub Actions 执行，见 [开发指南](DEVELOPER.md)。
-本文合并未运行测试；不要把旧部署日志、测试累计数或历史网络结果当作当前 master 通过。
+本文合并未运行测试；不要把旧部署日志、测试累计数或历史网络结果当作当前主线通过。
 
 必须覆盖：
 

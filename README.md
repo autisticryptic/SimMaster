@@ -76,6 +76,7 @@ D-Bus 管理 modem，也提供需显式启用的实验性 native QMI/MBIM/AT 后
 
 - **多线路隔离**：设备信息、SIM、APN、数据、漫游、飞行模式、射频/频段、运营商注册、
   VoLTE、VoWiFi、eSIM、短信和语音策略均按稳定 `line_id` 寻址与持久化。
+- **无忧行 WLAN 线路**：按账号管理线路、接收状态、重连与 Trunk 设置。业务开通和接收就绪分别判断，见[实测进度](./docs/JEGOTRIP_NATIVE_HOSTING_DELIVERY.md)。
 - **多路径 IMS**：共享 SIP、Digest-AKA、短信编解码与语音核心；VoWiFi 使用内置的
   IKEv2/ESP over ePDG 用户态协议栈，VoLTE 使用独立 IMS bearer 与 Linux `ip xfrm`。
 - **语音与短信编排**：短信可按线路在 VoWiFi、VoLTE、CS 之间排序与回退，IMS 语音可在
@@ -144,24 +145,22 @@ sh /absolute/path/to/simadmin-package/install.sh
 
 以上安装命令需在目标机以 root 执行，路径替换为真实文件位置。依赖准备、配对备份、
 升级回滚与硬件激活边界详见 [安装指南](./docs/INSTALL.md)。主服务实际启动后访问
-`http://<设备 IP>:3000`，首次打开时设置管理员密码。本轮没有在 410 上重装或重启服务。
+`http://<设备 IP>:3000`，首次打开时设置管理员密码。
 
 ## 文档导航
 
-**新对话/开发接手先读 [当前接手与项目状态](./docs/HANDOFF.md)**；唯一开发目录为
-`SimAdmin/master`，旧 `SimAdmin-1.1.5` 已在确认无独有源码后移除，不是较新的版本。
-完整分类入口见 **[文档导航](./docs/README.md)**。
+开发从 `autisticryptic/SimMaster` 的 `main` 继续。先读[当前交接](./docs/HANDOFF.md)，完整分类见[文档导航](./docs/README.md)。
 
 | 入口 | 用途 |
 |---|---|
-| [当前接手](./docs/HANDOFF.md) | 当前版本、CI、下一主线、未验收边界及新对话提示 |
-| [安装](./docs/INSTALL.md) / [运行环境](./docs/INSTALL.md) | 部署、依赖、systemd、数据与硬件约束 |
+| [开发计划](./docs/DEVELOPMENT_PLAN.md) | 剩余任务、实机验证与发布条件 |
+| [安装与运行](./docs/INSTALL.md) | 部署、依赖、systemd、数据与硬件约束 |
 | [架构](./docs/ARCHITECTURE.md) / [开发者指南](./docs/DEVELOPER.md) | 模块与开发测试流程 |
-| [开发总计划](./docs/DEVELOPMENT_PLAN.md) / [后端路线图](./docs/DEVELOPMENT_PLAN.md) | 实现和真实硬件/发布门槛 |
+| [无忧行托管](./docs/JEGOTRIP_NATIVE_HOSTING_DELIVERY.md) | 软件能力、实机状态和接收验收 |
 | [Bruno API](./bruno-api/README.md) / [版本记录](./docs/CHANGELOG.md) | 可执行接口与用户可见变更 |
 | [历史档案](./docs/archive/README.md) | 旧排查、接手、分支及阶段记录，不直接重放旧操作 |
 
-本机临时脚本、原始会话、下载和私有证据集中在 `.local/`，不随 Git 分发；
+本机私有工具与研究资料位于 `.local/` 或独立的受保护归档，不随 Git 分发；
 其中可能含凭据和数据库，不作为普通发布附件或可全部删除的缓存。
 
 ---
